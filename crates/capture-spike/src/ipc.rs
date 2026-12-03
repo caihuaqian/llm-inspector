@@ -228,16 +228,64 @@ mod tests {
         msg.extend_from_slice(&l3);
         msg.extend_from_slice(&tcp);
 
-        let f = decode_new_flow(&msg).expect("decode");
-        assert_eq!(f.host, "localhost");
-        assert_eq!(f.port, 8080);
-        assert_eq!(f.pid, Some(42));
-        assert_eq!(f.process_name.as_deref(), Some("curl"));
+        let NewFlow::Tcp {
+            host,
+            port,
+            pid,
+            process_name,
+        } = decode_new_flow(&msg).expect("decode")
+        else {
+            panic!("应为 TCP 变体");
+        };
+        assert_eq!(host, "localhost");
+        assert_eq!(port, 8080);
+        assert_eq!(pid, Some(42));
+        assert_eq!(process_name.as_deref(), Some("curl"));
     }
 
     #[test]
-    fn udp_variant_rejected() {
-        // field 2 (UdpFlow) → tag 0x12 → 返回 None
-        assert!(decode_new_flow(&[0x12, 0x00]).is_none());
+    fn udp_variant_decoded() {
+        // UdpFlow 变体现在也能解（本地地址 + TunnelInfo field 3）
+        // 构造：UdpFlow{local=Address{"127.0.0.1",0}, TunnelInfo{7}}
+        let mut addr = vec![0x0A, 9];
+        addr.extend_from_slice(b"127.0.0.1");
+        addr.push(0x10); // port 0 单字节 varint 0
+        addr.push(0x00);
+        let mut ti = vec![0x08];
+        ti.push(7);
+        let mut udp = Vec::new();
+        udp.push(0x0A);
+        let mut l = Vec::new();
+        append_varint(&mut l, addr.len() as u64);
+        udp.extend_from_slice(&l);
+        udp.extend_from_slice(&addr);
+        udp.push(0x1A); // field 3: TunnelInfo
+        let mut l2 = Vec::new();
+        append_varint(&mut l2, ti.len() as u64);
+        udp.extend_from_slice(&l2);
+        udp.extend_from_slice(&ti);
+        let mut msg = vec![0x12]; // NewFlow field 2 = UdpFlow
+        let mut l3 = Vec::new();
+        append_varint(&mut l3, udp.len() as u64);
+        msg.extend_from_slice(&l3);
+        msg.extend_from_slice(&udp);
+
+        let NewFlow::Udp {
+            local_host,
+            local_port,
+            pid,
+            ..
+        } = decode_new_flow(&msg).expect("decode udp")
+        else {
+            panic!("应为 UDP 变体");
+        };
+        assert_eq!(local_host, "127.0.0.1");
+        assert_eq!(local_port, 0);
+        assert_eq!(pid, Some(7));
+    }
+
+    #[test]
+    fn unknown_variant_rejected() {
+        assert!(decode_new_flow(&[0x1A, 0x00]).is_none()); // field 3 未知
     }
 }
