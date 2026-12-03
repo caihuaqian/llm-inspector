@@ -18,3 +18,4 @@
 pub mod entry;
 pub mod forward;
 pub mod observe;
+pub mod ws;

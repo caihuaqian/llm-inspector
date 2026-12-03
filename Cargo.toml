@@ -29,6 +29,10 @@ moka = { version = "0.12", features = ["future"] }
 time = "0.3"
 sha2 = "0.10"
 tower-service = "0.3"
+tokio-tungstenite = { version = "0.27", features = ["rustls-tls-native-roots"] }
+futures-util = "0.3"
+sha1 = "0.10"
+base64 = "0.22"
 
 # 内部 crate
 llm-inspector-capture-core = { path = "crates/capture-core" }

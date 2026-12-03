@@ -94,6 +94,7 @@ async fn run_capture(filter: CaptureFilter) -> Result<()> {
         factory: llm_inspector_transport::forward::UpstreamFactory::new()?,
         obs,
         flow_budget_max: llm_inspector_transport::entry::DEFAULT_FLOW_BUDGET,
+        ws_connector: None,
     });
 
     println!("llm-inspector capture（OS 级透明捕获 · SpikeBackend 研发后端）");

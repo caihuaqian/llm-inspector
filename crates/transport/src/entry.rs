@@ -31,6 +31,8 @@ pub struct PipelineCtx {
     pub factory: UpstreamFactory,
     pub obs: ObsSink,
     pub flow_budget_max: u64,
+    /// 上游 WS 连接器（None = 默认 native roots；测试注入受控根）。
+    pub ws_connector: Option<tokio_tungstenite::Connector>,
 }
 
 /// 处理一条被捕获的连接直至结束（三分支路由 + 观测生命周期）。
@@ -191,6 +193,7 @@ where
         ctx.obs.clone(),
         Arc::clone(budget),
         &ctx.factory,
+        ctx.ws_connector.clone(),
     )
     .await
     .map_err(|e| format!("明文服务: {e}"))
@@ -224,6 +227,7 @@ where
         ctx.obs.clone(),
         Arc::clone(budget),
         &ctx.factory,
+        ctx.ws_connector.clone(),
     )
     .await
     .map_err(|e| format!("服务: {e}"))

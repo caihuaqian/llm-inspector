@@ -154,6 +154,7 @@ async fn roundtrip(client_cfg: Arc<ClientConfig>, material: CaMaterial) -> Resul
             obs,
             budget,
             &factory,
+            None,
         )
         .await
     });

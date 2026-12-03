@@ -156,6 +156,7 @@ async fn run_combo(
                     obs,
                     fb,
                     &factory,
+                    None,
                 )
                 .await;
             });

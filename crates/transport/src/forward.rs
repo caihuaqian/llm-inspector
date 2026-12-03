@@ -93,6 +93,7 @@ pub async fn serve_observed<S>(
     obs: ObsSink,
     budget: Arc<FlowBudget>,
     factory: &UpstreamFactory,
+    ws_connector: Option<tokio_tungstenite::Connector>,
 ) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -105,7 +106,20 @@ where
         let budget = Arc::clone(&budget);
         let authority = authority.clone();
         let scheme = scheme.to_string();
+        let ws_connector = ws_connector.clone();
         async move {
+            // WS 升级：走专用桥（Codex prefer_websockets 的硬需求——透传不降级）
+            if crate::ws::is_ws_upgrade(&req) {
+                return crate::ws::handle_ws_upgrade(
+                    req,
+                    &authority,
+                    flow,
+                    obs,
+                    Arc::clone(&budget),
+                    ws_connector,
+                )
+                .await;
+            }
             let (mut parts, body) = req.into_parts();
             let headers = sanitize_headers(&header_vec(&parts.headers));
             obs.emit(SinkEvent::Http(HttpObsEvent::RequestStart {

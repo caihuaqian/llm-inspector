@@ -134,6 +134,14 @@ enum JsonlEvent<'a> {
         status: u16,
         headers: &'a [(String, String)],
     },
+    WsFrame {
+        dir: &'static str,
+        opcode: u8,
+        seq: u64,
+        size: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
+    },
 }
 
 const PREVIEW_MAX: usize = 256;
@@ -259,7 +267,25 @@ fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a>> {
                 preview: preview(bytes),
             },
         ),
-        SinkEvent::Http(HttpObsEvent::WsFrame { .. }) => return None, // 12 号接入
+        SinkEvent::Http(HttpObsEvent::WsFrame {
+            flow,
+            dir,
+            opcode,
+            seq,
+            payload,
+        }) => (
+            flow.0,
+            JsonlEvent::WsFrame {
+                dir: match dir {
+                    llm_inspector_trace_model::Direction::ClientToServer => "c2s",
+                    llm_inspector_trace_model::Direction::ServerToClient => "s2c",
+                },
+                opcode: *opcode,
+                seq: *seq,
+                size: payload.len(),
+                preview: preview(payload),
+            },
+        ),
     };
     Some(JsonlRecord {
         ts_ms: ts,
