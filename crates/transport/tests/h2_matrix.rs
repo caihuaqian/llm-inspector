@@ -18,10 +18,7 @@ use rcgen::{
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::TcpListener;
-use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::server::TlsAcceptor;
-
-const MARKER: &str = "matrix-ok";
 
 struct UpstreamPki {
     leaf: CertificateDer<'static>,
