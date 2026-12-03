@@ -33,6 +33,9 @@ tokio-tungstenite = { version = "0.27", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
 sha1 = "0.10"
 base64 = "0.22"
+flate2 = "1"
+zstd = "0.13"
+brotli = "7"
 
 # 内部 crate
 llm-inspector-capture-core = { path = "crates/capture-core" }

@@ -87,12 +87,17 @@ impl ObsSink {
         }
     }
 
-    /// tee 场景：不阻塞 poll，spawn 内等待配额。
+    /// tee 场景：**顺序**非阻塞发射（try_send）。
+    ///
+    /// 设计修正（13 号实测教训）：spawn 并发发射会导致 s2c chunk 乱序到达
+    /// （seq 2 迟于 seq 3），SSE 字节流被搅乱、语义解析必然失败。正确语义：
+    /// body poll 天然串行 → try_send 保持顺序；通道满时丢弃该 chunk
+    /// （比乱序好——宁可丢片由完整性标记兜底，A04/R02）。
+    /// 字节配额在调用侧（FlowBudget）已扣，此处不再等待。
     pub fn emit_spawn(&self, ev: SinkEvent) {
-        let sink = self.clone();
-        tokio::spawn(async move {
-            sink.emit(ev).await;
-        });
+        use tokio::sync::mpsc::error::TrySendError;
+        let _ = self.tx.try_send(ev); // 满/关闭：丢弃（可追溯由 FlowEnd 标记）
+        let _ = TrySendError::Full(());
     }
 }
 
@@ -142,6 +147,19 @@ enum JsonlEvent<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         preview: Option<String>,
     },
+    LlmCall {
+        provider: String,
+        model: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read: u64,
+        cache_write: u64,
+        cache_read_in_input: bool,
+        stop_reason: String,
+        parser_errors: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content_preview: Option<String>,
+    },
 }
 
 const PREVIEW_MAX: usize = 256;
@@ -154,7 +172,211 @@ fn preview(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(head).into_owned())
 }
 
-/// 消费循环：处理事件 + 归还配额 + 写 JSONL。
+/// 每 flow 的协议跟踪器（13 号：识别 + 累积 → LlmCall 摘要）。
+struct FlowTracker {
+    provider: llm_inspector_llm_protocol::Provider,
+    request_body: Vec<u8>,
+    /// 请求体可能是压缩的（R06：content-encoding 解码后再解析）
+    request_encoding: ContentEncoding,
+    sse: llm_inspector_llm_protocol::SseParser,
+    acc: AccKind,
+    response_started: bool,
+    response_encoding: ContentEncoding,
+}
+
+/// 观测侧的实体解码（R06：压缩原文已在管道侧完整保留，此处解出语义层）。
+#[derive(Default)]
+struct ContentEncoding {
+    kind: Encoding,
+    /// 解压累计（契约 4：解压后 32MB 上限）
+    decompressed: u64,
+    pending: Vec<u8>,
+}
+
+#[derive(Default, PartialEq, Clone, Copy)]
+enum Encoding {
+    #[default]
+    Identity,
+    Gzip,
+    Zstd,
+    Br,
+}
+
+impl ContentEncoding {
+    fn set_from_headers(headers: &[(String, String)]) -> Self {
+        let v = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, v)| v.to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = if v.contains("zstd") {
+            Encoding::Zstd
+        } else if v.contains("br") {
+            Encoding::Br
+        } else if v.contains("gzip") {
+            Encoding::Gzip
+        } else {
+            Encoding::Identity
+        };
+        ContentEncoding {
+            kind,
+            ..Default::default()
+        }
+    }
+
+    /// 喂入压缩字节，产出解压结果（Identity 直通；解压失败返回空——可追溯，Raw 已保留）。
+    fn push(&mut self, compressed: &[u8]) -> Vec<u8> {
+        match self.kind {
+            Encoding::Identity => {
+                self.decompressed += compressed.len() as u64;
+                compressed.to_vec()
+            }
+            _ => {
+                // 流式解压：每次重建游标太贵——v1 用追加式：decoder 状态保存于
+                // 一次性缓冲（SSE 场景 gzip 常为单成员流式，MultiGz/zstd 流式兼容）
+                self.pending.extend_from_slice(compressed);
+                let cursor = std::io::Cursor::new(std::mem::take(&mut self.pending));
+                let mut out = Vec::new();
+                let result = match self.kind {
+                    Encoding::Gzip => {
+                        let mut d = flate2::read::MultiGzDecoder::new(cursor);
+                        std::io::Read::read_to_end(&mut d, &mut out).ok()
+                    }
+                    Encoding::Zstd => match zstd::stream::read::Decoder::new(cursor) {
+                        Ok(mut d) => std::io::Read::read_to_end(&mut d, &mut out).ok(),
+                        Err(_) => None,
+                    },
+                    Encoding::Br => {
+                        let mut d = brotli::Decompressor::new(cursor, 4096);
+                        std::io::Read::read_to_end(&mut d, &mut out).ok()
+                    }
+                    Encoding::Identity => unreachable!(),
+                };
+                if result.is_none() {
+                    return Vec::new(); // 解压失败可追溯（R06），Raw 已保留
+                }
+                self.decompressed = out.len() as u64;
+                out
+            }
+        }
+    }
+}
+
+enum AccKind {
+    Anthropic(llm_inspector_llm_protocol::AnthropicAccumulator),
+    Responses(llm_inspector_llm_protocol::ResponsesAccumulator),
+    Chat(llm_inspector_llm_protocol::ChatCompletionsAccumulator),
+    None,
+}
+
+impl FlowTracker {
+    fn new(host: &str, path: &str, req_headers: &[(String, String)]) -> Self {
+        use llm_inspector_llm_protocol as p;
+        let provider = p::detect_provider(host, path);
+        let acc = match provider {
+            p::Provider::AnthropicMessages => AccKind::Anthropic(p::AnthropicAccumulator::new()),
+            p::Provider::OpenAiResponses => AccKind::Responses(p::ResponsesAccumulator::new()),
+            p::Provider::OpenAiChatCompletions => {
+                AccKind::Chat(p::ChatCompletionsAccumulator::new())
+            }
+            p::Provider::Unknown => AccKind::None,
+        };
+        FlowTracker {
+            provider,
+            request_body: Vec::new(),
+            request_encoding: ContentEncoding::set_from_headers(req_headers),
+            sse: p::SseParser::new(),
+            acc,
+            response_started: false,
+            response_encoding: ContentEncoding::default(),
+        }
+    }
+
+    fn finish(mut self, now_ms: u64, flow: u64) -> Option<JsonlRecord<'static>> {
+        let (usage, errors, stop, content) = match self.acc {
+            AccKind::Anthropic(mut a) => {
+                for ev in self.sse.finish() {
+                    a.feed(&ev);
+                }
+                let r = a.finish();
+                let stop = r
+                    .snapshot
+                    .get("stop_reason")
+                    .cloned()
+                    .unwrap_or(serde_json::json!(""));
+                let content = content_text(&r.snapshot["content"]);
+                (r.usage, r.parser_errors, stop, content)
+            }
+            AccKind::Responses(mut a) => {
+                for ev in self.sse.finish() {
+                    a.feed(&ev);
+                }
+                let r = a.finish();
+                let stop = r
+                    .snapshot
+                    .get("status")
+                    .cloned()
+                    .unwrap_or(serde_json::json!(""));
+                let content = content_text(&r.snapshot["output"]);
+                (r.usage, r.parser_errors, stop, content)
+            }
+            AccKind::Chat(mut a) => {
+                for ev in self.sse.finish() {
+                    a.feed(&ev);
+                }
+                let r = a.finish();
+                let stop = r.snapshot["choices"][0]["finish_reason"].clone();
+                let content = r.snapshot["choices"][0]["delta"]["content"].clone();
+                (r.usage, r.parser_errors, stop, content)
+            }
+            AccKind::None => return None, // Unknown：A11 采样由 14 号落库处理
+        };
+        let _ = now_ms;
+        let model = serde_json::from_slice::<serde_json::Value>(&self.request_body)
+            .ok()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+            .unwrap_or_default();
+        let stop_str = stop.as_str().unwrap_or("").to_string();
+        Some(JsonlRecord {
+            ts_ms: now_ms,
+            flow,
+            ev: JsonlEvent::LlmCall {
+                provider: format!("{:?}", self.provider),
+                model,
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cache_read: usage.cache_read_input_tokens,
+                cache_write: usage.cache_creation_input_tokens,
+                cache_read_in_input: usage.cache_read_in_input,
+                stop_reason: stop_str,
+                parser_errors: errors,
+                content_preview: content
+                    .as_str()
+                    .map(|c| c.chars().take(200).collect::<String>()),
+            },
+        })
+    }
+}
+
+/// 提取内容预览（Anthropic content 数组 / Responses output 数组）。
+fn content_text(v: &serde_json::Value) -> serde_json::Value {
+    let Some(arr) = v.as_array() else {
+        return v.clone();
+    };
+    let mut text = String::new();
+    for item in arr {
+        if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
+            text.push_str(t);
+        }
+    }
+    if text.is_empty() {
+        v.clone()
+    } else {
+        serde_json::json!(text)
+    }
+}
+
+/// 消费循环：处理事件 + 归还配额 + 写 JSONL（含协议跟踪）。
 pub fn spawn_observer(
     mut rx: mpsc::Receiver<SinkEvent>,
     budget: Arc<Semaphore>,
@@ -170,14 +392,74 @@ pub fn spawn_observer(
         None => None,
     };
     tokio::spawn(async move {
+        let mut trackers: std::collections::HashMap<u64, FlowTracker> =
+            std::collections::HashMap::new();
         while let Some(ev) = rx.recv().await {
             let w = weight(&ev) as usize;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
+            // 协议跟踪（13 号）
+            let mut llm_rec: Option<JsonlRecord<'static>> = None;
+            match &ev {
+                SinkEvent::Http(HttpObsEvent::RequestStart {
+                    flow,
+                    path,
+                    headers,
+                    ..
+                }) => {
+                    let host = headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default();
+                    trackers.insert(flow.0, FlowTracker::new(&host, path, headers));
+                }
+                SinkEvent::Http(HttpObsEvent::RequestChunk { flow, bytes, .. }) => {
+                    if let Some(t) = trackers.get_mut(&flow.0) {
+                        if t.request_body.len() < 4 * 1024 * 1024 {
+                            let decoded = t.request_encoding.push(bytes);
+                            t.request_body.extend_from_slice(&decoded);
+                        }
+                    }
+                }
+                SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, bytes, .. }) => {
+                    if let Some(t) = trackers.get_mut(&flow.0) {
+                        if t.response_started {
+                            for ev in t.sse.feed(bytes) {
+                                match &mut t.acc {
+                                    AccKind::Anthropic(a) => a.feed(&ev),
+                                    AccKind::Responses(a) => a.feed(&ev),
+                                    AccKind::Chat(a) => a.feed(&ev),
+                                    AccKind::None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                SinkEvent::Http(HttpObsEvent::ResponseStart { flow, headers, .. }) => {
+                    if let Some(t) = trackers.get_mut(&flow.0) {
+                        t.response_started = true;
+                        t.response_encoding = ContentEncoding::set_from_headers(headers);
+                    }
+                }
+                SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
+                    if let Some(t) = trackers.remove(&flow.0) {
+                        llm_rec = t.finish(now, flow.0);
+                    }
+                }
+                _ => {}
+            }
+            // 原始事件行
             let rec = to_record(now, &ev);
             if let (Some(f), Some(rec)) = (out.as_mut(), rec) {
+                use std::io::Write;
+                if let Ok(line) = serde_json::to_string(&rec) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+            if let (Some(f), Some(rec)) = (out.as_mut(), llm_rec) {
                 use std::io::Write;
                 if let Ok(line) = serde_json::to_string(&rec) {
                     let _ = writeln!(f, "{line}");

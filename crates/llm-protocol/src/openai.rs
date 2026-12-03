@@ -1,0 +1,317 @@
+//! OpenAI 协议族累积器（13 号）：Responses API + Chat Completions。
+//!
+//! Responses（Codex 后端）要点（research/04 §1）：
+//! - `response.created` → snapshot
+//! - **`response.completed` 可能带空 output（Codex 实况）→ output item 必须逐个累积**
+//! - `output_item.added/done` 按 output_index 放置（done 权威）
+//! - `output_text.delta` / `function_call_arguments.delta` 累积
+//! - 终态四事件（completed/incomplete/done/failed）同构合并
+//!
+//! Chat Completions：裸 data 帧 + choices[].delta。
+
+use serde_json::{Value, json};
+
+use crate::sse::SseEvent;
+use llm_inspector_trace_model::Usage;
+
+#[derive(Debug, Default, Clone)]
+pub struct OpenAiResponse {
+    pub snapshot: Value,
+    pub usage: Usage,
+    pub parser_errors: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct ResponsesAccumulator {
+    resp: OpenAiResponse,
+}
+
+impl ResponsesAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn feed(&mut self, ev: &SseEvent) {
+        if self.try_feed(ev).is_err() {
+            self.resp.parser_errors += 1;
+        }
+    }
+
+    fn try_feed(&mut self, ev: &SseEvent) -> Result<(), String> {
+        let data = ev.data.as_object().ok_or("非对象 data")?;
+        match ev.event.as_str() {
+            "response.created" | "response.in_progress" => {
+                if let Some(r) = data.get("response") {
+                    let usage = self.resp.usage; // created 的 usage 通常为 0，保留既有
+                    self.resp.snapshot = r.clone();
+                    self.resp.usage = usage;
+                    self.absorb(r);
+                }
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                let Some(item) = data.get("item") else {
+                    return Ok(());
+                };
+                let out = self.ensure_output()?;
+                let idx = data
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(out.len() as u64) as usize;
+                while out.len() <= idx {
+                    out.push(json!({}));
+                }
+                out[idx] = item.clone(); // done 权威，added 占位同置
+            }
+            "response.output_text.delta" => {
+                let delta = data.get("delta").and_then(Value::as_str).unwrap_or("");
+                let idx = self.item_idx(data, "text");
+                let text = self.item_field_mut(idx, "text")?;
+                let cur = text.as_str().unwrap_or("").to_string();
+                *text = json!(cur + delta);
+            }
+            "response.function_call_arguments.delta" => {
+                let delta = data.get("delta").and_then(Value::as_str).unwrap_or("");
+                let idx = self.item_idx(data, "function_call");
+                let field = self.item_field_mut(idx, "arguments")?;
+                let cur = field.as_str().unwrap_or("").to_string();
+                *field = json!(cur + delta);
+            }
+            "response.completed" | "response.done" | "response.incomplete" | "response.failed" => {
+                if let Some(r) = data.get("response") {
+                    let items = self
+                        .resp
+                        .snapshot
+                        .get("output")
+                        .cloned()
+                        .unwrap_or(Value::Array(Vec::new()));
+                    self.resp.snapshot = r.clone();
+                    // Codex 实况：终态可能空 output——保留累积结果
+                    let snap = self.resp.snapshot.as_object_mut().ok_or("非对象")?;
+                    if r.get("output")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| a.is_empty())
+                        && items.as_array().is_some_and(|a| !a.is_empty())
+                    {
+                        snap.insert("output".into(), items);
+                    }
+                    self.absorb(r);
+                }
+            }
+            "response.error" => {
+                self.resp
+                    .snapshot
+                    .as_object_mut()
+                    .map(|s| s.insert("_error".into(), ev.data.clone()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn item_idx(&self, data: &serde_json::Map<String, Value>, _kind: &str) -> usize {
+        data.get("output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize
+    }
+
+    fn item_field_mut(&mut self, idx: usize, field: &str) -> Result<&mut Value, String> {
+        let out = self.ensure_output()?;
+        while out.len() <= idx {
+            out.push(json!({}));
+        }
+        let item = out.get_mut(idx).ok_or("越界")?;
+        let obj = item.as_object_mut().ok_or("item 非对象")?;
+        Ok(obj.entry(field.to_string()).or_insert(json!("")))
+    }
+
+    fn ensure_output(&mut self) -> Result<&mut Vec<Value>, String> {
+        if !self.resp.snapshot.is_object() {
+            self.resp.snapshot = json!({"output": []});
+        }
+        let snap = self.resp.snapshot.as_object_mut().unwrap();
+        if !snap.get("output").map(Value::is_array).unwrap_or(false) {
+            snap.insert("output".into(), json!([]));
+        }
+        let out = snap.get_mut("output").unwrap();
+        out.as_array_mut().ok_or("output 非数组".to_string())
+    }
+
+    fn absorb(&mut self, r: &Value) {
+        let Some(u) = r.get("usage").and_then(Value::as_object) else {
+            return;
+        };
+        let g = |keys: &[&str]| -> u64 {
+            for k in keys {
+                if let Some(v) = u.get(*k).and_then(Value::as_u64) {
+                    if v > 0 {
+                        return v;
+                    }
+                }
+            }
+            0
+        };
+        self.resp.usage.input_tokens = g(&["input_tokens", "prompt_tokens"]);
+        self.resp.usage.output_tokens = g(&["output_tokens", "completion_tokens"]);
+        // OpenAI 口径：cached 嵌在 prompt 里（research/04 usage 矩阵）
+        let cached = g(&["cached_tokens"]);
+        self.resp.usage.cache_read_input_tokens = cached;
+        self.resp.usage.cache_read_in_input = cached > 0;
+    }
+
+    pub fn finish(self) -> OpenAiResponse {
+        self.resp
+    }
+}
+
+// ---------- Chat Completions ----------
+
+#[derive(Debug, Default)]
+pub struct ChatCompletionsAccumulator {
+    resp: OpenAiResponse,
+}
+
+impl ChatCompletionsAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn feed(&mut self, ev: &SseEvent) {
+        if ev.event != "message" {
+            return;
+        }
+        if ev.data == Value::String("[DONE]".into()) {
+            return;
+        }
+        let Some(obj) = ev.data.as_object() else {
+            self.resp.parser_errors += 1;
+            return;
+        };
+        let snap = match self.resp.snapshot.as_object_mut() {
+            Some(s) => s,
+            None => {
+                self.resp.snapshot = json!({"choices": []});
+                self.resp.snapshot.as_object_mut().unwrap()
+            }
+        };
+        if let Some(choices) = obj.get("choices").and_then(Value::as_array) {
+            let dst = snap
+                .entry("choices")
+                .or_insert(json!([]))
+                .as_array_mut()
+                .unwrap();
+            for (i, ch) in choices.iter().enumerate() {
+                while dst.len() <= i {
+                    dst.push(json!({"delta": {}}));
+                }
+                if let Some(delta) = ch.get("delta") {
+                    let d = dst[i]
+                        .as_object_mut()
+                        .unwrap()
+                        .entry("delta")
+                        .or_insert(json!({}))
+                        .as_object_mut()
+                        .unwrap();
+                    for (k, v) in delta.as_object().into_iter().flatten() {
+                        if k == "content" || k == "reasoning_content" || k == "reasoning" {
+                            let cur = d.get(k).and_then(Value::as_str).unwrap_or("");
+                            let add = v.as_str().unwrap_or("");
+                            d.insert(k.clone(), json!(cur.to_string() + add));
+                        } else {
+                            d.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                if let Some(fin) = ch.get("finish_reason") {
+                    dst[i]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("finish_reason".into(), fin.clone());
+                }
+            }
+        }
+        if let Some(u) = obj.get("usage") {
+            let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+            self.resp.usage.input_tokens = g("prompt_tokens");
+            self.resp.usage.output_tokens = g("completion_tokens");
+            let cached = u
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            self.resp.usage.cache_read_input_tokens = cached;
+            self.resp.usage.cache_read_in_input = cached > 0;
+        }
+    }
+
+    pub fn finish(self) -> OpenAiResponse {
+        self.resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sse::SseParser;
+
+    fn run(text: &str, responses: bool) -> OpenAiResponse {
+        let mut parser = SseParser::new();
+        let mut r = ResponsesAccumulator::new();
+        let mut c = ChatCompletionsAccumulator::new();
+        for b in text.bytes() {
+            for ev in parser.feed(&[b]) {
+                if responses {
+                    r.feed(&ev);
+                } else {
+                    c.feed(&ev);
+                }
+            }
+        }
+        for ev in parser.finish() {
+            if responses {
+                r.feed(&ev);
+            } else {
+                c.feed(&ev);
+            }
+        }
+        if responses { r.finish() } else { c.finish() }
+    }
+
+    #[test]
+    fn codex_empty_completed_quirk() {
+        // Codex 实况：终态带空 output——累积必须保住 items（research/04 第一注意项）
+        let resp = run(
+            concat!(
+                "event: response.created\ndata: {\"response\":{\"id\":\"r1\",\"output\":[]}}\n\n",
+                "event: response.output_item.added\ndata: {\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\"}}\n\n",
+                "event: response.output_text.delta\ndata: {\"output_index\":0,\"delta\":\"答案是\"}\n\n",
+                "event: response.output_text.delta\ndata: {\"output_index\":0,\"delta\":\"42\"}\n\n",
+                "event: response.function_call_arguments.delta\ndata: {\"output_index\":1,\"delta\":\"{\\\"a\\\":1}\"}\n\n",
+                "event: response.completed\ndata: {\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":7,\"cached_tokens\":90}}}\n\n",
+            ),
+            true,
+        );
+        let out = resp.snapshot["output"].as_array().unwrap();
+        assert_eq!(out[0]["text"], "答案是42");
+        assert_eq!(out[1]["arguments"], "{\"a\":1}");
+        assert_eq!(resp.usage.input_tokens, 100);
+        assert_eq!(resp.usage.cache_read_input_tokens, 90);
+        assert!(resp.usage.cache_read_in_input, "OpenAI 嵌入口径");
+    }
+
+    #[test]
+    fn chat_completions_delta_merge() {
+        let resp = run(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"好\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            false,
+        );
+        assert_eq!(resp.snapshot["choices"][0]["delta"]["content"], "你好");
+        assert_eq!(resp.snapshot["choices"][0]["finish_reason"], "stop");
+        assert_eq!(resp.usage.input_tokens, 10);
+    }
+}

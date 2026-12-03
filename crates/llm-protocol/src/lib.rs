@@ -1,17 +1,22 @@
 //! # llm-protocol
 //!
-//! LLM 协议层（13 号工单实现）。接口签名见 `docs/05-architecture-decision.md` §四：
+//! LLM 协议层（13 号）。§16 的 `LlmProtocol` trait 落地 + 三协议实现：
 //!
-//! ```rust,ignore
-//! pub trait LlmProtocol: Send {
-//!     fn detect(flow: &HttpFlowMeta) -> DetectionScore;   // 支持自定义 endpoint
-//!     fn parse_request(&mut self, req: &RequestMeta) -> Result<LlmRequest>;
-//!     fn consume_response_event(&mut self, ev: &StreamEvent) -> Result<()>;
-//!     fn finish(self) -> Result<LlmResponse>;             // 携带完整性
-//! }
-//! ```
+//! - [`sse`]：SSE 字节流重组（§14 五条要求；claude-tap SSEReassembler 的 Rust 转世）
+//! - [`anthropic`]：Anthropic Messages 累积器
+//! - [`openai`]：OpenAI Responses（含 Codex 空 output 实况）+ Chat Completions
+//! - [`detect`]：provider 识别（host/path 特征 + 自定义 endpoint）
 //!
-//! 记录粒度（A03）：HTTP 按请求/响应对；WS 按调用标识关联。
-//! Unknown → 月度采样（A11，分类键 = 月份 + host + path）。
-//! 实现注意项（research/04）：Responses `completed` 可能带空 output；`[DONE]` 哨兵；
-//! `input_json_delta` 终止时不完整 JSON 保留原文；解析失败不阻止 Raw 保存（A05）。
+//! Unknown 月度采样（A11）的入口在 detect；记录粒度（A03：HTTP 按请求对、
+//! WS 按调用标识）由 14 号的存储层聚合。所有累积器防御式——畸形事件
+//! 计入 parser_errors，绝不 panic（A05：Raw 已在管道侧保存）。
+
+pub mod anthropic;
+pub mod detect;
+pub mod openai;
+pub mod sse;
+
+pub use anthropic::{AnthropicAccumulator, AnthropicResponse};
+pub use detect::{Provider, detect_provider};
+pub use openai::{ChatCompletionsAccumulator, OpenAiResponse, ResponsesAccumulator};
+pub use sse::{SseEvent, SseParser};
