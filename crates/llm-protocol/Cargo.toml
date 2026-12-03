@@ -1,0 +1,12 @@
+[package]
+name = "llm-inspector-llm-protocol"
+description = "LLM 协议解析：SSE framing + Anthropic/OpenAI Responses/Chat Completions + Unknown 采样（13 号实现）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+llm-inspector-trace-model.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "llm-inspector-trace-store"
+description = "存储：SQLite + blobs、脱敏强制、写成功才标 Complete、Unknown 月度样本（14 号实现）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+llm-inspector-trace-model.workspace = true
+
+[lints]
+workspace = true

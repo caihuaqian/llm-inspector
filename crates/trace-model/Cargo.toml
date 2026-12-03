@@ -1,0 +1,13 @@
+[package]
+name = "llm-inspector-trace-model"
+description = "观测事件与统一 trace 模型的最小类型（架构契约 2；A02/A04/A11 修订版）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "llm-inspector-capture-core"
+description = "OS 捕获层的平台无关契约：CapturedConnection / CaptureBackend（架构契约 3）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

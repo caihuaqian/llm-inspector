@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+clap = { version = "4", features = ["derive"] }
+
+# 内部 crate
+llm-inspector-capture-core = { path = "crates/capture-core" }
+llm-inspector-trace-model = { path = "crates/trace-model" }
+llm-inspector-tls-mitm = { path = "crates/tls-mitm" }
+llm-inspector-transport = { path = "crates/transport" }
+llm-inspector-llm-protocol = { path = "crates/llm-protocol" }
+llm-inspector-trace-store = { path = "crates/trace-store" }
+llm-inspector-export = { path = "crates/export" }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"

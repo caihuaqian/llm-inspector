@@ -1,0 +1,23 @@
+[package]
+name = "inspector-cli"
+description = "llm-inspector 命令行入口（08 骨架：子命令桩）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "llm-inspector"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+llm-inspector-capture-core.workspace = true
+llm-inspector-trace-model.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+
+[lints]
+workspace = true

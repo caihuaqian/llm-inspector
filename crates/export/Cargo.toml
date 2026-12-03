@@ -1,0 +1,12 @@
+[package]
+name = "llm-inspector-export"
+description = "导出：JSON / JSONL（14 号实现）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+llm-inspector-trace-model.workspace = true
+
+[lints]
+workspace = true

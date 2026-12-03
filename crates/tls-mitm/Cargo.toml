@@ -1,0 +1,12 @@
+[package]
+name = "llm-inspector-tls-mitm"
+description = "TLS 拦截：ClientHello peek / CA / 动态证书 / 双侧 rustls（09 号实现）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+llm-inspector-capture-core.workspace = true
+
+[lints]
+workspace = true
