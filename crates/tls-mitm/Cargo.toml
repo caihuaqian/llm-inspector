@@ -7,6 +7,24 @@ rust-version.workspace = true
 
 [dependencies]
 llm-inspector-capture-core.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+hyper-rustls.workspace = true
+rcgen.workspace = true
+moka.workspace = true
+time.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+http.workspace = true
+bytes.workspace = true
 
 [lints]
 workspace = true

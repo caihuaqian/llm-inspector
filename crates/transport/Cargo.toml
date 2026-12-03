@@ -8,6 +8,21 @@ rust-version.workspace = true
 [dependencies]
 llm-inspector-capture-core.workspace = true
 llm-inspector-trace-model.workspace = true
+llm-inspector-tls-mitm.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+hyper-rustls.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
 
 [lints]
 workspace = true

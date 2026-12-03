@@ -14,6 +14,8 @@ clap.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 llm-inspector-capture-core.workspace = true
+llm-inspector-tls-mitm.workspace = true
+llm-inspector-transport.workspace = true
 llm-inspector-trace-model.workspace = true
 
 [dev-dependencies]

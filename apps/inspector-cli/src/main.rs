@@ -1,6 +1,12 @@
-//! llm-inspector CLI 骨架（08 号）。子命令实现随 09-15 号逐步填充。
+//! llm-inspector CLI。09 号：ca 四动作 + 显式代理（TLS MITM + h1 转发）。
 
+mod ca_cmd;
+
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use llm_inspector_tls_mitm::{CaStore, DynamicCertAuthority};
+use std::net::SocketAddr;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
@@ -15,12 +21,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// CA 生命周期管理（09 号实现）。trust/untrust 必须用户显式执行，绝不静默改系统信任。
+    /// CA 生命周期管理。trust/untrust 必须显式执行，绝不静默修改系统信任。
     Ca {
         #[command(subcommand)]
         action: CaAction,
     },
-    /// 显式代理模式（Phase 1 验证形态，09-14 号实现）
+    /// 显式代理模式（Phase 1 验证形态：CONNECT + TLS MITM + h1 转发）
     Proxy {
         /// 监听地址
         #[arg(long, default_value = "127.0.0.1:8080")]
@@ -28,10 +34,8 @@ enum Command {
     },
     /// 透明捕获模式（Phase 3，15 号实现）
     Capture {
-        /// 按进程名捕获（子串匹配）
         #[arg(long, conflicts_with = "pid")]
         process: Option<String>,
-        /// 按 PID 捕获
         #[arg(long, conflicts_with = "process")]
         pid: Option<u32>,
     },
@@ -50,47 +54,63 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum CaAction {
-    /// 生成并安装本地 CA（不含信任）
+    /// 生成并落盘本地 CA（不含信任）
     Init,
-    /// 信任本地 CA（显式操作）
+    /// 信任本地 CA（显式操作，macOS 用户域）
     Trust,
     /// 取消信任
     Untrust,
-    /// 显示 CA 状态
+    /// 显示 CA 状态与指纹
     Show,
 }
 
-fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
-        Command::Ca { action } => {
-            println!("ca {action:?}：09 号工单实现（当前为骨架桩）");
-            Ok(())
-        }
-        Command::Proxy { listen } => {
-            println!("proxy（listen={listen}）：09-14 号工单实现（当前为骨架桩）");
-            Ok(())
-        }
+fn store() -> CaStore {
+    CaStore::new(CaStore::default_dir())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Ca { action } => match action {
+            CaAction::Init => ca_cmd::init(&store()),
+            CaAction::Trust => ca_cmd::trust(&store()),
+            CaAction::Untrust => ca_cmd::untrust(&store()),
+            CaAction::Show => ca_cmd::show(&store()),
+        },
+        Command::Proxy { listen } => run_proxy(&listen).await,
         Command::Capture { process, pid } => {
             let filter = match (process, pid) {
                 (Some(p), _) => format!("process={p}"),
                 (None, Some(pid)) => format!("pid={pid}"),
                 (None, None) => "any".to_string(),
             };
-            println!("capture（{filter}）：15 号工单实现（当前为骨架桩）");
-            Ok(())
+            bail!("capture（{filter}）：15 号工单实现")
         }
-        Command::List => {
-            println!("list：14 号工单实现（当前为骨架桩）");
-            Ok(())
-        }
-        Command::Show { call_id } => {
-            println!("show {call_id}：14 号工单实现（当前为骨架桩）");
-            Ok(())
-        }
-        Command::Export { format, output } => {
-            println!("export（{format} → {output}）：14 号工单实现（当前为骨架桩）");
-            Ok(())
-        }
+        Command::List => bail!("list：14 号工单实现"),
+        Command::Show { call_id: _ } => bail!("show：14 号工单实现"),
+        Command::Export { .. } => bail!("export：14 号工单实现"),
     }
+}
+
+async fn run_proxy(listen: &str) -> Result<()> {
+    let store = store();
+    let material = store
+        .load_at()
+        .context("加载 CA 失败——先运行：llm-inspector ca init")?;
+    let fingerprint = material.fingerprint();
+    let authority = Arc::new(DynamicCertAuthority::new(material, &[b"http/1.1"]));
+
+    let addr: SocketAddr = listen
+        .parse()
+        .with_context(|| format!("无效监听地址：{listen}"))?;
+    let proxy = llm_inspector_transport::explicit::ExplicitProxy::bind(addr, authority).await?;
+    println!("llm-inspector proxy（显式形态，Phase 1）");
+    println!("  监听      : {}", proxy.local_addr());
+    println!("  CA 指纹   : {fingerprint}");
+    println!("  客户端 ALPN: http/1.1（h2 随 11 号）");
+    println!(
+        "用法示例    : curl -x http://{} https://<目标>",
+        proxy.local_addr()
+    );
+    proxy.run().await
 }

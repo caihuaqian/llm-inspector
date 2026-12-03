@@ -8,3 +8,10 @@
 //! - 解析失败/存储失败不阻塞转发（A05/A04：写线程持续排空）
 //! - H1/H2 双侧由 hyper 处理（四组合已实测，research/03）
 //! - SSE 只透字节，framing 在 llm-protocol；WS frame 用 tokio-tungstenite 旁路解析
+//!
+//! ## 09 号现状
+//!
+//! [`explicit`] 实现显式代理形态（CONNECT + TLS MITM + h1 转发），
+//! 用于验证核心链路；观测旁路与 H2 随 10/11 号加入。
+
+pub mod explicit;

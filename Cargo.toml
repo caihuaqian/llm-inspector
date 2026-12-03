@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.85"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "net", "sync", "time", "process"] }
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -16,6 +16,18 @@ thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 clap = { version = "4", features = ["derive"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "server", "http1", "tokio"] }
+hyper-rustls = { version = "0.27", features = ["http1", "http2", "native-tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
+rustls-native-certs = "0.8"
+rcgen = { version = "0.14", features = ["x509-parser"] }
+moka = { version = "0.12", features = ["future"] }
+time = "0.3"
+sha2 = "0.10"
 
 # 内部 crate
 llm-inspector-capture-core = { path = "crates/capture-core" }
