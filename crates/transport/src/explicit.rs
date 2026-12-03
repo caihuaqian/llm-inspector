@@ -44,7 +44,7 @@ impl ExplicitProxy {
             .await
             .with_context(|| format!("监听 {listen} 失败"))?;
         let client = Client::builder(TokioExecutor::new())
-            .build(llm_inspector_tls_mitm::upstream_connector(Some(listen))?);
+            .build(llm_inspector_tls_mitm::upstream_connector()?);
         Ok(Self {
             listener,
             authority,
