@@ -1,14 +1,9 @@
-//! 09 号自动化验收：显式代理 + TLS MITM 全链路。
+//! MITM 核心验收（2026-12-04 修订：零监听、内存直驱，无任何代理入口）。
 //!
-//! 拓扑（全部本地、受控根）：
-//!   rustls 客户端（信任代理 CA）
-//!     → CONNECT → ExplicitProxy
-//!       → accept_tls（动态叶子证书）
-//!       → h1 转发 → hyper-rustls（信任上游 CA）
-//!         → 本地 TLS h1 上游（固定响应）
+//! 拓扑：rustls 客户端 ⇄ tokio duplex ⇄ accept_tls（动态证书）⇄ serve_proxied
+//!       ⇄ 上游客户端（受控根）⇄ 本地 TLS h1 上游。
 //!
-//! 断言：CONNECT 200 / TLS 握手成功（动态证书被信任）/ 响应回传 / 上游收到完整请求。
-//! 反向断言：不信任代理 CA 时握手失败。
+//! 断言：信任 CA 时全链路往返；不信任 CA 时客户端握手失败。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -16,26 +11,23 @@ use std::time::Duration;
 
 use anyhow::Result;
 use hyper_rustls::HttpsConnector;
-use llm_inspector_tls_mitm::upstream::Egress;
-use llm_inspector_tls_mitm::upstream::TunnelConnector;
-use llm_inspector_tls_mitm::{CaMaterial, CaStore, DynamicCertAuthority};
+use llm_inspector_tls_mitm::upstream::{Egress, TunnelConnector, connector_with};
+use llm_inspector_tls_mitm::{CaMaterial, CaStore, DynamicCertAuthority, accept_tls};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::server::TlsAcceptor;
 
 const BODY_MARKER: &str = "upstream-ok-09";
 
-/// 上游测试 PKI：CA + localhost 叶子（与代理 CA 完全独立）。**只生成一次**，
-/// 服务端证书与信任根必须来自同一套。
+/// 上游测试 PKI：CA + localhost 叶子（只生成一次，服务端证书与信任根同源）。
 struct UpstreamPki {
     leaf: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
@@ -95,7 +87,6 @@ async fn spawn_upstream(pki: &UpstreamPki) -> SocketAddr {
                 let (mut rd, mut wr) = tokio::io::split(tls);
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 1024];
-                // 读到请求头结束
                 loop {
                     match rd.read(&mut chunk).await {
                         Ok(0) | Err(_) => break,
@@ -107,164 +98,115 @@ async fn spawn_upstream(pki: &UpstreamPki) -> SocketAddr {
                         }
                     }
                 }
-                let req_text = String::from_utf8_lossy(&buf).into_owned();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     BODY_MARKER.len(),
                     BODY_MARKER
                 );
                 let _ = wr.write_all(resp.as_bytes()).await;
-                // 供断言：把收到的请求写到全局（简单起见用 println，测试里断言响应即可）
-                println!("[upstream] received request: {req_text}");
             });
         }
     });
     addr
 }
 
-fn connector_with_roots(roots: RootCertStore) -> HttpsConnector<TunnelConnector> {
-    llm_inspector_tls_mitm::upstream::connector_with(roots, Egress::Direct)
+fn client_cfg_with(roots: RootCertStore) -> Arc<ClientConfig> {
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
 }
 
-async fn connect_and_fetch(
-    proxy_addr: SocketAddr,
-    upstream_port: u16,
-    client_cfg: Arc<ClientConfig>,
-) -> Result<String> {
-    let mut tcp = TcpStream::connect(proxy_addr).await?;
-    tcp.write_all(
-        format!(
-            "CONNECT localhost:{upstream_port} HTTP/1.1\r\nHost: localhost:{upstream_port}\r\n\r\n"
+/// 内存直驱：客户端 ⇄ duplex ⇄ MITM 管道 ⇄ 上游。
+/// `material` 由调用方生成一次（客户端信任根与签证方必须同源——双生成=BadSignature）
+async fn roundtrip(client_cfg: Arc<ClientConfig>, material: CaMaterial) -> Result<String> {
+    // 1. MITM 材料与上游
+    let authority = DynamicCertAuthority::new(material, &[b"http/1.1"]);
+    let pki = upstream_pki();
+    let upstream_addr = spawn_upstream(&pki).await;
+
+    let mut upstream_roots = RootCertStore::empty();
+    upstream_roots.add(pki.ca.clone()).unwrap();
+    let connector: HttpsConnector<TunnelConnector> = connector_with(upstream_roots, Egress::Direct);
+    let client = Arc::new(
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .build(connector),
+    );
+
+    // 2. duplex：一端给客户端，一端给 MITM 管道
+    let (client_io, server_io) = tokio::io::duplex(8192);
+
+    // 服务侧：accept_tls → serve_proxied（authority 指向上游）
+    let server_task = tokio::spawn(async move {
+        let intercepted = accept_tls(&authority, server_io, Some("localhost")).await?;
+        llm_inspector_transport::forward::serve_proxied(
+            intercepted.stream,
+            format!("localhost:{}", upstream_addr.port()),
+            client,
         )
-        .as_bytes(),
-    )
-    .await?;
-    let mut rd = BufReader::new(tcp);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = rd.read_line(&mut line).await?;
-        if n == 0 {
-            anyhow::bail!("代理在 CONNECT 响应前断开");
-        }
-        if line == "\r\n" {
-            break;
-        }
-        if line.starts_with("HTTP/1.1 2") || line.starts_with("HTTP/1.0 2") {
-            // 继续读到空行
-        } else if line.starts_with("HTTP/") {
-            anyhow::bail!("CONNECT 失败：{line}");
-        }
-    }
-    // TLS 握手（SNI=localhost，信任代理 CA）
+        .await
+    });
+
+    // 3. 客户端：TLS 握手（信任/不信任 proxy CA 由 cfg 决定）+ h1 GET
     let connector = TlsConnector::from(client_cfg);
-    let tls = connector
-        .connect(
-            ServerName::try_from("localhost".to_string())?,
-            rd.into_inner(),
-        )
+    let mut tls = connector
+        .connect(ServerName::try_from("localhost".to_string())?, client_io)
         .await?;
-    let (mut rd, mut wr) = tokio::io::split(tls);
-    wr.write_all(b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    tls.write_all(b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await?;
     let mut resp = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), rd.read_to_end(&mut resp)).await??;
+    tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut resp)).await??;
+    server_task.await??;
     Ok(String::from_utf8_lossy(&resp).into_owned())
 }
 
 #[tokio::test]
 async fn mitm_roundtrip_with_trusted_ca() {
-    // 1. 代理 CA（临时目录）
-    let dir = std::env::temp_dir().join(format!("li09-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let store = CaStore::new(&dir);
-    let material: CaMaterial = store.init_at().unwrap();
-    let authority = Arc::new(DynamicCertAuthority::new(material, &[b"http/1.1"]));
-
-    // 2. 上游（独立 CA，一次性生成）
-    let pki = upstream_pki();
-    let upstream_addr = spawn_upstream(&pki).await;
-
-    // 3. 代理（上游连接器只信任上游 CA）
+    // 客户端信任根与 MITM 签证方同源（同一份 CaMaterial）
+    let material = CaMaterial::generate().unwrap();
+    let pem = material.cert_pem.clone();
     let mut roots = RootCertStore::empty();
-    roots.add(pki.ca.clone()).unwrap();
-    let proxy = llm_inspector_transport::explicit::ExplicitProxy::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        authority,
-    )
-    .await
-    .unwrap()
-    .with_upstream_connector(connector_with_roots(roots));
-    let proxy_addr = proxy.local_addr();
-    tokio::spawn(proxy.run());
-
-    // 4. 客户端：信任代理 CA
-    let mut client_roots = RootCertStore::empty();
-    client_roots
+    roots
         .add(
-            CertificateDer::pem_slice_iter(store.load_at().unwrap().cert_pem.as_bytes())
+            CertificateDer::pem_slice_iter(pem.as_bytes())
                 .next()
                 .transpose()
                 .unwrap()
                 .unwrap(),
         )
         .unwrap();
-    let mut client_cfg = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(client_roots)
-    .with_no_client_auth();
-    client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-    let resp = connect_and_fetch(proxy_addr, upstream_addr.port(), Arc::new(client_cfg))
+    let resp = roundtrip(client_cfg_with(roots), material)
         .await
         .expect("MITM 往返失败");
-
-    assert!(
-        resp.starts_with("HTTP/1.1 200"),
-        "响应行异常：{}\n[headers]\n{}",
-        resp.lines().next().unwrap_or(""),
-        resp.lines().take(8).collect::<Vec<_>>().join("\n")
-    );
+    assert!(resp.starts_with("HTTP/1.1 200"), "响应行异常：{resp}");
     assert!(resp.contains(BODY_MARKER), "响应体缺失标记：{resp}");
-    // 清理
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn mitm_fails_with_untrusted_ca() {
-    let dir = std::env::temp_dir().join(format!("li09u-{}", std::process::id()));
+    // 空信任根 → 客户端拒绝我们的动态证书 → 握手失败
+    let err = roundtrip(
+        client_cfg_with(RootCertStore::empty()),
+        CaMaterial::generate().unwrap(),
+    )
+    .await;
+    assert!(err.is_err(), "未信任 CA 时握手不应成功");
+}
+
+/// CaStore 落盘往返（权限语义在 09 手动验收覆盖）
+#[tokio::test]
+async fn ca_store_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("li-ca-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store = CaStore::new(&dir);
-    let material = store.init_at().unwrap();
-    let authority = Arc::new(DynamicCertAuthority::new(material, &[b"http/1.1"]));
-
-    let pki = upstream_pki();
-    let upstream_addr = spawn_upstream(&pki).await;
-    let mut roots = RootCertStore::empty();
-    roots.add(pki.ca.clone()).unwrap();
-    let proxy = llm_inspector_transport::explicit::ExplicitProxy::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        authority,
-    )
-    .await
-    .unwrap()
-    .with_upstream_connector(connector_with_roots(roots));
-    let proxy_addr = proxy.local_addr();
-    tokio::spawn(proxy.run());
-
-    // 空根 → 不信任代理 CA → 握手必须失败
-    let client_cfg = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(RootCertStore::empty())
-    .with_no_client_auth();
-
-    let err = connect_and_fetch(proxy_addr, upstream_addr.port(), Arc::new(client_cfg)).await;
-    assert!(err.is_err(), "未信任 CA 时握手不应成功");
+    let m = store.init_at().unwrap();
+    let fp = m.fingerprint();
+    let loaded = store.load_at().unwrap();
+    assert_eq!(fp, loaded.fingerprint());
     let _ = std::fs::remove_dir_all(&dir);
 }

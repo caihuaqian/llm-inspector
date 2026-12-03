@@ -1,12 +1,15 @@
-//! llm-inspector CLI。09 号：ca 四动作 + 显式代理（TLS MITM + h1 转发）。
+//! llm-inspector CLI。
+//!
+//! 产品边界（2026-12-04 裁定）：LIS 是**操作系统级观测组件**，不是代理工具。
+//! 数据入口只有 OS 交给 LIS 一条路（`capture` 子命令，15 号实现）。
+//! 本 CLI 不提供任何代理/监听类子命令；显式代理形态曾是 Phase 1 研发车辆，已退役。
 
 mod ca_cmd;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use llm_inspector_tls_mitm::{CaStore, DynamicCertAuthority};
+use llm_inspector_tls_mitm::CaStore;
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
@@ -26,16 +29,12 @@ enum Command {
         #[command(subcommand)]
         action: CaAction,
     },
-    /// 显式代理模式（Phase 1 验证形态：CONNECT + TLS MITM + h1 转发）
-    Proxy {
-        /// 监听地址
-        #[arg(long, default_value = "127.0.0.1:8080")]
-        listen: String,
-    },
-    /// 透明捕获模式（Phase 3，15 号实现）
+    /// 透明捕获（Phase 3，15 号实现）：OS 把目标进程的新建 flow 交给 LIS
     Capture {
+        /// 按进程名捕获（子串匹配）
         #[arg(long, conflicts_with = "pid")]
         process: Option<String>,
+        /// 按 PID 捕获
         #[arg(long, conflicts_with = "process")]
         pid: Option<u32>,
     },
@@ -68,8 +67,7 @@ fn store() -> CaStore {
     CaStore::new(CaStore::default_dir())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Ca { action } => match action {
             CaAction::Init => ca_cmd::init(&store()),
@@ -77,41 +75,17 @@ async fn main() -> Result<()> {
             CaAction::Untrust => ca_cmd::untrust(&store()),
             CaAction::Show => ca_cmd::show(&store()),
         },
-        Command::Proxy { listen } => run_proxy(&listen).await,
         Command::Capture { process, pid } => {
             let filter = match (process, pid) {
                 (Some(p), _) => format!("process={p}"),
                 (None, Some(pid)) => format!("pid={pid}"),
                 (None, None) => "any".to_string(),
             };
-            bail!("capture（{filter}）：15 号工单实现")
+            let _addr: Option<SocketAddr> = None;
+            bail!("capture（{filter}）：15 号工单实现（OS 级透明捕获，唯一产品入口）")
         }
         Command::List => bail!("list：14 号工单实现"),
         Command::Show { call_id: _ } => bail!("show：14 号工单实现"),
         Command::Export { .. } => bail!("export：14 号工单实现"),
     }
-}
-
-async fn run_proxy(listen: &str) -> Result<()> {
-    let store = store();
-    let material = store
-        .load_at()
-        .context("加载 CA 失败——先运行：llm-inspector ca init")?;
-    let fingerprint = material.fingerprint();
-    let authority = Arc::new(DynamicCertAuthority::new(material, &[b"http/1.1"]));
-
-    let addr: SocketAddr = listen
-        .parse()
-        .with_context(|| format!("无效监听地址：{listen}"))?;
-    let proxy = llm_inspector_transport::explicit::ExplicitProxy::bind(addr, authority).await?;
-    println!("llm-inspector proxy（显式形态，Phase 1）");
-    println!("  监听      : {}", proxy.local_addr());
-    println!("  CA 指纹   : {fingerprint}");
-    println!("  客户端 ALPN: http/1.1（h2 随 11 号）");
-    println!("  出网      : 直连（LIS 对代理零感知；出网路径由网络层决定，如 clash TUN）");
-    println!(
-        "用法示例    : curl -x http://{} https://<目标>",
-        proxy.local_addr()
-    );
-    proxy.run().await
 }

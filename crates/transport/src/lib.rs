@@ -9,9 +9,10 @@
 //! - H1/H2 双侧由 hyper 处理（四组合已实测，research/03）
 //! - SSE 只透字节，framing 在 llm-protocol；WS frame 用 tokio-tungstenite 旁路解析
 //!
-//! ## 09 号现状
+//! ## 产品边界（2026-12-04 裁定）
 //!
-//! [`explicit`] 实现显式代理形态（CONNECT + TLS MITM + h1 转发），
-//! 用于验证核心链路；观测旁路与 H2 随 10/11 号加入。
+//! **数据入口只有 OS 交给 LIS 一条路**（capture 后端 → CapturedConnection → 管道）。
+//! 本 crate 不监听任何端口、不对外提供代理/反代服务；显式代理形态曾是
+//! Phase 1 研发车辆，已退役（git 历史可查）。[`forward`] 是入口无关的转发基座。
 
-pub mod explicit;
+pub mod forward;
