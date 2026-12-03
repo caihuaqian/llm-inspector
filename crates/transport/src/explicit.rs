@@ -18,11 +18,11 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
-use llm_inspector_tls_mitm::upstream::TunnelConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ServerBuilder;
 use llm_inspector_tls_mitm::DynamicCertAuthority;
 use llm_inspector_tls_mitm::accept_tls;
+use llm_inspector_tls_mitm::upstream::TunnelConnector;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
@@ -44,7 +44,7 @@ impl ExplicitProxy {
             .await
             .with_context(|| format!("监听 {listen} 失败"))?;
         let client = Client::builder(TokioExecutor::new())
-            .build(llm_inspector_tls_mitm::upstream_connector()?);
+            .build(llm_inspector_tls_mitm::upstream_connector(Some(listen))?);
         Ok(Self {
             listener,
             authority,

@@ -104,10 +104,14 @@ async fn run_proxy(listen: &str) -> Result<()> {
         .parse()
         .with_context(|| format!("无效监听地址：{listen}"))?;
     let proxy = llm_inspector_transport::explicit::ExplicitProxy::bind(addr, authority).await?;
+    let egress = llm_inspector_tls_mitm::upstream::Egress::resolve(Some(addr));
     println!("llm-inspector proxy（显式形态，Phase 1）");
     println!("  监听      : {}", proxy.local_addr());
     println!("  CA 指纹   : {fingerprint}");
     println!("  客户端 ALPN: http/1.1（h2 随 11 号）");
+    println!(
+        "  出网方式  : {egress:?}（跟随环境：env 代理 → 系统代理 → 直连；LIS 自身无代理配置）"
+    );
     println!(
         "用法示例    : curl -x http://{} https://<目标>",
         proxy.local_addr()
