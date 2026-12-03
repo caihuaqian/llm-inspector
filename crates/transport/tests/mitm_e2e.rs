@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use hyper_rustls::HttpsConnector;
-use hyper_util::client::legacy::connect::HttpConnector;
+use llm_inspector_tls_mitm::upstream::Egress;
+use llm_inspector_tls_mitm::upstream::TunnelConnector;
 use llm_inspector_tls_mitm::{CaMaterial, CaStore, DynamicCertAuthority};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
@@ -121,20 +122,8 @@ async fn spawn_upstream(pki: &UpstreamPki) -> SocketAddr {
     addr
 }
 
-fn connector_with_roots(roots: RootCertStore) -> HttpsConnector<HttpConnector> {
-    let cfg = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(cfg)
-        .https_or_http()
-        .enable_http1()
-        .enable_http2()
-        .build()
+fn connector_with_roots(roots: RootCertStore) -> HttpsConnector<TunnelConnector> {
+    llm_inspector_tls_mitm::upstream::connector_with(roots, Egress::Direct)
 }
 
 async fn connect_and_fetch(

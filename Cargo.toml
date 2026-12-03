@@ -28,6 +28,7 @@ rcgen = { version = "0.14", features = ["x509-parser"] }
 moka = { version = "0.12", features = ["future"] }
 time = "0.3"
 sha2 = "0.10"
+tower-service = "0.3"
 
 # 内部 crate
 llm-inspector-capture-core = { path = "crates/capture-core" }

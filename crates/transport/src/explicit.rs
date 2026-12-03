@@ -18,7 +18,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
+use llm_inspector_tls_mitm::upstream::TunnelConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ServerBuilder;
 use llm_inspector_tls_mitm::DynamicCertAuthority;
@@ -26,7 +26,7 @@ use llm_inspector_tls_mitm::accept_tls;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
-type ProxyClient = Client<HttpsConnector<HttpConnector>, Incoming>;
+type ProxyClient = Client<HttpsConnector<TunnelConnector>, Incoming>;
 pub type BoxedBody = BoxBody<Bytes, hyper::Error>;
 pub type ResponseResult = std::result::Result<Response<BoxedBody>, std::convert::Infallible>;
 
@@ -53,7 +53,7 @@ impl ExplicitProxy {
     }
 
     /// 测试钩子：注入自定义上游连接器（e2e 用受控根）。
-    pub fn with_upstream_connector(mut self, connector: HttpsConnector<HttpConnector>) -> Self {
+    pub fn with_upstream_connector(mut self, connector: HttpsConnector<TunnelConnector>) -> Self {
         self.client = Client::builder(TokioExecutor::new()).build(connector);
         self
     }
