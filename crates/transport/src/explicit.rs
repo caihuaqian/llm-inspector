@@ -143,8 +143,17 @@ async fn handle_upgraded(
     let fallback_host = authority_str.rsplit_once(':').map(|(h, _)| h.to_string());
     let intercepted = accept_tls(authority, io, fallback_host.as_deref()).await?;
 
-    // URI authority 用 CONNECT 的完整 host:port（server_name 仅用于签证书）
-    let uri_authority = authority_str.to_string();
+    // 上游 URI：SNI 主机名 + CONNECT authority 的端口。
+    // 透明捕获场景 destination 是已解析 IP——若用 IP 当 SNI/Host，
+    // 上游证书通常不含 IP SAN 会导致验证失败（baidu 实测踩坑）。
+    let sni_host = intercepted.server_name.clone();
+    let port = authority_str
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok());
+    let uri_authority = match port {
+        Some(p) if p != 443 => format!("{sni_host}:{p}"),
+        _ => sni_host,
+    };
     let service = service_fn(move |req| {
         let client = client.clone();
         let authority = uri_authority.clone();
@@ -180,8 +189,26 @@ async fn forward(
         parts.uri = uri;
     }
     let req = Request::from_parts(parts, body);
+    // 临时观测预览（10 号旁路管道的先行版）：INSPECTOR_PREVIEW=1 时打印请求行与响应状态
+    let preview = std::env::var("INSPECTOR_PREVIEW").is_ok_and(|v| v == "1");
+    if preview {
+        eprintln!(
+            "[preview] → {} {} (client={})",
+            req.method(),
+            req.uri(),
+            req.extensions()
+                .get::<SocketAddr>()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "unknown".into())
+        );
+    }
     match client.request(req).await {
-        Ok(res) => Ok(res.map(|b| b.boxed())),
+        Ok(res) => {
+            if preview {
+                eprintln!("[preview] ← {} {:?}", res.status(), res.version());
+            }
+            Ok(res.map(|b| b.boxed()))
+        }
         Err(e) => {
             let mut chain = e.to_string();
             let mut src = std::error::Error::source(&e);
