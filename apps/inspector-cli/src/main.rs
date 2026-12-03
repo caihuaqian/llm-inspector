@@ -76,7 +76,7 @@ async fn run_capture(filter: CaptureFilter) -> Result<()> {
         .context("加载 CA 失败——先运行：llm-inspector ca init && llm-inspector ca trust")?;
     let authority = Arc::new(llm_inspector_tls_mitm::DynamicCertAuthority::new(
         material,
-        &[b"http/1.1"],
+        llm_inspector_tls_mitm::CLIENT_ALPN,
     ));
 
     let jsonl = std::env::var("HOME")

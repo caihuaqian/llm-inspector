@@ -142,6 +142,9 @@ where
                 .build()
                 .unwrap_or_else(|_| parts.uri.clone());
             parts.uri = uri;
+            // 版本归一：入站可能是 h2，上游连接可能是 h1——hyper 按连接协商，
+            // 请求对象必须重置为 h1，否则 h2 请求进 h1 连接报 UserUnsupportedVersion
+            parts.version = hyper::Version::HTTP_11;
             let req = Request::from_parts(parts, req_body);
 
             match client.request(req).await {
@@ -152,14 +155,10 @@ where
                         headers: sanitize_headers(&header_vec(res.headers())),
                     }))
                     .await;
-                    let resp_body = tee_body(
-                        res.into_body(),
-                        obs,
-                        budget,
-                        flow,
-                        Direction::ServerToClient,
-                    );
-                    Ok(Response::new(resp_body))
+                    // 保留上游响应 parts（状态+头）；只替换 body 为 tee 版
+                    let (parts, body) = res.into_parts();
+                    let resp_body = tee_body(body, obs, budget, flow, Direction::ServerToClient);
+                    Ok(Response::from_parts(parts, resp_body))
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "上游请求失败");

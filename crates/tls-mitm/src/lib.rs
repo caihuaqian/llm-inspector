@@ -17,5 +17,8 @@ pub mod intercept;
 pub mod upstream;
 
 pub use ca::{CaMaterial, CaStore, DynamicCertAuthority};
+
+/// 对客户端通告的 ALPN（11 号起含 h2；hyper auto server 嗅探 preface 双协议）。
+pub const CLIENT_ALPN: &[&[u8]] = &[b"h2", b"http/1.1"];
 pub use intercept::{Intercepted, accept_tls};
 pub use upstream::upstream_connector;
