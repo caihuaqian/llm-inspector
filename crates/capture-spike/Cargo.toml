@@ -1,0 +1,15 @@
+[package]
+name = "llm-inspector-capture-spike"
+description = "研发用捕获后端：直接消费 mitmproxy 扩展的 unix socket IPC（10 号；15 号由 B2 产品后端替代）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+llm-inspector-capture-core.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

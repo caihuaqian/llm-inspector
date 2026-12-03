@@ -10,8 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use hyper_rustls::HttpsConnector;
-use llm_inspector_tls_mitm::upstream::{Egress, TunnelConnector, connector_with};
+use llm_inspector_tls_mitm::upstream::{Egress, connector_with};
 use llm_inspector_tls_mitm::{CaMaterial, CaStore, DynamicCertAuthority, accept_tls};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
@@ -130,24 +129,31 @@ async fn roundtrip(client_cfg: Arc<ClientConfig>, material: CaMaterial) -> Resul
     let pki = upstream_pki();
     let upstream_addr = spawn_upstream(&pki).await;
 
+    // 2. duplex：一端给客户端，一端给 MITM 管道（观测版 serve，无消费者也可跑——
+    //    配额初始即满，测试流量极小）
+    let (_obs_rx, _obs_budget, obs) = llm_inspector_transport::observe::ObsSink::new(64, 1 << 20);
     let mut upstream_roots = RootCertStore::empty();
     upstream_roots.add(pki.ca.clone()).unwrap();
-    let connector: HttpsConnector<TunnelConnector> = connector_with(upstream_roots, Egress::Direct);
-    let client = Arc::new(
-        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-            .build(connector),
+    let factory = llm_inspector_transport::forward::UpstreamFactory::with_direct_connector(
+        connector_with(upstream_roots, Egress::Direct),
     );
-
-    // 2. duplex：一端给客户端，一端给 MITM 管道
+    let budget = std::sync::Arc::new(llm_inspector_transport::observe::FlowBudget::new(
+        8 * 1024 * 1024,
+    ));
     let (client_io, server_io) = tokio::io::duplex(8192);
 
-    // 服务侧：accept_tls → serve_proxied（authority 指向上游）
+    // 服务侧：accept_tls → serve_observed（authority 指向上游）
     let server_task = tokio::spawn(async move {
         let intercepted = accept_tls(&authority, server_io, Some("localhost")).await?;
-        llm_inspector_transport::forward::serve_proxied(
+        llm_inspector_transport::forward::serve_observed(
             intercepted.stream,
+            "https",
             format!("localhost:{}", upstream_addr.port()),
-            client,
+            None,
+            llm_inspector_trace_model::FlowId(1),
+            obs,
+            budget,
+            &factory,
         )
         .await
     });

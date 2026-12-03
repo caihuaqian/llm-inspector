@@ -1,0 +1,352 @@
+//! 捕获入口三分支（10 号）：`CapturedConnection` → 路由 → 观测转发。
+//!
+//! 首 bytes 判型（hudsucker `process_connect` 的形状，research/03）：
+//! - `CONNECT ` → 代理协议流量（环回腿：agent→本机代理，19 号实测形态）
+//! - `0x16 0x03` → TLS ClientHello（直连腿）
+//! - 其他 → 明文 HTTP（如本机推理服务）
+//!
+//! 不可解密/无法处理 → 盲隧道透传（R05：不掐断、不谎报）。
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use llm_inspector_capture_core::{CapturedConnection, Destination};
+use llm_inspector_tls_mitm::{DynamicCertAuthority, accept_tls};
+use llm_inspector_trace_model::FlowId;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::net::TcpStream;
+
+use crate::forward::{UpstreamFactory, serve_observed};
+use crate::observe::{FlowBudget, ObsSink, SinkEvent};
+use llm_inspector_trace_model::{
+    Completeness, EndReason, FlowMeta, FlowRecord, IncompleteReason, ObsEvent,
+};
+
+/// 单 flow 观测字节预算默认值（契约 4）。
+pub const DEFAULT_FLOW_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// 管道上下文（capture 会话每连接共享）。
+pub struct PipelineCtx {
+    pub authority: Arc<DynamicCertAuthority>,
+    pub factory: UpstreamFactory,
+    pub obs: ObsSink,
+    pub flow_budget_max: u64,
+}
+
+/// 处理一条被捕获的连接直至结束（三分支路由 + 观测生命周期）。
+pub async fn handle_captured(conn: CapturedConnection, ctx: Arc<PipelineCtx>) {
+    let flow = FlowId(conn.id.0);
+    let meta = flatten_meta(&conn);
+    ctx.obs
+        .emit(SinkEvent::Flow(ObsEvent::FlowStart { flow: meta }))
+        .await;
+
+    let budget = Arc::new(FlowBudget::new(ctx.flow_budget_max));
+    let mut peek = PeekIo::new(conn.stream);
+
+    let outcome: std::result::Result<EndReason, String> = async {
+        let first = peek.peek(8).await.map_err(|e| format!("peek 失败: {e}"))?;
+        if first.starts_with(b"CONNECT ") {
+            handle_connect_flow(peek, &conn.destination, &ctx, &budget, flow).await
+        } else if first.starts_with(&[0x16, 0x03]) {
+            handle_tls_flow(peek, &conn.destination, &ctx, &budget, flow).await
+        } else {
+            handle_plain_flow(peek, &conn.destination, &ctx, &budget, flow).await
+        }
+    }
+    .await;
+
+    let end_reason = match outcome {
+        Ok(r) => r,
+        Err(e) => EndReason::Error(e),
+    };
+    let completeness = if budget.exceeded() {
+        Completeness::Incomplete {
+            reason: IncompleteReason::Truncated,
+        }
+    } else {
+        // A04：写成功才标 Complete 由 14 号存储层最终判定；v1 管道侧默认 Complete
+        Completeness::Complete
+    };
+    ctx.obs
+        .emit(SinkEvent::Flow(ObsEvent::FlowEnd {
+            flow,
+            record: FlowRecord {
+                end_reason,
+                completeness,
+            },
+        }))
+        .await;
+}
+
+/// CapturedConnection → FlowMeta（纯数据摊平，方向：上游→trace-model）。
+fn flatten_meta(conn: &CapturedConnection) -> FlowMeta {
+    FlowMeta {
+        flow: FlowId(conn.id.0),
+        pid: conn.process.as_ref().map(|p| p.pid),
+        process_name: conn.process.as_ref().and_then(|p| p.name.clone()),
+        destination: format!("{}:{}", conn.destination.host(), conn.destination.port()),
+        scheme: "tcp".into(), // 入口层尚不知 scheme；三分支后在 HTTP 事件里补
+        alpn: None,
+    }
+}
+
+/// `CONNECT host:port HTTP/x` 流量：环回腿（agent→本机代理）。
+async fn handle_connect_flow<S>(
+    mut peek: PeekIo<S>,
+    original_dest: &Destination,
+    ctx: &Arc<PipelineCtx>,
+    budget: &Arc<FlowBudget>,
+    flow: llm_inspector_trace_model::FlowId,
+) -> std::result::Result<EndReason, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // 读完整请求头：请求行 + 若干头行 + 空行（HTTP 语义；curl 的 CONNECT
+    // 带 Host/Proxy-Connection 等头，必须全部消费掉才能见到 TLS ClientHello）
+    let mut request_line: Option<String> = None;
+    let mut total = 0usize;
+    loop {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\n") {
+            let mut b = [0u8; 1];
+            match peek.read_exact(&mut b).await {
+                Ok(_) => line.push(b[0]),
+                Err(e) => return Err(format!("读 CONNECT 头失败: {e}")),
+            }
+        }
+        total += line.len();
+        if total > 8192 {
+            return Err("CONNECT 头过长".into());
+        }
+        let s = String::from_utf8_lossy(&line).into_owned();
+        let trimmed = s.trim_end();
+        if trimmed.is_empty() {
+            break; // 空行 = 请求头结束
+        }
+        if request_line.is_none() {
+            request_line = Some(trimmed.to_string());
+        }
+    }
+    let line_str = request_line.ok_or("未见 CONNECT 请求行")?;
+    let target = line_str
+        .split_whitespace()
+        .nth(1)
+        .ok_or("CONNECT 行无目标")?
+        .to_string();
+    let (host, port) = target.rsplit_once(':').ok_or("CONNECT 目标无端口")?;
+    let port: u16 = port.parse().map_err(|_| "端口无效")?;
+
+    // 代理协议应答：agent 在收到 200 后才发送 TLS ClientHello——
+    // 我们处于代理位置（flow 的收件人），必须维持协议（不改变目标行为）
+    tokio::io::AsyncWriteExt::write_all(&mut peek, b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .map_err(|e| format!("回 CONNECT 200 失败: {e}"))?;
+
+    let via = resolve_via(original_dest);
+    mitm_and_serve(peek, host, port, via, "https", ctx, budget, flow).await
+}
+
+/// TLS 直连腿。
+async fn handle_tls_flow<S>(
+    peek: PeekIo<S>,
+    dest: &Destination,
+    ctx: &Arc<PipelineCtx>,
+    budget: &Arc<FlowBudget>,
+    flow: llm_inspector_trace_model::FlowId,
+) -> std::result::Result<EndReason, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (host, port) = (dest.host(), dest.port());
+    match mitm_and_serve(peek, &host, port, None, "https", ctx, budget, flow).await {
+        Err(e) if e.starts_with("TLS:") => {
+            // MITM 失败（形如坏握手）。v1 如实记录错误结束；
+            // 完整的"失败续传盲隧道"（含已缓冲字节回放）在 12 号实现（R05）。
+            tracing::debug!(error = %e, "MITM 失败（12 号完善盲隧道续传）");
+            Err(e)
+        }
+        other => other,
+    }
+}
+
+/// 明文 HTTP（如本机推理）。
+async fn handle_plain_flow<S>(
+    peek: PeekIo<S>,
+    dest: &Destination,
+    ctx: &Arc<PipelineCtx>,
+    budget: &Arc<FlowBudget>,
+    flow: llm_inspector_trace_model::FlowId,
+) -> std::result::Result<EndReason, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let authority = format!("{}:{}", dest.host(), dest.port());
+    serve_observed(
+        peek,
+        "http",
+        authority,
+        None,
+        flow,
+        ctx.obs.clone(),
+        Arc::clone(budget),
+        &ctx.factory,
+    )
+    .await
+    .map_err(|e| format!("明文服务: {e}"))
+    .map(|()| EndReason::Eof)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn mitm_and_serve<S>(
+    peek: PeekIo<S>,
+    host: &str,
+    port: u16,
+    via: Option<SocketAddr>,
+    scheme: &str,
+    ctx: &Arc<PipelineCtx>,
+    budget: &Arc<FlowBudget>,
+    flow: llm_inspector_trace_model::FlowId,
+) -> std::result::Result<EndReason, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let intercepted = accept_tls(&ctx.authority, peek, Some(host))
+        .await
+        .map_err(|e| format!("TLS: {e}"))?;
+    let authority = format!("{}:{}", intercepted.server_name, port);
+    serve_observed(
+        intercepted.stream,
+        scheme,
+        authority,
+        via,
+        flow,
+        ctx.obs.clone(),
+        Arc::clone(budget),
+        &ctx.factory,
+    )
+    .await
+    .map_err(|e| format!("服务: {e}"))
+    .map(|()| EndReason::Eof)
+}
+
+fn resolve_via(dest: &Destination) -> Option<SocketAddr> {
+    match dest {
+        Destination::Resolved(addr) if addr.ip().is_loopback() => Some(*addr),
+        _ => None,
+    }
+}
+
+/// 盲隧道：与原始目的地裸中继（R05）。
+/// 12 号接入 MITM 失败/非目标流量的续传路径（含已缓冲字节回放）。
+#[allow(dead_code)]
+pub async fn blind_tunnel<S>(
+    mut stream: S,
+    dest: &Destination,
+) -> std::result::Result<EndReason, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let addr = resolve_dest(dest)
+        .await
+        .map_err(|e| format!("解析目的地: {e}"))?;
+    let mut tcp = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("盲隧道连接: {e}"))?;
+    tokio::io::copy_bidirectional(&mut stream, &mut tcp)
+        .await
+        .map_err(|e| format!("盲隧道中继: {e}"))?;
+    Ok(EndReason::Eof)
+}
+
+async fn resolve_dest(dest: &Destination) -> std::io::Result<SocketAddr> {
+    match dest {
+        Destination::Resolved(a) => Ok(*a),
+        Destination::Hostname(h, p) => {
+            let mut addrs = tokio::net::lookup_host((h.as_str(), *p)).await?;
+            addrs
+                .next()
+                .ok_or_else(|| std::io::Error::other(format!("hostname 无解析结果: {h}")))
+        }
+    }
+}
+
+// ---------- PeekIo：窥视不消费 ----------
+
+pub struct PeekIo<S> {
+    inner: S,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<S> PeekIo<S> {
+    pub fn new(inner: S) -> Self {
+        PeekIo {
+            inner,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    /// 读满 n 字节进缓冲（不消费）；EOF 时返回已读部分。
+    pub async fn peek(&mut self, n: usize) -> std::io::Result<&[u8]>
+    where
+        S: AsyncRead + Unpin,
+    {
+        let mut chunk = [0u8; 256];
+        while self.buf.len() < n {
+            let r = self.inner.read(&mut chunk).await?;
+            if r == 0 {
+                break; // EOF
+            }
+            self.buf.extend_from_slice(&chunk[..r]);
+        }
+        Ok(&self.buf[..self.buf.len().min(n)])
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PeekIo<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if this.pos < this.buf.len() {
+            let n = (this.buf.len() - this.pos).min(buf.remaining());
+            let start = this.pos;
+            buf.put_slice(&this.buf[start..start + n]);
+            this.pos += n;
+            if this.pos == this.buf.len() {
+                this.buf.clear();
+                this.pos = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PeekIo<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::result::Result<usize, std::io::Error>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}

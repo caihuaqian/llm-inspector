@@ -114,6 +114,8 @@ pub enum ObsEvent {
 pub enum HttpObsEvent {
     RequestStart {
         flow: FlowId,
+        method: String,
+        path: String,
         headers: Vec<(String, String)>,
         scheme: String,
     },

@@ -6,10 +6,11 @@
 
 mod ca_cmd;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use llm_inspector_capture_core::{CaptureBackend, CaptureFilter};
 use llm_inspector_tls_mitm::CaStore;
-use std::net::SocketAddr;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
@@ -67,7 +68,56 @@ fn store() -> CaStore {
     CaStore::new(CaStore::default_dir())
 }
 
-fn main() -> Result<()> {
+/// 透明捕获主循环（10 号：SpikeBackend 研发后端 + 观测管道 + JSONL 落盘）。
+async fn run_capture(filter: CaptureFilter) -> Result<()> {
+    let store = store();
+    let material = store
+        .load_at()
+        .context("加载 CA 失败——先运行：llm-inspector ca init && llm-inspector ca trust")?;
+    let authority = Arc::new(llm_inspector_tls_mitm::DynamicCertAuthority::new(
+        material,
+        &[b"http/1.1"],
+    ));
+
+    let jsonl = std::env::var("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".llm-inspector/traces.jsonl"))
+        .unwrap_or_else(|_| "traces.jsonl".into());
+    let (rx, budget_sem, obs) = llm_inspector_transport::observe::ObsSink::new(
+        1024,
+        llm_inspector_transport::observe::DEFAULT_BUDGET_BYTES,
+    );
+    llm_inspector_transport::observe::spawn_observer(rx, budget_sem, Some(&jsonl))
+        .context("启动观测消费线程失败")?;
+
+    let ctx = Arc::new(llm_inspector_transport::entry::PipelineCtx {
+        authority,
+        factory: llm_inspector_transport::forward::UpstreamFactory::new()?,
+        obs,
+        flow_budget_max: llm_inspector_transport::entry::DEFAULT_FLOW_BUDGET,
+    });
+
+    println!("llm-inspector capture（OS 级透明捕获 · SpikeBackend 研发后端）");
+    println!("  观测输出  : {}", jsonl.display());
+    println!("  提示      : Ctrl-C 停止；已运行进程的存量连接不被接管（如实）");
+
+    let backend = llm_inspector_capture_spike::SpikeBackend::new(
+        llm_inspector_capture_spike::SpikeBackend::default_socket(),
+    );
+    let mut session = backend.start(filter).await?;
+    loop {
+        let Some(conn) = session.next_connection().await else {
+            break;
+        };
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move {
+            llm_inspector_transport::entry::handle_captured(conn, ctx).await;
+        });
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Ca { action } => match action {
             CaAction::Init => ca_cmd::init(&store()),
@@ -77,12 +127,11 @@ fn main() -> Result<()> {
         },
         Command::Capture { process, pid } => {
             let filter = match (process, pid) {
-                (Some(p), _) => format!("process={p}"),
-                (None, Some(pid)) => format!("pid={pid}"),
-                (None, None) => "any".to_string(),
+                (Some(p), _) => CaptureFilter::ProcessName(p),
+                (None, Some(pid)) => CaptureFilter::Pid(pid),
+                (None, None) => CaptureFilter::Any,
             };
-            let _addr: Option<SocketAddr> = None;
-            bail!("capture（{filter}）：15 号工单实现（OS 级透明捕获，唯一产品入口）")
+            run_capture(filter).await
         }
         Command::List => bail!("list：14 号工单实现"),
         Command::Show { call_id: _ } => bail!("show：14 号工单实现"),

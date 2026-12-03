@@ -15,4 +15,6 @@
 //! 本 crate 不监听任何端口、不对外提供代理/反代服务；显式代理形态曾是
 //! Phase 1 研发车辆，已退役（git 历史可查）。[`forward`] 是入口无关的转发基座。
 
+pub mod entry;
 pub mod forward;
+pub mod observe;

@@ -32,6 +32,7 @@ tower-service = "0.3"
 
 # 内部 crate
 llm-inspector-capture-core = { path = "crates/capture-core" }
+llm-inspector-capture-spike = { path = "crates/capture-spike" }
 llm-inspector-trace-model = { path = "crates/trace-model" }
 llm-inspector-tls-mitm = { path = "crates/tls-mitm" }
 llm-inspector-transport = { path = "crates/transport" }

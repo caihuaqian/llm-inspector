@@ -133,10 +133,35 @@ pub trait CaptureBackend {
     ) -> impl std::future::Future<Output = anyhow::Result<CaptureSession>> + Send;
 }
 
-/// 一次捕获会话。
+/// 捕获会话的停止信号（幂等；观察者视角是单次通知）。
+pub type CaptureStop = tokio::sync::watch::Sender<bool>;
+
+/// 一次捕获会话（契约 3：事件获取、停止、资源清理）。
 ///
-/// 08 骨架占位：`next_connection` 与 `stop` 的最终形态由 10/15 号补全
-/// （契约 3：事件获取、停止、资源清理；stop 幂等；Drop 恢复系统状态）。
+/// - [`CaptureSession::next_connection`]：逐条取出 OS 交来的连接
+/// - `stop` 幂等；`Drop` 时自动触发（后台实现的清理各自监听该信号，
+///   平台后端负责恢复系统状态，如隧道下线）
 pub struct CaptureSession {
-    _private: (),
+    rx: tokio::sync::mpsc::Receiver<CapturedConnection>,
+    stop: CaptureStop,
+}
+
+impl CaptureSession {
+    pub fn new(rx: tokio::sync::mpsc::Receiver<CapturedConnection>, stop: CaptureStop) -> Self {
+        Self { rx, stop }
+    }
+
+    /// 取下一条被捕获的连接（会话停止后返回 None）。
+    pub async fn next_connection(&mut self) -> Option<CapturedConnection> {
+        self.rx.recv().await
+    }
+
+    /// 停止捕获（幂等）。
+    pub fn stop(&self) {
+        let _ = self.stop.send(true);
+    }
+
+    pub fn stop_handle(&self) -> CaptureStop {
+        self.stop.clone()
+    }
 }
