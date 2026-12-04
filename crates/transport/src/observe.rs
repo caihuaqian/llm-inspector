@@ -158,16 +158,17 @@ fn preview(bytes: &[u8]) -> Option<String> {
 struct FlowTracker {
     provider: llm_inspector_llm_protocol::Provider,
     request_body: Vec<u8>,
-    /// 层 3 body 指纹待查（路径 Unknown 时置 true，body 首次到手后查）
+    /// 层 3 body 指纹待查（路径 Unknown 时置 true，body 到手后持续重试）
     pending_body_check: bool,
-    /// 请求体可能是压缩的（R06：content-encoding 解码后再解析）
-    request_encoding: ContentEncoding,
+    /// 请求体的 content-encoding（"zstd"/"gzip"/"br"/identity）
+    request_encoding_kind: Encoding,
     sse: llm_inspector_llm_protocol::SseParser,
     acc: AccKind,
     response_started: bool,
-    response_encoding: ContentEncoding,
-    /// 响应侧已喂给 SSE parser 的字节数（push 全量返回时只喂增量）
-    sse_fed_len: usize,
+    response_encoding_kind: Encoding,
+    /// 响应原始字节（压缩则累积此处，FlowEnd 一次性解压——照抄 claude-tap
+    /// `_decode_request_body_for_trace` 的一次性解压模式，消除 O(N²)）
+    response_raw: Vec<u8>,
 }
 
 /// 观测侧的实体解码（R06：压缩原文已在管道侧完整保留，此处解出语义层）。
@@ -177,6 +178,37 @@ struct ContentEncoding {
     /// 解压累计（契约 4：解压后 32MB 上限）
     decompressed: u64,
     pending: Vec<u8>,
+}
+
+
+/// 一次性解压（照抄 claude-tap `_decode_request_body_for_trace` 的模式）。
+/// Identity 直通；gzip/zstd/br 全量解压一次；失败返回原始字节（可追溯）。
+fn decompress_once(data: &[u8], kind: Encoding) -> Vec<u8> {
+    match kind {
+        Encoding::Identity => data.to_vec(),
+        Encoding::Gzip => {
+            let mut d = flate2::read::MultiGzDecoder::new(std::io::Cursor::new(data));
+            let mut out = Vec::new();
+            std::io::Read::read_to_end(&mut d, &mut out).unwrap_or_default();
+            out
+        }
+        Encoding::Zstd => {
+            match zstd::stream::read::Decoder::new(std::io::Cursor::new(data)) {
+                Ok(mut d) => {
+                    let mut out = Vec::new();
+                    std::io::Read::read_to_end(&mut d, &mut out).unwrap_or_default();
+                    out
+                }
+                Err(_) => data.to_vec(),
+            }
+        }
+        Encoding::Br => {
+            let mut d = brotli::Decompressor::new(std::io::Cursor::new(data), 4096);
+            let mut out = Vec::new();
+            std::io::Read::read_to_end(&mut d, &mut out).unwrap_or_default();
+            out
+        }
+    }
 }
 
 #[derive(Default, PartialEq, Clone, Copy)]
@@ -280,16 +312,17 @@ impl FlowTracker {
             p::Provider::Unknown => AccKind::None,
         };
         let pending_body_check = matches!(provider, llm_inspector_llm_protocol::Provider::Unknown);
+        let req_enc = ContentEncoding::set_from_headers(req_headers);
         FlowTracker {
             provider,
             pending_body_check,
             request_body: Vec::new(),
-            request_encoding: ContentEncoding::set_from_headers(req_headers),
+            request_encoding_kind: req_enc.kind,
             sse: p::SseParser::new(),
             acc,
             response_started: false,
-            response_encoding: ContentEncoding::default(),
-            sse_fed_len: 0,
+            response_encoding_kind: Encoding::Identity,
+            response_raw: Vec::new(),
         }
     }
 
@@ -308,9 +341,24 @@ impl FlowTracker {
         now_ms: u64,
         flow: u64,
     ) -> Option<(JsonlRecord<'static>, Option<String>, Option<String>)> {
-        let request_json = serde_json::from_slice::<serde_json::Value>(&self.request_body)
+        // 照抄 claude-tap `_decode_request_body_for_trace`：一次性解压
+        // 请求体：content-encoding 解码（zstd/gzip/br → 明文）
+        let request_decoded = decompress_once(&self.request_body, self.request_encoding_kind);
+        let request_json = serde_json::from_slice::<serde_json::Value>(&request_decoded)
             .ok()
             .map(|v| v.to_string());
+
+        // 响应体：一次性解压 + 一次性喂给 SSE parser（不再逐 chunk 解压）
+        let response_decoded = decompress_once(&self.response_raw, self.response_encoding_kind);
+        for ev in self.sse.feed(&response_decoded) {
+            match &mut self.acc {
+                AccKind::Anthropic(a) => a.feed(&ev),
+                AccKind::Responses(a) => a.feed(&ev),
+                AccKind::Chat(a) => a.feed(&ev),
+                AccKind::Gemini(a) => a.feed(&ev),
+                AccKind::None => {}
+            }
+        }
 
         let (usage, errors, stop, content, response_json) = match self.acc {
             AccKind::Anthropic(mut a) => {
@@ -470,16 +518,15 @@ pub fn spawn_observer(
                 SinkEvent::Http(HttpObsEvent::RequestChunk { flow, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         if t.request_body.len() < 4 * 1024 * 1024 {
-                            let decoded = t.request_encoding.push(bytes);
-                            t.request_body = decoded; // push 返回全量，替换不追加
+                            // 照抄 claude-tap：累积原始字节，Identity 直通
+                            t.request_body.extend_from_slice(bytes);
                         }
                         // 层 3：路径 Unknown → body 指纹兜底（QA-04 层⑤）
-                        // 大请求体分多 chunk，首个 chunk JSON 不完整 → 解析失败不关 pending
                         if t.pending_body_check && t.request_body.len() > 10 {
                             if let Some(p) =
                                 llm_inspector_llm_protocol::detect_by_body(&t.request_body)
                             {
-                                t.pending_body_check = false; // 命了才关
+                                t.pending_body_check = false;
                                 t.provider = p.clone();
                                 if matches!(p, llm_inspector_llm_protocol::Provider::LlmGeneric) {
                                     t.acc = AccKind::Gemini(
@@ -493,26 +540,17 @@ pub fn spawn_observer(
                 SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         if t.response_started {
-                            // push 返回全量 → 只喂增量（SSE 不重解析已处理事件）
-                            let decoded = t.response_encoding.push(bytes);
-                            let new_bytes = &decoded[t.sse_fed_len.min(decoded.len())..];
-                            t.sse_fed_len = decoded.len();
-                            for ev in t.sse.feed(new_bytes) {
-                                match &mut t.acc {
-                                    AccKind::Anthropic(a) => a.feed(&ev),
-                                    AccKind::Responses(a) => a.feed(&ev),
-                                    AccKind::Chat(a) => a.feed(&ev),
-                                    AccKind::Gemini(a) => a.feed(&ev),
-                                    AccKind::None => {}
-                                }
-                            }
+                            // 照抄 claude-tap：只累积原始字节（O(1)/chunk），
+                            // FlowEnd 一次性解压（finish_and_take 里处理）
+                            // —— 消除 O(N²) 全量重解压导致的连接超时
+                            t.response_raw.extend_from_slice(bytes);
                         }
                     }
                 }
                 SinkEvent::Http(HttpObsEvent::ResponseStart { flow, headers, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         t.response_started = true;
-                        t.response_encoding = ContentEncoding::set_from_headers(headers);
+                        t.response_encoding_kind = ContentEncoding::set_from_headers(headers).kind;
                     }
                 }
                 SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
@@ -601,8 +639,7 @@ pub fn spawn_observer_with_store(
                 SinkEvent::Http(HttpObsEvent::RequestChunk { flow, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         if t.request_body.len() < 4 * 1024 * 1024 {
-                            let decoded = t.request_encoding.push(bytes);
-                            t.request_body = decoded; // push 返回全量，替换不追加
+                            t.request_body.extend_from_slice(bytes);
                         }
                         // 层 3：路径 Unknown → body 指纹兜底（QA-04 层⑤）
                         // 大请求体分多 chunk，首个 chunk JSON 不完整 → 解析失败不关 pending
@@ -624,23 +661,14 @@ pub fn spawn_observer_with_store(
                 SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         if t.response_started {
-                            let decoded = t.response_encoding.push(bytes);
-                            for ev in t.sse.feed(&decoded) {
-                                match &mut t.acc {
-                                    AccKind::Anthropic(a) => a.feed(&ev),
-                                    AccKind::Responses(a) => a.feed(&ev),
-                                    AccKind::Chat(a) => a.feed(&ev),
-                                    AccKind::Gemini(a) => a.feed(&ev),
-                                    AccKind::None => {}
-                                }
-                            }
+                            t.response_raw.extend_from_slice(bytes);
                         }
                     }
                 }
                 SinkEvent::Http(HttpObsEvent::ResponseStart { flow, headers, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         t.response_started = true;
-                        t.response_encoding = ContentEncoding::set_from_headers(headers);
+                        t.response_encoding_kind = ContentEncoding::set_from_headers(headers).kind;
                     }
                 }
                 SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
