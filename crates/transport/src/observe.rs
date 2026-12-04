@@ -474,13 +474,18 @@ pub fn spawn_observer(
                             t.request_body = decoded; // push 返回全量，替换不追加
                         }
                         // 层 3：路径 Unknown → body 指纹兜底（QA-04 层⑤）
+                        // 大请求体分多 chunk，首个 chunk JSON 不完整 → 解析失败不关 pending
                         if t.pending_body_check && t.request_body.len() > 10 {
-                            t.pending_body_check = false;
                             if let Some(p) =
                                 llm_inspector_llm_protocol::detect_by_body(&t.request_body)
                             {
-                                t.provider = p;
-                                t.acc = AccKind::None; // LlmGeneric：层 4 事件裁决
+                                t.pending_body_check = false; // 命了才关
+                                t.provider = p.clone();
+                                if matches!(p, llm_inspector_llm_protocol::Provider::LlmGeneric) {
+                                    t.acc = AccKind::Gemini(
+                                        llm_inspector_llm_protocol::GeminiAccumulator::new(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -600,13 +605,18 @@ pub fn spawn_observer_with_store(
                             t.request_body = decoded; // push 返回全量，替换不追加
                         }
                         // 层 3：路径 Unknown → body 指纹兜底（QA-04 层⑤）
+                        // 大请求体分多 chunk，首个 chunk JSON 不完整 → 解析失败不关 pending
                         if t.pending_body_check && t.request_body.len() > 10 {
-                            t.pending_body_check = false;
                             if let Some(p) =
                                 llm_inspector_llm_protocol::detect_by_body(&t.request_body)
                             {
-                                t.provider = p;
-                                t.acc = AccKind::None; // LlmGeneric：层 4 事件裁决
+                                t.pending_body_check = false; // 命了才关
+                                t.provider = p.clone();
+                                if matches!(p, llm_inspector_llm_protocol::Provider::LlmGeneric) {
+                                    t.acc = AccKind::Gemini(
+                                        llm_inspector_llm_protocol::GeminiAccumulator::new(),
+                                    );
+                                }
                             }
                         }
                     }
