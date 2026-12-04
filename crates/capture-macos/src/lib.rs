@@ -116,7 +116,9 @@ impl LisRuntime {
             id: ConnectionId(id),
             process: Some(ProcessIdentity {
                 pid,
-                name: None,
+                // name 用完整路径（spike 同款语义：contains 匹配 + 展示），
+                // store 的 process_name 列读的就是它
+                name: process_path.clone(),
                 executable: process_path.map(std::path::PathBuf::from),
             }),
             source,
@@ -185,7 +187,12 @@ pub unsafe extern "C" fn lis_attach_flow(
         .and_then(|h| unsafe { CStr::from_ptr(h) }.to_str().ok())
         .filter(|h| !h.is_empty());
     let destination = match dst_host {
-        Some(host) => Destination::Hostname(host.to_string(), dst_port),
+        // 数字 IP 归 Resolved——环回腿的 resolve_via（转回原代理）依赖该形态
+        // （2026-12-05 16号实测：Hostname("127.0.0.1") 会丢 via 走直连）
+        Some(host) => match host.parse::<IpAddr>() {
+            Ok(ip) => Destination::Resolved(SocketAddr::new(ip, dst_port)),
+            Err(_) => Destination::Hostname(host.to_string(), dst_port),
+        },
         None => {
             let ip = unsafe { CStr::from_ptr(dst_ip) }
                 .to_str()
