@@ -23,7 +23,7 @@ use hyper_util::server::conn::auto::Builder as ServerBuilder;
 use llm_inspector_tls_mitm::upstream::{Egress, TunnelConnector, connector_with};
 use llm_inspector_trace_model::{Direction, FlowId, HttpObsEvent};
 
-use crate::observe::{FlowBudget, ObsSink, SinkEvent, sanitize_headers};
+use crate::observe::{FlowBudget, ObsSink, SinkEvent};
 
 pub type BoxedBody = BoxBody<Bytes, hyper::Error>;
 pub type ResponseResult = std::result::Result<Response<BoxedBody>, std::convert::Infallible>;
@@ -121,7 +121,7 @@ where
                 .await;
             }
             let (mut parts, body) = req.into_parts();
-            let headers = sanitize_headers(&header_vec(&parts.headers));
+            let headers = header_vec(&parts.headers);  // 全量记录（用户裁定 2026-12-04）
             obs.emit(SinkEvent::Http(HttpObsEvent::RequestStart {
                 flow,
                 method: parts.method.as_str().to_string(),
@@ -166,7 +166,7 @@ where
                     obs.emit(SinkEvent::Http(HttpObsEvent::ResponseStart {
                         flow,
                         status: res.status().as_u16(),
-                        headers: sanitize_headers(&header_vec(res.headers())),
+                        headers: header_vec(res.headers()),  // 全量记录
                     }))
                     .await;
                     // 保留上游响应 parts（状态+头）；只替换 body 为 tee 版

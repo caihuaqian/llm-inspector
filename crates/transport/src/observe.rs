@@ -12,31 +12,10 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 
-/// R09 脱敏清单（大小写不敏感；重复 Header 全处理）。
-const REDACT_HEADERS: &[&str] = &[
-    "authorization",
-    "proxy-authorization",
-    "x-api-key",
-    "api-key",
-    "cookie",
-    "set-cookie",
-];
-
+/// 全量记录（用户裁定 2026-12-04：不脱敏，原样落盘——与 mitmproxy/Charles 同）。
+/// 保留接口名供 export --redact 将来复用；当前为恒等函数。
 pub fn sanitize_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .map(|(k, v)| {
-            let redact = REDACT_HEADERS.iter().any(|r| k.eq_ignore_ascii_case(r));
-            (
-                k.clone(),
-                if redact {
-                    "[REDACTED]".to_string()
-                } else {
-                    v.clone()
-                },
-            )
-        })
-        .collect()
+    headers.to_vec()
 }
 
 /// 汇事件：流级 + HTTP 语义级共用一条通道与一份字节配额。
@@ -608,18 +587,14 @@ mod tests {
     use llm_inspector_trace_model::{Direction, FlowId};
 
     #[test]
-    fn sanitize_covers_r09_list_case_insensitive() {
+    fn headers_pass_through_unsanitized() {
         let headers = vec![
-            ("Authorization".into(), "Bearer sk-1".into()),
-            ("X-API-Key".into(), "k2".into()),
-            ("x-api-key".into(), "k3".into()),
-            ("Content-Type".into(), "application/json".into()),
+            ("Authorization".to_string(), "Bearer sk-real-value".to_string()),
+            ("Content-Type".to_string(), "application/json".to_string()),
         ];
         let out = sanitize_headers(&headers);
-        assert_eq!(out[0].1, "[REDACTED]");
-        assert_eq!(out[1].1, "[REDACTED]");
-        assert_eq!(out[2].1, "[REDACTED]");
-        assert_eq!(out[3].1, "application/json");
+        assert_eq!(out[0].1, "Bearer sk-real-value", "全量记录（用户裁定）");
+        assert_eq!(out[1].1, "application/json");
     }
 
     #[tokio::test]
