@@ -50,18 +50,18 @@ pub fn detect_provider(host: &str, path: &str) -> Provider {
         return Provider::OpenAiChatCompletions;
     }
 
-    // 层 2：标准路径 on 任意 host（兼容网关/自部署/代理）
-    if path.starts_with("/v1/messages") {
+    // 层 2：标准路径 on 任意 host + 任意前缀（兼容网关/代理/BigModel 等）
+    // 用 contains 而非 starts_with——代理路径如 /api/anthropic/v1/messages 也命中
+    if path.contains("/v1/messages") {
         return Provider::AnthropicMessages;
     }
-    if path.starts_with("/v1/responses") {
+    if path.contains("/v1/responses") {
         return Provider::OpenAiResponses;
     }
-    if path.starts_with("/v1/chat/completions") || path.starts_with("/v1/completions") {
+    if path.contains("/v1/chat/completions") || path.contains("/v1/completions") {
         return Provider::OpenAiChatCompletions;
     }
-    // claude-tap 还收 /v1/complete（老版 Anthropic）
-    if path.starts_with("/v1/complete") {
+    if path.contains("/v1/complete") {
         return Provider::AnthropicMessages;
     }
     // Gemini 冒号风格（claude-tap 层② 的 :generateContent 处理）
