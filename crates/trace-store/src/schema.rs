@@ -62,6 +62,9 @@ pub fn init_db(path: &std::path::Path) -> Result<Connection> {
         std::fs::create_dir_all(dir)?;
     }
     let conn = Connection::open(path)?;
+    // WAL：扩展进程写 / CLI 进程读 的跨进程并发安全（25 号阶段 0）
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
     let prev: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     conn.execute_batch(SCHEMA_SQL)?;
     // v1 → v2：calls 补 duration_ms（新库 CREATE 已含，旧库 ALTER）

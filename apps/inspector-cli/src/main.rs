@@ -8,6 +8,8 @@ mod ca_cmd;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+mod serve_cmd;
+
 use llm_inspector_capture_core::{CaptureBackend, CaptureFilter};
 use llm_inspector_tls_mitm::CaStore;
 use std::sync::Arc;
@@ -25,6 +27,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// localhost 只读 HTTP + SSE（25 号阶段 0 读面）
+    Serve {
+        /// 端口（默认 8642）
+        #[arg(long, default_value_t = 8642)]
+        port: u16,
+    },
     /// CA 生命周期管理。trust/untrust 必须显式执行，绝不静默修改系统信任。
     Ca {
         #[command(subcommand)]
@@ -179,6 +187,7 @@ fn run_capture_b2(filter: CaptureFilter) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Serve { port } => serve_cmd::run(port).await,
         Command::Ca { action } => match action {
             CaAction::Init => ca_cmd::init(&store()),
             CaAction::Trust => ca_cmd::trust(&store()),

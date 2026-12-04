@@ -17,6 +17,7 @@ thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tokio-stream = { version = "0.1" }
 clap = { version = "4", features = ["derive"] }
 http = "1"
 http-body-util = "0.1"
