@@ -45,14 +45,12 @@ cp macos-app/Resources/ExtensionInfo.plist "$REXT/Contents/Info.plist"
 
 # 签名：默认 ad-hoc（本地编译验证）；正式用 SIGN_IDENTITY="Developer ID Application: ..." 传入
 SIGN="${SIGN_IDENTITY:--}"
-echo "==> 4/4 签名（identity=${SIGN:0:24}...；激活步骤见 humanhandfoo/25）"
+echo "==> 4/4 签名（无 hardened runtime——dev 证书 + runtime 会被 taskgated 拒杀；分发时再加（identity=${SIGN:0:24}...；激活步骤见 humanhandfoo/03）"
 codesign --force --sign "$SIGN" \
-    --entitlements macos-app/Resources/Extension.entitlements \
-    --options runtime "$REXT"
+    --entitlements macos-app/Resources/Extension.entitlements "$REXT"
 codesign --force --sign "$SIGN" \
-    --entitlements macos-app/Resources/App.entitlements \
-    --options runtime "$RM"
+    --entitlements macos-app/Resources/App.entitlements "$RM"
 
 echo
 echo "✅ $RM"
-echo "   正式签名/激活步骤：humanhandfoo/25-b2-signing-activation.md"
+echo "   正式签名/激活步骤：humanhandfoo/03-b2-signing-activation.md"

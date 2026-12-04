@@ -154,7 +154,7 @@ fn run_capture_b2(filter: CaptureFilter) -> Result<()> {
         .join("../../macos-app/build/LLM-Inspector.app/Contents/MacOS/LLM-Inspector");
     if !app.exists() {
         anyhow::bail!(
-            "未找到 {}——先运行：bash macos-app/build.sh（正式签名见 humanhandfoo/25）",
+            "未找到 {}——先运行：bash macos-app/build.sh（正式签名见 humanhandfoo/03）",
             app.display()
         );
     }
