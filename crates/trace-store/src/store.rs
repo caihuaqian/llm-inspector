@@ -33,7 +33,8 @@ pub enum StoreEvent {
         stop_reason: String,
         parser_errors: u32,
         content_preview: Option<String>,
-        /// 序列化的请求 JSON（已脱敏）
+        duration_ms: u64,
+        /// 序列化的请求 JSON（原样落盘——20 号裁定）
         request_json: Option<String>,
         /// 序列化的响应快照 JSON
         response_json: Option<String>,
@@ -52,7 +53,7 @@ pub enum StoreEvent {
 
 /// 存储句柄：send 端 + 关闭。
 pub struct Store {
-    tx: std_mpsc::Sender<StoreEvent>,
+    tx: Option<std_mpsc::Sender<StoreEvent>>,
     handle: Option<JoinHandle<()>>,
     pub db_path: PathBuf,
     pub blobs_dir: PathBuf,
@@ -77,7 +78,7 @@ impl Store {
             })?;
 
         Ok(Store {
-            tx,
+            tx: Some(tx),
             handle: Some(handle),
             db_path,
             blobs_dir,
@@ -86,12 +87,16 @@ impl Store {
 
     /// 发射事件到写线程（非阻塞；写线程持续排空）。
     pub fn send(&self, ev: StoreEvent) {
-        let _ = self.tx.send(ev);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(ev);
+        }
     }
 
     /// 优雅关闭（等待写线程排空）。
+    /// 必须置 None 关闭原始发送端——此前误 drop clone，通道永不关，
+    /// 写线程 join 永久挂起（2026-12-05 测试挂死根因）。
     pub fn close(&mut self) {
-        drop(self.tx.clone()); // 发送端 drop 不会关（还有 clone）——直接 drop 原始
+        self.tx = None;
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -100,10 +105,7 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        // 发送端随 self drop 而关闭 → 写线程排空后退出
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        self.close();
     }
 }
 
@@ -140,6 +142,7 @@ impl Writer {
                 stop_reason,
                 parser_errors,
                 content_preview,
+                duration_ms,
                 request_json,
                 response_json,
             } => {
@@ -152,9 +155,9 @@ impl Writer {
                 self.conn.execute(
                     "INSERT INTO calls (flow_id, ts_ms, pid, process_name, destination, provider, model,
                         input_tokens, output_tokens, cache_read, cache_write, cache_read_in_input,
-                        stop_reason, parser_errors, content_preview, completeness,
+                        stop_reason, parser_errors, content_preview, duration_ms, completeness,
                         request_blob_ref, response_blob_ref)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                     rusqlite::params![
                         flow,
                         ts_ms as i64,
@@ -171,6 +174,7 @@ impl Writer {
                         stop_reason,
                         parser_errors,
                         content_preview,
+                        duration_ms as i64,
                         // A04：写成功即 Complete（本行 INSERT 成功执行到此处）
                         "Complete",
                         request_ref.unwrap_or_default(),
@@ -239,7 +243,7 @@ impl Query {
         let mut stmt = self.conn.prepare(
             "SELECT id, flow_id, ts_ms, pid, process_name, provider, model,
                     input_tokens, output_tokens, cache_read, cache_write,
-                    stop_reason, parser_errors, completeness
+                    stop_reason, parser_errors, completeness, duration_ms
              FROM calls ORDER BY ts_ms DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit], |r| {
@@ -258,6 +262,7 @@ impl Query {
                 stop_reason: r.get(11)?,
                 parser_errors: r.get(12)?,
                 completeness: r.get(13)?,
+                duration_ms: r.get(14)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -319,6 +324,7 @@ pub struct CallRow {
     pub stop_reason: Option<String>,
     pub parser_errors: i64,
     pub completeness: String,
+    pub duration_ms: i64,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -368,6 +374,7 @@ mod tests {
             stop_reason: "completed".into(),
             parser_errors: 0,
             content_preview: Some("hello".into()),
+            duration_ms: 1234,
             request_json: Some(r#"{"model":"gpt-6.1"}"#.into()),
             response_json: Some(r#"{"output":[]}"#.into()),
         });

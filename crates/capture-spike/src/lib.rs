@@ -54,12 +54,23 @@ fn filter_actions(filter: &CaptureFilter) -> Vec<String> {
     match filter {
         CaptureFilter::Pid(pid) => vec![pid.to_string()],
         CaptureFilter::ProcessName(name) => vec![name.clone()],
-        CaptureFilter::Any => vec![], // 空列表 = 拦截一切（mitmproxy 语义：无动作=默认不拦? 见下）
+        // provider 语义（InterceptConf.swift）：defaultAction = actions[0] 是否 "!" 开头；
+        // 空列表会让 provider 越界且默认不拦。拦一切 = 排除一个不存在的进程名。
+        CaptureFilter::Any => vec!["!#lis-none#".to_string()],
     }
 }
 
 impl CaptureBackend for SpikeBackend {
     async fn start(&self, filter: CaptureFilter) -> Result<CaptureSession> {
+        // 双实例防呆（2026-12-05 事故）：旧实例活着时，两边的 File::create 会互踩
+        // traces.jsonl / sqlite。socket 能连上 = 有活实例 → 拒启。
+        if tokio::net::UnixStream::connect(&self.socket_path).await.is_ok() {
+            anyhow::bail!(
+                "已有 capture 实例在运行（{} 可连通）。请先停止旧实例：\
+                 pkill -x llm-inspector，或 bash scripts/lis-off.sh",
+                self.socket_path.display()
+            );
+        }
         let _ = std::fs::remove_file(&self.socket_path);
         let listener = UnixListener::bind(&self.socket_path)
             .with_context(|| format!("绑定 {} 失败", self.socket_path.display()))?;

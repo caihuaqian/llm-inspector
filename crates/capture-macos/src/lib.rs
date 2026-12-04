@@ -1,0 +1,251 @@
+//! B2 产品后端：内嵌进系统扩展进程的 Rust staticlib（15 号）。
+//!
+//! 架构（A01 单进程模型）：System Extension 进程 = Swift 壳（生命周期 +
+//! NEAppProxyFlow 字节泵）+ 本 staticlib（完整管道：三分支路由 → MITM →
+//! 转发 → 观测 → trace-store）。**无 IPC 数据面**（B2 定案，docs/05 §〇）。
+//!
+//! Swift 壳经 C ABI 调用（见 `macos-app/`）：
+//! - `lis_start` / `lis_stop`：进程内管道启停（tokio runtime + CA + store）
+//! - `lis_attach_flow`：每条被拦截的 TCP flow——Swift 侧 socketpair 的一端
+//!   fd 交给 Rust，包装成 `CapturedConnection` 后跑 `handle_captured`
+//! - 过滤决策（进程匹配）留在 Swift 侧 `InterceptConf`（经
+//!   providerConfiguration 下发，与扩展生命周期一致）
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use llm_inspector_capture_core::{CapturedConnection, CapturedStream, ConnectionId, Destination, ProcessIdentity};
+use llm_inspector_transport::entry::{handle_captured, PipelineCtx};
+
+/// 进程内运行时（Swift 持有不透明指针）。
+pub struct LisRuntime {
+    rt: tokio::runtime::Runtime,
+    ctx: Arc<PipelineCtx>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl LisRuntime {
+    /// 组装完整管道。data_dir：traces.jsonl / traces.sqlite / blobs 的根目录。
+    pub fn start(data_dir: &std::path::Path) -> anyhow::Result<Self> {
+        // 先建 runtime（observer 的 tokio::spawn 需要 reactor 上下文）
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let _guard = rt.enter();
+        // 系统扩展无 TTY；日志到文件（Swift 侧 os_log 另行兜底）
+        let log_path = data_dir.join("extension.log");
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .try_init(); // 进程内可能重复 start（测试）——忽略二次安装
+
+        let store = llm_inspector_tls_mitm::CaStore::new(data_dir.join("ca"));
+        let material = store.load_at()?;
+        let authority = Arc::new(llm_inspector_tls_mitm::DynamicCertAuthority::new(
+            material,
+            llm_inspector_tls_mitm::CLIENT_ALPN,
+        ));
+
+        let sqlite = llm_inspector_trace_store::Store::open(data_dir)?;
+        let jsonl = data_dir.join("traces.jsonl");
+        let (rx, budget_sem, obs) = llm_inspector_transport::observe::ObsSink::new(
+            1024,
+            llm_inspector_transport::observe::DEFAULT_BUDGET_BYTES,
+        );
+        llm_inspector_transport::observe::spawn_observer_with_store(
+            rx,
+            budget_sem,
+            Some(&jsonl),
+            sqlite,
+        )?;
+
+        let ctx = Arc::new(PipelineCtx {
+            authority,
+            factory: llm_inspector_transport::forward::UpstreamFactory::new()?,
+            obs,
+            flow_budget_max: llm_inspector_transport::entry::DEFAULT_FLOW_BUDGET,
+            ws_connector: None,
+        });
+
+        tracing::info!(dir = %data_dir.display(), "LIS 管道已启动（扩展进程内）");
+        drop(_guard);
+        Ok(LisRuntime {
+            rt,
+            ctx,
+            next_id: std::sync::atomic::AtomicU64::new(1),
+        })
+    }
+
+    /// 接管一条 flow：fd 是 Swift 侧 socketpair 的一端（AF_UNIX/SOCK_STREAM）。
+    /// 返回 flow id（供日志对账）。
+    pub fn attach_flow(
+        &self,
+        fd: std::os::fd::OwnedFd,
+        pid: u32,
+        process_path: Option<String>,
+        source: SocketAddr,
+        destination: Destination,
+    ) -> u64 {
+        // from_std/spawn 均需 reactor 上下文（调用方可能是任意线程）
+        let _rt_guard = self.rt.enter();
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // OwnedFd → 非阻塞 → tokio（所有权移交）。socketpair 端默认阻塞，
+        // tokio 拒绝注册阻塞 fd（tokio#7172）——Swift 侧无需预设，这里统一设置
+        let std_stream: std::os::unix::net::UnixStream = fd.into();
+        if std_stream.set_nonblocking(true).is_err() {
+            return 0;
+        }
+        let Ok(stream) = tokio::net::UnixStream::from_std(std_stream) else {
+            return 0;
+        };
+        let conn = CapturedConnection {
+            id: ConnectionId(id),
+            process: Some(ProcessIdentity {
+                pid,
+                name: None,
+                executable: process_path.map(std::path::PathBuf::from),
+            }),
+            source,
+            destination,
+            stream: CapturedStream::new(stream),
+        };
+        let ctx = Arc::clone(&self.ctx);
+        self.rt.spawn(async move {
+            handle_captured(conn, ctx).await;
+        });
+        id
+    }
+
+    /// 停止：runtime drop 等待任务排空。
+    pub fn stop(self) {
+        // 给在途 flow 一点排空时间（诚实收尾，不强杀）
+        self.rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
+}
+
+// ---------- C ABI（Swift 壳调用；错误经返回码，细节看 extension.log） ----------
+
+use std::ffi::{c_char, c_int, CStr};
+use std::os::fd::{FromRawFd, OwnedFd};
+
+/// 启动运行时。data_dir 为 UTF-8 路径。成功返回句柄，失败返回 null。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lis_start(data_dir: *const c_char) -> *mut LisRuntime {
+    let Ok(dir) = CStr::from_ptr(data_dir).to_str() else {
+        return std::ptr::null_mut();
+    };
+    match LisRuntime::start(std::path::Path::new(dir)) {
+        Ok(rt) => Box::into_raw(Box::new(rt)),
+        Err(e) => {
+            eprintln!("lis_start 失败: {e:#}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// 接管一条 TCP flow。返回 flow id（>0 成功；0 失败）。
+///
+/// * `fd`：socketpair 一端的所有权（Rust 侧负责 close）
+/// * `dst_ip`：目标 IP 字符串（v4/v6）；`dst_host` 非 null 时优先（未解析名）
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lis_attach_flow(
+    rt: *mut LisRuntime,
+    fd: c_int,
+    pid: u32,
+    process_path: *const c_char,
+    src_port: u16,
+    dst_ip: *const c_char,
+    dst_port: u16,
+    dst_host: *const c_char,
+) -> u64 {
+    let Some(rt) = rt.as_ref() else { return 0 };
+    // raw fd → OwnedFd：所有权移交 Rust（Swift 侧此后不得使用该 fd）
+    let fd: OwnedFd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // safety：指针由 Swift 传入，生命周期覆盖调用期间
+    let process_path = process_path
+        .as_ref()
+        .and_then(|p| unsafe { CStr::from_ptr(p) }.to_str().ok())
+        .map(String::from);
+    let dst_host = dst_host
+        .as_ref()
+        .and_then(|h| unsafe { CStr::from_ptr(h) }.to_str().ok())
+        .filter(|h| !h.is_empty());
+    let destination = match dst_host {
+        Some(host) => Destination::Hostname(host.to_string(), dst_port),
+        None => {
+            let ip = unsafe { CStr::from_ptr(dst_ip) }
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse::<IpAddr>().ok());
+            let Some(ip) = ip else { return 0 };
+            Destination::Resolved(SocketAddr::new(ip, dst_port))
+        }
+    };
+    // source 仅作观测记录；扩展拿不到可靠的本地端点时如实填 unspecified
+    let source = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), src_port);
+    rt.attach_flow(fd, pid, process_path, source, destination)
+}
+
+/// 停止并释放句柄。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lis_stop(rt: *mut LisRuntime) {
+    if rt.is_null() {
+        return;
+    }
+    // safety：调用方保证句柄唯一且不再使用（所有权移交回 Rust）
+    let boxed = unsafe { Box::from_raw(rt) };
+    boxed.stop();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_boots_with_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        // CA 未初始化时应失败（诚实报告）——先 init
+        let ca = llm_inspector_tls_mitm::CaStore::new(dir.path().join("ca")).init_at();
+        assert!(ca.is_ok(), "CA init 失败");
+        let rt = LisRuntime::start(dir.path());
+        assert!(rt.is_ok(), "管道启动: {:?}", rt.err());
+    }
+
+    #[test]
+    fn attach_flow_over_socketpair_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = llm_inspector_tls_mitm::CaStore::new(dir.path().join("ca")).init_at();
+        let rt = LisRuntime::start(dir.path()).unwrap();
+        let rt = &rt;
+
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = b.into();
+        let id = rt.attach_flow(
+            fd,
+            42,
+            Some("/usr/bin/curl".into()),
+            "127.0.0.1:1081".parse().unwrap(),
+            Destination::Hostname("api.anthropic.com".into(), 443),
+        );
+        assert!(id > 0);
+        // 管道应开始读 a 端（CONNECT/ClientHello peek）——写入明文 HTTP 应有响应或至少不崩
+        use std::io::Write;
+        let mut a = a;
+        let _ = a.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}

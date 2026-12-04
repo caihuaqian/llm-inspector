@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS calls (
@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS calls (
     cache_read_in_input INTEGER NOT NULL DEFAULT 0,
     stop_reason TEXT,
     parser_errors INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
     content_preview TEXT,
     completeness TEXT NOT NULL DEFAULT 'Complete',
     request_blob_ref TEXT,
@@ -61,7 +62,15 @@ pub fn init_db(path: &std::path::Path) -> Result<Connection> {
         std::fs::create_dir_all(dir)?;
     }
     let conn = Connection::open(path)?;
+    let prev: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     conn.execute_batch(SCHEMA_SQL)?;
+    // v1 → v2：calls 补 duration_ms（新库 CREATE 已含，旧库 ALTER）
+    if prev == 1 {
+        let _ = conn.execute(
+            "ALTER TABLE calls ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+    }
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(conn)
 }

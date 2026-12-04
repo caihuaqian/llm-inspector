@@ -1,0 +1,20 @@
+[package]
+name = "llm-inspector-capture-macos"
+description = "B2 产品后端：内嵌进系统扩展进程的 Rust staticlib（15 号）——Swift 壳经 C ABI 喂数，单进程模型 A01"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "llm_inspector_capture_macos"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+llm-inspector-capture-core = { path = "../capture-core" }
+llm-inspector-transport = { path = "../transport" }
+llm-inspector-tls-mitm = { path = "../tls-mitm" }
+llm-inspector-trace-store = { path = "../trace-store" }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "time"] }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tempfile = { workspace = true }

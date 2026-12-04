@@ -86,7 +86,7 @@ impl ObsSink {
 // ---------- JSONL sink（14 号由 SQLite 写线程替代）----------
 
 #[derive(Serialize)]
-struct JsonlRecord<'a> {
+pub(crate) struct JsonlRecord<'a> {
     ts_ms: u64,
     flow: u64,
     #[serde(flatten)]
@@ -115,6 +115,7 @@ enum JsonlEvent<'a> {
         method: &'a str,
         path: &'a str,
         scheme: &'a str,
+        authority: &'a str,
         headers: &'a [(String, String)],
     },
     ResponseStart {
@@ -141,6 +142,7 @@ enum JsonlEvent<'a> {
         parser_errors: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         content_preview: Option<String>,
+        duration_ms: u64,
     },
 }
 
@@ -169,6 +171,25 @@ struct FlowTracker {
     /// 响应原始字节（压缩则累积此处，FlowEnd 一次性解压——照抄 claude-tap
     /// `_decode_request_body_for_trace` 的一次性解压模式，消除 O(N²)）
     response_raw: Vec<u8>,
+    /// 请求元信息（Unknown 采样分类 + LlmCall 元数据用）
+    host: String,
+    path: String,
+    method: String,
+    content_type: Option<String>,
+    start_ms: u64,
+}
+
+/// tracker 的 finish 结果：LLM 调用 → 记录；非 LLM → A11 月度采样素材。
+pub(crate) enum Finished {
+    Llm(Box<(JsonlRecord<'static>, Option<String>, Option<String>)>),
+    Unknown {
+        host: String,
+        path: String,
+        method: String,
+        content_type: Option<String>,
+        ts_ms: u64,
+        body: Vec<u8>,
+    },
 }
 
 /// 观测侧的实体解码（R06：压缩原文已在管道侧完整保留，此处解出语义层）。
@@ -299,7 +320,13 @@ enum AccKind {
 }
 
 impl FlowTracker {
-    fn new(host: &str, path: &str, req_headers: &[(String, String)]) -> Self {
+    fn new(
+        host: &str,
+        path: &str,
+        method: &str,
+        req_headers: &[(String, String)],
+        start_ms: u64,
+    ) -> Self {
         use llm_inspector_llm_protocol as p;
         let provider = p::detect_provider(host, path);
         let acc = match provider {
@@ -313,6 +340,10 @@ impl FlowTracker {
         };
         let pending_body_check = matches!(provider, llm_inspector_llm_protocol::Provider::Unknown);
         let req_enc = ContentEncoding::set_from_headers(req_headers);
+        let content_type = req_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone());
         FlowTracker {
             provider,
             pending_body_check,
@@ -323,6 +354,11 @@ impl FlowTracker {
             response_started: false,
             response_encoding_kind: Encoding::Identity,
             response_raw: Vec::new(),
+            host: host.to_string(),
+            path: path.to_string(),
+            method: method.to_string(),
+            content_type,
+            start_ms,
         }
     }
 
@@ -336,11 +372,25 @@ impl FlowTracker {
     }
 
     /// finish + 请求/响应 JSON 一起返回（修 response_blob_ref 空的问题）。
-    fn finish_and_take(
-        mut self,
-        now_ms: u64,
-        flow: u64,
-    ) -> Option<(JsonlRecord<'static>, Option<String>, Option<String>)> {
+    /// provider=Unknown（非 LLM 流量）→ 返回 A11 采样素材，不产 LlmCall。
+    fn finish_and_take(mut self, now_ms: u64, flow: u64) -> Finished {
+        // A11：识别不出的流量不写 calls 表（噪音），按分类键月度采样
+        if matches!(self.provider, llm_inspector_llm_protocol::Provider::Unknown) {
+            const SAMPLE_CAP: usize = 1024 * 1024; // 单样本 1MB
+            let body = if self.request_body.len() > SAMPLE_CAP {
+                self.request_body[..SAMPLE_CAP].to_vec()
+            } else {
+                self.request_body
+            };
+            return Finished::Unknown {
+                host: self.host,
+                path: self.path.split('?').next().unwrap_or("").to_string(),
+                method: self.method,
+                content_type: self.content_type,
+                ts_ms: now_ms,
+                body,
+            };
+        }
         // 照抄 claude-tap `_decode_request_body_for_trace`：一次性解压
         // 请求体：content-encoding 解码（zstd/gzip/br → 明文）
         let request_decoded = decompress_once(&self.request_body, self.request_encoding_kind);
@@ -395,7 +445,7 @@ impl FlowTracker {
                 }
                 let r = a.finish();
                 let stop = r.snapshot["choices"][0]["finish_reason"].clone();
-                let content = r.snapshot["choices"][0]["delta"]["content"].clone();
+                let content = r.snapshot["choices"][0]["message"]["content"].clone();
                 let resp = serde_json::to_string(&r.snapshot).ok();
                 (r.usage, r.parser_errors, stop, content, resp)
             }
@@ -427,12 +477,13 @@ impl FlowTracker {
             }
         };
         let _ = now_ms;
+        let duration_ms = now_ms.saturating_sub(self.start_ms);
         let model = serde_json::from_slice::<serde_json::Value>(&self.request_body)
             .ok()
             .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
             .unwrap_or_default();
         let stop_str = stop.as_str().unwrap_or("").to_string();
-        Some((
+        Finished::Llm(Box::new((
             JsonlRecord {
                 ts_ms: now_ms,
                 flow,
@@ -449,11 +500,12 @@ impl FlowTracker {
                     content_preview: content
                         .as_str()
                         .map(|c| c.chars().take(200).collect::<String>()),
+                    duration_ms,
                 },
             },
             request_json,
             response_json,
-        ))
+        )))
     }
 }
 
@@ -504,21 +556,40 @@ pub fn spawn_observer(
             match &ev {
                 SinkEvent::Http(HttpObsEvent::RequestStart {
                     flow,
+                    method,
                     path,
                     headers,
+                    authority,
                     ..
                 }) => {
                     let host = headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
                         .map(|(_, v)| v.clone())
+                        .filter(|h| !h.is_empty())
+                        .or_else(|| {
+                            let a = authority.clone();
+                            (!a.is_empty()).then_some(a)
+                        })
                         .unwrap_or_default();
-                    trackers.insert(flow.0, FlowTracker::new(&host, path, headers));
+                    // H2 多路复用：同一 flow 上多个请求，先 finish 旧 tracker 再建新的
+                    // （否则后面的非 LLM 请求会覆盖前面 LLM 请求的 tracker）
+                    if let Some(old) = trackers.remove(&flow.0) {
+                        if let Finished::Llm(boxed) = old.finish_and_take(now, flow.0) {
+                            let (rec, _, _) = *boxed;
+                            if let Some(f) = out.as_mut() {
+                                use std::io::Write;
+                                if let Ok(line) = serde_json::to_string(&rec) {
+                                    let _ = writeln!(f, "{line}");
+                                }
+                            }
+                        }
+                    }
+                    trackers.insert(flow.0, FlowTracker::new(&host, path, &method, &headers, now));
                 }
                 SinkEvent::Http(HttpObsEvent::RequestChunk { flow, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         if t.request_body.len() < 4 * 1024 * 1024 {
-                            // 照抄 claude-tap：累积原始字节，Identity 直通
                             t.request_body.extend_from_slice(bytes);
                         }
                         // 层 3：路径 Unknown → body 指纹兜底（QA-04 层⑤）
@@ -555,8 +626,8 @@ pub fn spawn_observer(
                 }
                 SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
                     if let Some(t) = trackers.remove(&flow.0) {
-                        if let Some((rec, _, _)) = t.finish_and_take(now, flow.0) {
-                            llm_rec = Some(rec);
+                        if let Finished::Llm(boxed) = t.finish_and_take(now, flow.0) {
+                            llm_rec = Some(boxed.0);
                         }
                     }
                 }
@@ -625,16 +696,39 @@ pub fn spawn_observer_with_store(
                 }
                 SinkEvent::Http(HttpObsEvent::RequestStart {
                     flow,
+                    method,
                     path,
                     headers,
+                    authority,
                     ..
                 }) => {
                     let host = headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
                         .map(|(_, v)| v.clone())
+                        .filter(|h| !h.is_empty())
+                        .or_else(|| {
+                            let a = authority.clone();
+                            (!a.is_empty()).then_some(a)
+                        })
                         .unwrap_or_default();
-                    trackers.insert(flow.0, FlowTracker::new(&host, path, headers));
+                    // H1 keep-alive / H2 多路复用：同一 flow 换请求时，先 finish 旧
+                    // tracker（否则静默覆盖——LLM 调用数据直接丢失）
+                    if let Some(old) = trackers.remove(&flow.0) {
+                        llm_rec =
+                            emit_llm_call(flow.0, old.finish_and_take(now, flow.0), &flow_metas, &store);
+                    }
+                    // destination 修正：FlowStart 记的是 TCP 目标（环回代理腿），
+                    // 真实 host 以请求头为准
+                    if !host.is_empty() {
+                        flow_metas
+                            .entry(flow.0)
+                            .and_modify(|e| e.2 = host.clone());
+                    }
+                    trackers.insert(
+                        flow.0,
+                        FlowTracker::new(&host, path, &method, &headers, now),
+                    );
                 }
                 SinkEvent::Http(HttpObsEvent::RequestChunk { flow, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
@@ -673,49 +767,8 @@ pub fn spawn_observer_with_store(
                 }
                 SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
                     if let Some(t) = trackers.remove(&flow.0) {
-                        // finish_and_take：JSONL 记录 + 响应快照一起返回
-                        let result = t.finish_and_take(now, flow.0);
-                        if let Some((rec, request_json, resp_json)) = result {
-                            llm_rec = Some(rec);
-                            // SQLite 双写
-                            if let JsonlEvent::LlmCall {
-                                provider,
-                                model,
-                                input_tokens,
-                                output_tokens,
-                                cache_read,
-                                cache_write,
-                                cache_read_in_input,
-                                stop_reason,
-                                parser_errors,
-                                content_preview,
-                            } = &llm_rec.as_ref().unwrap().ev
-                            {
-                                let (pid, pname, dest) = flow_metas
-                                    .get(&flow.0)
-                                    .cloned()
-                                    .unwrap_or((None, None, String::new()));
-                                store.send(llm_inspector_trace_store::StoreEvent::LlmCall {
-                                    flow: flow.0,
-                                    ts_ms: now,
-                                    pid,
-                                    process_name: pname,
-                                    destination: dest,
-                                    provider: provider.clone(),
-                                    model: model.clone(),
-                                    input_tokens: *input_tokens,
-                                    output_tokens: *output_tokens,
-                                    cache_read: *cache_read,
-                                    cache_write: *cache_write,
-                                    cache_read_in_input: *cache_read_in_input,
-                                    stop_reason: stop_reason.clone(),
-                                    parser_errors: *parser_errors,
-                                    content_preview: content_preview.clone(),
-                                    request_json,
-                                    response_json: resp_json,
-                                });
-                            }
-                        }
+                        llm_rec =
+                            emit_llm_call(flow.0, t.finish_and_take(now, flow.0), &flow_metas, &store);
                     }
                 }
                 _ => {}
@@ -738,6 +791,97 @@ pub fn spawn_observer_with_store(
         }
     });
     Ok(())
+}
+
+/// finish 一条 tracker 并发射：LLM 调用 → SQLite LlmCall 双写 + 返回 JSONL 记录；
+/// 非 LLM → A11 月度采样入库（不写 calls 表）。
+/// RequestStart（同 flow 换请求）与 FlowEnd 共用（2026-12-05 修复：
+/// 原先 RequestStart 直接覆盖旧 tracker，长连接上的 LLM 调用全部丢失）。
+fn emit_llm_call(
+    flow_id: u64,
+    finished: Finished,
+    flow_metas: &std::collections::HashMap<u64, (Option<u32>, Option<String>, String)>,
+    store: &llm_inspector_trace_store::Store,
+) -> Option<JsonlRecord<'static>> {
+    match finished {
+        Finished::Llm(boxed) => {
+            let (rec, request_json, resp_json) = *boxed;
+            if let JsonlEvent::LlmCall {
+                provider,
+                model,
+                input_tokens,
+                output_tokens,
+                cache_read,
+                cache_write,
+                cache_read_in_input,
+                stop_reason,
+                parser_errors,
+                content_preview,
+                duration_ms,
+            } = &rec.ev
+            {
+                let (pid, pname, dest) = flow_metas
+                    .get(&flow_id)
+                    .cloned()
+                    .unwrap_or((None, None, String::new()));
+                store.send(llm_inspector_trace_store::StoreEvent::LlmCall {
+                    flow: flow_id,
+                    ts_ms: rec.ts_ms,
+                    pid,
+                    process_name: pname,
+                    destination: dest,
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
+                    cache_read: *cache_read,
+                    cache_write: *cache_write,
+                    cache_read_in_input: *cache_read_in_input,
+                    stop_reason: stop_reason.clone(),
+                    parser_errors: *parser_errors,
+                    content_preview: content_preview.clone(),
+                    duration_ms: *duration_ms,
+                    request_json,
+                    response_json: resp_json,
+                });
+            }
+            Some(rec)
+        }
+        Finished::Unknown {
+            host,
+            path,
+            method,
+            content_type,
+            ts_ms,
+            body,
+        } => {
+            store.send(llm_inspector_trace_store::StoreEvent::UnknownSample {
+                month: month_str(ts_ms),
+                host,
+                path,
+                ts_ms,
+                method,
+                content_type,
+                body_preview: Some(body),
+            });
+            None
+        }
+    }
+}
+
+/// ts_ms → "YYYY-MM"（UTC，civil-from-days 算法，无 chrono 依赖）。
+fn month_str(ts_ms: u64) -> String {
+    let days = (ts_ms / 86_400_000) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}")
 }
 
 fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a>> {
@@ -780,12 +924,14 @@ fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a>> {
             path,
             headers,
             scheme,
+            authority,
         }) => (
             flow.0,
             JsonlEvent::RequestStart {
                 method,
                 path,
                 scheme,
+                authority,
                 headers,
             },
         ),

@@ -53,6 +53,7 @@ impl Service<Uri> for TunnelConnector {
         let egress = self.egress.clone();
         Box::pin(async move {
             let host = uri.host().ok_or("URI 无 host")?.to_string();
+            tracing::info!("TUNNEL: {} port={} egress={:?}", host, uri.port_u16().unwrap_or(443), egress);
             let port = uri
                 .port_u16()
                 .unwrap_or(if uri.scheme_str() == Some("http") {
@@ -61,6 +62,7 @@ impl Service<Uri> for TunnelConnector {
                     443
                 });
             let stream = connect(&egress, &host, port).await?;
+            tracing::info!("TUNNEL_OK: {}:{}", host, port);
             Ok(TokioIo::new(stream))
         })
     }
@@ -119,7 +121,7 @@ pub fn connector_with(roots: RootCertStore, egress: Egress) -> HttpsConnector<Tu
     .expect("上游 TLS 版本配置失败")
     .with_root_certificates(roots)
     .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()]; // 方案 C 诊断中：spike 已证裸 H2 过隧道无问题，复测产品路径
 
     let resolver =
         |uri: &Uri| -> Result<ServerName<'static>, Box<dyn std::error::Error + Send + Sync>> {

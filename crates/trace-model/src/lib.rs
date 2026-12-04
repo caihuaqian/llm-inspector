@@ -109,7 +109,7 @@ pub enum ObsEvent {
     },
 }
 
-/// HTTP 语义层观测事件（transport 解析 HTTP/WS 后发出；headers 已脱敏——R09）。
+/// HTTP 语义层观测事件（transport 解析 HTTP/WS 后发出）。
 #[derive(Debug, Clone)]
 pub enum HttpObsEvent {
     RequestStart {
@@ -118,6 +118,9 @@ pub enum HttpObsEvent {
         path: String,
         headers: Vec<(String, String)>,
         scheme: String,
+        /// 请求的 authority（H2 腿来自 :authority 伪头；H1 腿为空，用 host 头）。
+        /// 供观测侧还原真实目的地（环回腿的 TCP 目标是本机代理）。
+        authority: String,
     },
     RequestChunk {
         flow: FlowId,

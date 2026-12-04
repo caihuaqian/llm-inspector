@@ -38,6 +38,10 @@ enum Command {
         /// 按 PID 捕获
         #[arg(long, conflicts_with = "process")]
         pid: Option<u32>,
+        /// B2 产品后端：自有系统扩展（Swift 壳 + Rust staticlib，15 号）。
+        /// 默认 spike 后端（借 mitmproxy 扩展）。
+        #[arg(long)]
+        b2: bool,
     },
     /// 列出已记录的调用（14 号实现）
     List,
@@ -76,6 +80,13 @@ fn base() -> std::path::PathBuf {
 
 /// 透明捕获主循环（10 号：SpikeBackend 研发后端 + 观测管道 + JSONL 落盘）。
 async fn run_capture(filter: CaptureFilter) -> Result<()> {
+    // 初始化 tracing（RUST_LOG 控制 level）
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_target(false)
+        .init();
     let store = store();
     let material = store
         .load_at()
@@ -130,6 +141,41 @@ async fn run_capture(filter: CaptureFilter) -> Result<()> {
     Ok(())
 }
 
+/// B2 形态：数据面（管道）跑在扩展进程内，CLI 只负责拉起激活 + 陪着等。
+/// 记录由扩展直接写 ~/.llm-inspector（与 spike 共用同一目录/CLI 查询）。
+fn run_capture_b2(filter: CaptureFilter) -> Result<()> {
+    let args = match &filter {
+        CaptureFilter::ProcessName(p) => vec!["--filter".to_string(), p.clone()],
+        CaptureFilter::Pid(pid) => vec!["--filter".to_string(), pid.to_string()],
+        // 安全红线同 spike（run_capture 的 bail 分支已挡住 Any，这里防御性兜底）
+        CaptureFilter::Any => anyhow::bail!("B2 后端同样要求显式 --process/--pid"),
+    };
+    let app = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../macos-app/build/LLM-Inspector.app/Contents/MacOS/LLM-Inspector");
+    if !app.exists() {
+        anyhow::bail!(
+            "未找到 {}——先运行：bash macos-app/build.sh（正式签名见 humanhandfoo/25）",
+            app.display()
+        );
+    }
+    println!("llm-inspector capture --b2（自有系统扩展 · 数据面在扩展进程内）");
+    println!("  激活过程可能需要在 系统设置→隐私与安全性 点允许；Ctrl-C 停止");
+    let status = std::process::Command::new(&app)
+        .args(&args)
+        .arg("--data-dir")
+        .arg(
+            std::env::var("HOME")
+                .map(|h| format!("{h}/.llm-inspector"))
+                .unwrap_or_else(|_| ".llm-inspector".into()),
+        )
+        .status()
+        .context("启动 LLM-Inspector.app 失败")?;
+    if !status.success() {
+        anyhow::bail!("app 退出码异常: {status:?}");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
@@ -139,12 +185,22 @@ async fn main() -> Result<()> {
             CaAction::Untrust => ca_cmd::untrust(&store()),
             CaAction::Show => ca_cmd::show(&store()),
         },
-        Command::Capture { process, pid } => {
+        Command::Capture { process, pid, b2 } => {
+            // 安全红线（2026-12-05 事故）：无过滤 = 拦截全机流量，出问题波及整机。
+            // 必须显式指定进程；恢复脚本见 scripts/lis-off.sh。
             let filter = match (process, pid) {
                 (Some(p), _) => CaptureFilter::ProcessName(p),
                 (None, Some(pid)) => CaptureFilter::Pid(pid),
-                (None, None) => CaptureFilter::Any,
+                (None, None) => {
+                    anyhow::bail!(
+                        "拒绝启动：无过滤的 capture 会拦截全机流量（2026-12-05 断网事故）。\n\
+                         请显式指定：--process <进程名> 或 --pid <PID>"
+                    )
+                }
             };
+            if b2 {
+                return run_capture_b2(filter);
+            }
             run_capture(filter).await
         }
         Command::List => {
@@ -155,18 +211,19 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             println!(
-                "{:<4} {:<18} {:<12} {:<20} {:>7} {:>7} {:<10}",
-                "id", "provider", "model", "process", "input", "output", "stop"
+                "{:<4} {:<18} {:<12} {:<14} {:>7} {:>7} {:>8} {:<10}",
+                "id", "provider", "model", "process", "input", "output", "ms", "stop"
             );
             for c in calls {
                 println!(
-                    "{:<4} {:<18} {:<12} {:<20} {:>7} {:>7} {:<10}",
+                    "{:<4} {:<18} {:<12} {:<14} {:>7} {:>7} {:>8} {:<10}",
                     c.id,
                     c.provider,
                     c.model,
                     c.process_name.as_deref().unwrap_or("-"),
                     c.input_tokens,
                     c.output_tokens,
+                    c.duration_ms,
                     c.stop_reason.as_deref().unwrap_or("-"),
                 );
             }

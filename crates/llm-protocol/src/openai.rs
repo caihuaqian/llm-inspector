@@ -201,13 +201,13 @@ impl ChatCompletionsAccumulator {
                 .unwrap();
             for (i, ch) in choices.iter().enumerate() {
                 while dst.len() <= i {
-                    dst.push(json!({"delta": {}}));
+                    dst.push(json!({"message": {}}));
                 }
                 if let Some(delta) = ch.get("delta") {
                     let d = dst[i]
                         .as_object_mut()
                         .unwrap()
-                        .entry("delta")
+                        .entry("message")
                         .or_insert(json!({}))
                         .as_object_mut()
                         .unwrap();
@@ -216,18 +216,66 @@ impl ChatCompletionsAccumulator {
                             let cur = d.get(k).and_then(Value::as_str).unwrap_or("");
                             let add = v.as_str().unwrap_or("");
                             d.insert(k.clone(), json!(cur.to_string() + add));
+                        } else if k == "tool_calls" {
+                            // 按 index 合并：arguments 拼接，name/id 保留首个非空
+                            let calls_in = v.as_array().cloned().unwrap_or_default();
+                            let calls_out = d
+                                .entry("tool_calls")
+                                .or_insert(json!([]))
+                                .as_array_mut()
+                                .unwrap();
+                            for c in calls_in {
+                                let idx = c.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                while calls_out.len() <= idx {
+                                    calls_out.push(json!({}));
+                                }
+                                let target = calls_out[idx].as_object_mut().unwrap();
+                                if let Some(id) = c.get("id") {
+                                    if !id.is_null() {
+                                        target.insert("id".into(), id.clone());
+                                    }
+                                }
+                                if let Some(f) = c.get("function").and_then(Value::as_object) {
+                                    let tf = target
+                                        .entry("function")
+                                        .or_insert(json!({}))
+                                        .as_object_mut()
+                                        .unwrap();
+                                    for (fk, fv) in f {
+                                        if fk == "arguments" {
+                                            let cur =
+                                                tf.get("arguments").and_then(Value::as_str).unwrap_or("");
+                                            let add = fv.as_str().unwrap_or("");
+                                            tf.insert("arguments".into(), json!(cur.to_string() + add));
+                                        } else {
+                                            tf.insert(fk.clone(), fv.clone());
+                                        }
+                                    }
+                                }
+                            }
                         } else {
                             d.insert(k.clone(), v.clone());
                         }
                     }
                 }
                 if let Some(fin) = ch.get("finish_reason") {
-                    dst[i]
-                        .as_object_mut()
-                        .unwrap()
-                        .insert("finish_reason".into(), fin.clone());
+                    if !fin.is_null() {
+                        dst[i]
+                            .as_object_mut()
+                            .unwrap()
+                            .insert("finish_reason".into(), fin.clone());
+                    }
                 }
             }
+        }
+        // 顶层字段（id/model/created/usage 等）原样保留——快照即完整响应形状
+        for k in ["id", "model", "created", "service_tier", "system_fingerprint"] {
+            if let Some(v) = obj.get(k) {
+                snap.insert(k.to_string(), v.clone());
+            }
+        }
+        if let Some(u) = obj.get("usage") {
+            snap.insert("usage".to_string(), u.clone());
         }
         if let Some(u) = obj.get("usage") {
             let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -310,7 +358,7 @@ mod tests {
             ),
             false,
         );
-        assert_eq!(resp.snapshot["choices"][0]["delta"]["content"], "你好");
+        assert_eq!(resp.snapshot["choices"][0]["message"]["content"], "你好");
         assert_eq!(resp.snapshot["choices"][0]["finish_reason"], "stop");
         assert_eq!(resp.usage.input_tokens, 10);
     }

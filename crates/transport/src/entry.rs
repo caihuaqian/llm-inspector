@@ -183,7 +183,7 @@ async fn handle_plain_flow<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let authority = format!("{}:{}", dest.host(), dest.port());
+    let authority = authority_str(&dest.host(), dest.port(), "http");
     serve_observed(
         peek,
         "http",
@@ -217,7 +217,7 @@ where
     let intercepted = accept_tls(&ctx.authority, peek, Some(host))
         .await
         .map_err(|e| format!("TLS: {e}"))?;
-    let authority = format!("{}:{}", intercepted.server_name, port);
+    let authority = authority_str(&intercepted.server_name, port, scheme);
     serve_observed(
         intercepted.stream,
         scheme,
@@ -232,6 +232,26 @@ where
     .await
     .map_err(|e| format!("服务: {e}"))
     .map(|()| EndReason::Eof)
+}
+
+/// authority 归一：默认端口（http:80 / https:443）省略。
+///
+/// 原因（2026-12-05 agy 实测）：CONNECT 目的地带端口（host:443），拼进上游 URI 后
+/// H2 `:authority` = "host:443"，而客户端请求的 host 头 = "host"——两者不一致
+/// 属 RFC 9113 §8.3.1 的 mismatch，Google 前端（GFE）严格校验，直接
+/// RST_STREAM(PROTOCOL_ERROR)。省略默认端口后 :authority 与 host 头一致。
+fn authority_str(host: &str, port: u16, scheme: &str) -> String {
+    match (scheme, port) {
+        ("http", 80) | ("https", 443) => host.to_string(),
+        _ => {
+            // IPv6 字面量必须方括号包裹再拼端口（RFC 3986 §3.2.2）
+            if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            }
+        }
+    }
 }
 
 fn resolve_via(dest: &Destination) -> Option<SocketAddr> {
@@ -352,5 +372,25 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PeekIo<S> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::authority_str;
+
+    #[test]
+    fn default_port_omitted_non_default_kept() {
+        assert_eq!(authority_str("example.com", 443, "https"), "example.com");
+        assert_eq!(authority_str("example.com", 80, "http"), "example.com");
+        assert_eq!(authority_str("example.com", 8443, "https"), "example.com:8443");
+        assert_eq!(authority_str("example.com", 8080, "http"), "example.com:8080");
+    }
+
+    #[test]
+    fn ipv6_literal_bracketed_with_port() {
+        assert_eq!(authority_str("2001:db8::1", 8443, "https"), "[2001:db8::1]:8443");
+        // 默认端口的 IPv6 不拼端口，也就不需要括号
+        assert_eq!(authority_str("2001:db8::1", 443, "https"), "2001:db8::1");
     }
 }
