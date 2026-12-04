@@ -794,9 +794,12 @@ dependencies = [
  "clap",
  "llm-inspector-capture-core",
  "llm-inspector-capture-spike",
+ "llm-inspector-export",
  "llm-inspector-tls-mitm",
  "llm-inspector-trace-model",
+ "llm-inspector-trace-store",
  "llm-inspector-transport",
+ "serde_json",
  "tokio",
 ]
 
@@ -884,7 +887,11 @@ dependencies = [
 name = "llm-inspector-export"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "llm-inspector-trace-model",
+ "llm-inspector-trace-store",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -965,6 +972,7 @@ dependencies = [
  "llm-inspector-llm-protocol",
  "llm-inspector-tls-mitm",
  "llm-inspector-trace-model",
+ "llm-inspector-trace-store",
  "rcgen",
  "rustls",
  "rustls-native-certs",

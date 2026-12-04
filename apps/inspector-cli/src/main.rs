@@ -68,6 +68,12 @@ fn store() -> CaStore {
     CaStore::new(CaStore::default_dir())
 }
 
+fn base() -> std::path::PathBuf {
+    std::env::var("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".llm-inspector"))
+        .unwrap_or_else(|_| ".".into())
+}
+
 /// 透明捕获主循环（10 号：SpikeBackend 研发后端 + 观测管道 + JSONL 落盘）。
 async fn run_capture(filter: CaptureFilter) -> Result<()> {
     let store = store();
@@ -79,15 +85,22 @@ async fn run_capture(filter: CaptureFilter) -> Result<()> {
         llm_inspector_tls_mitm::CLIENT_ALPN,
     ));
 
-    let jsonl = std::env::var("HOME")
-        .map(|h| std::path::PathBuf::from(h).join(".llm-inspector/traces.jsonl"))
-        .unwrap_or_else(|_| "traces.jsonl".into());
+    let base = std::env::var("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".llm-inspector"))
+        .unwrap_or_else(|_| ".".into());
+    let jsonl = base.join("traces.jsonl");
+    let sqlite = llm_inspector_trace_store::Store::open(&base).context("打开 trace-store 失败")?;
     let (rx, budget_sem, obs) = llm_inspector_transport::observe::ObsSink::new(
         1024,
         llm_inspector_transport::observe::DEFAULT_BUDGET_BYTES,
     );
-    llm_inspector_transport::observe::spawn_observer(rx, budget_sem, Some(&jsonl))
-        .context("启动观测消费线程失败")?;
+    llm_inspector_transport::observe::spawn_observer_with_store(
+        rx,
+        budget_sem,
+        Some(&jsonl),
+        sqlite,
+    )
+    .context("启动观测消费线程失败")?;
 
     let ctx = Arc::new(llm_inspector_transport::entry::PipelineCtx {
         authority,
@@ -98,7 +111,7 @@ async fn run_capture(filter: CaptureFilter) -> Result<()> {
     });
 
     println!("llm-inspector capture（OS 级透明捕获 · SpikeBackend 研发后端）");
-    println!("  观测输出  : {}", jsonl.display());
+    println!("  观测输出  : {} + traces.sqlite", jsonl.display());
     println!("  提示      : Ctrl-C 停止；已运行进程的存量连接不被接管（如实）");
 
     let backend = llm_inspector_capture_spike::SpikeBackend::new(
@@ -134,8 +147,63 @@ async fn main() -> Result<()> {
             };
             run_capture(filter).await
         }
-        Command::List => bail!("list：14 号工单实现"),
-        Command::Show { call_id: _ } => bail!("show：14 号工单实现"),
-        Command::Export { .. } => bail!("export：14 号工单实现"),
+        Command::List => {
+            let q = llm_inspector_trace_store::Query::open(&base().join("traces.sqlite"))?;
+            let calls = q.list_calls(30)?;
+            if calls.is_empty() {
+                println!("（无记录——先运行 capture）");
+                return Ok(());
+            }
+            println!(
+                "{:<4} {:<18} {:<12} {:<20} {:>7} {:>7} {:<10}",
+                "id", "provider", "model", "process", "input", "output", "stop"
+            );
+            for c in calls {
+                println!(
+                    "{:<4} {:<18} {:<12} {:<20} {:>7} {:>7} {:<10}",
+                    c.id,
+                    c.provider,
+                    c.model,
+                    c.process_name.as_deref().unwrap_or("-"),
+                    c.input_tokens,
+                    c.output_tokens,
+                    c.stop_reason.as_deref().unwrap_or("-"),
+                );
+            }
+            Ok(())
+        }
+        Command::Show { call_id } => {
+            let q = llm_inspector_trace_store::Query::open(&base().join("traces.sqlite"))?;
+            let d = q
+                .get_call(call_id as i64)?
+                .with_context(|| format!("调用 #{call_id} 不存在"))?;
+            println!("{}", serde_json::to_string_pretty(&d)?);
+            // blob 详情
+            if let Some(r) = &d.request_blob_ref {
+                if let Some(r) = r.strip_prefix("sha256:") {
+                    let blob = base().join("blobs").join(r);
+                    if blob.exists() {
+                        println!("\n--- request blob ---");
+                        println!("{}", std::fs::read_to_string(blob).unwrap_or_default());
+                    }
+                }
+            }
+            Ok(())
+        }
+        Command::Export { format, output } => {
+            let format = if format == "jsonl" {
+                llm_inspector_export::Format::Jsonl
+            } else {
+                llm_inspector_export::Format::Json
+            };
+            let n = llm_inspector_export::export(
+                &base().join("traces.sqlite"),
+                format,
+                std::path::Path::new(&output),
+                1000,
+            )?;
+            println!("已导出 {n} 条调用 → {output}");
+            Ok(())
+        }
     }
 }

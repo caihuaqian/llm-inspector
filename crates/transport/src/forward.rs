@@ -121,7 +121,7 @@ where
                 .await;
             }
             let (mut parts, body) = req.into_parts();
-            let headers = header_vec(&parts.headers);  // 全量记录（用户裁定 2026-12-04）
+            let headers = header_vec(&parts.headers); // 全量记录（用户裁定 2026-12-04）
             obs.emit(SinkEvent::Http(HttpObsEvent::RequestStart {
                 flow,
                 method: parts.method.as_str().to_string(),
@@ -166,7 +166,7 @@ where
                     obs.emit(SinkEvent::Http(HttpObsEvent::ResponseStart {
                         flow,
                         status: res.status().as_u16(),
-                        headers: header_vec(res.headers()),  // 全量记录
+                        headers: header_vec(res.headers()), // 全量记录
                     }))
                     .await;
                     // 保留上游响应 parts（状态+头）；只替换 body 为 tee 版

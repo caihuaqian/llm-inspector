@@ -155,6 +155,8 @@ fn preview(bytes: &[u8]) -> Option<String> {
 struct FlowTracker {
     provider: llm_inspector_llm_protocol::Provider,
     request_body: Vec<u8>,
+    /// 层 3 body 指纹待查（路径 Unknown 时置 true，body 首次到手后查）
+    pending_body_check: bool,
     /// 请求体可能是压缩的（R06：content-encoding 解码后再解析）
     request_encoding: ContentEncoding,
     sse: llm_inspector_llm_protocol::SseParser,
@@ -258,10 +260,12 @@ impl FlowTracker {
             p::Provider::OpenAiChatCompletions => {
                 AccKind::Chat(p::ChatCompletionsAccumulator::new())
             }
-            p::Provider::Unknown => AccKind::None,
+            p::Provider::LlmGeneric | p::Provider::Unknown => AccKind::None,
         };
+        let pending_body_check = matches!(provider, llm_inspector_llm_protocol::Provider::Unknown);
         FlowTracker {
             provider,
+            pending_body_check,
             request_body: Vec::new(),
             request_encoding: ContentEncoding::set_from_headers(req_headers),
             sse: p::SseParser::new(),
@@ -269,6 +273,16 @@ impl FlowTracker {
             response_started: false,
             response_encoding: ContentEncoding::default(),
         }
+    }
+
+    /// 提取序列化的请求/响应 JSON（供 Store 存 blob）。
+    /// v1：请求 JSON 从缓冲解析；响应快照在 finish() 的返回值里（此处为 None，
+    /// 14 号后续完善——需要 finish 改为非消费式才能在 take 时同时访问）。
+    fn take_raw_json(&mut self) -> (Option<String>, Option<String>) {
+        let req = serde_json::from_slice::<serde_json::Value>(&self.request_body)
+            .ok()
+            .map(|v| v.to_string());
+        (req, None)
     }
 
     fn finish(mut self, now_ms: u64, flow: u64) -> Option<JsonlRecord<'static>> {
@@ -401,6 +415,16 @@ pub fn spawn_observer(
                             let decoded = t.request_encoding.push(bytes);
                             t.request_body.extend_from_slice(&decoded);
                         }
+                        // 层 3：路径 Unknown → body 指纹兜底（QA-04 层⑤）
+                        if t.pending_body_check && t.request_body.len() > 10 {
+                            t.pending_body_check = false;
+                            if let Some(p) =
+                                llm_inspector_llm_protocol::detect_by_body(&t.request_body)
+                            {
+                                t.provider = p;
+                                t.acc = AccKind::None; // LlmGeneric：层 4 事件裁决
+                            }
+                        }
                     }
                 }
                 SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, bytes, .. }) => {
@@ -431,6 +455,168 @@ pub fn spawn_observer(
                 _ => {}
             }
             // 原始事件行
+            let rec = to_record(now, &ev);
+            if let (Some(f), Some(rec)) = (out.as_mut(), rec) {
+                use std::io::Write;
+                if let Ok(line) = serde_json::to_string(&rec) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+            if let (Some(f), Some(rec)) = (out.as_mut(), llm_rec) {
+                use std::io::Write;
+                if let Ok(line) = serde_json::to_string(&rec) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+            budget.add_permits(w);
+        }
+    });
+    Ok(())
+}
+
+/// 消费循环（14 号增强版）：JSONL + SQLite 双写。
+/// LlmCall 摘要同时发射 StoreEvent::LlmCall 到 trace-store；
+/// Unknown 流量走 A11 月度采样。
+pub fn spawn_observer_with_store(
+    mut rx: mpsc::Receiver<SinkEvent>,
+    budget: Arc<Semaphore>,
+    jsonl_path: Option<&std::path::Path>,
+    store: llm_inspector_trace_store::Store,
+) -> anyhow::Result<()> {
+    let mut out = match jsonl_path {
+        Some(p) => {
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            Some(std::fs::File::create(p)?)
+        }
+        None => None,
+    };
+    tokio::spawn(async move {
+        let mut trackers: std::collections::HashMap<u64, FlowTracker> =
+            std::collections::HashMap::new();
+        let mut flow_metas: std::collections::HashMap<u64, (Option<u32>, Option<String>, String)> =
+            std::collections::HashMap::new();
+        while let Some(ev) = rx.recv().await {
+            let w = weight(&ev) as usize;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let mut llm_rec: Option<JsonlRecord<'static>> = None;
+            match &ev {
+                SinkEvent::Flow(ObsEvent::FlowStart { flow }) => {
+                    flow_metas.insert(
+                        flow.flow.0,
+                        (
+                            flow.pid,
+                            flow.process_name.clone(),
+                            flow.destination.clone(),
+                        ),
+                    );
+                }
+                SinkEvent::Http(HttpObsEvent::RequestStart {
+                    flow,
+                    path,
+                    headers,
+                    ..
+                }) => {
+                    let host = headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default();
+                    trackers.insert(flow.0, FlowTracker::new(&host, path, headers));
+                }
+                SinkEvent::Http(HttpObsEvent::RequestChunk { flow, bytes, .. }) => {
+                    if let Some(t) = trackers.get_mut(&flow.0) {
+                        if t.request_body.len() < 4 * 1024 * 1024 {
+                            let decoded = t.request_encoding.push(bytes);
+                            t.request_body.extend_from_slice(&decoded);
+                        }
+                        // 层 3：路径 Unknown → body 指纹兜底（QA-04 层⑤）
+                        if t.pending_body_check && t.request_body.len() > 10 {
+                            t.pending_body_check = false;
+                            if let Some(p) =
+                                llm_inspector_llm_protocol::detect_by_body(&t.request_body)
+                            {
+                                t.provider = p;
+                                t.acc = AccKind::None; // LlmGeneric：层 4 事件裁决
+                            }
+                        }
+                    }
+                }
+                SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, bytes, .. }) => {
+                    if let Some(t) = trackers.get_mut(&flow.0) {
+                        if t.response_started {
+                            let decoded = t.response_encoding.push(bytes);
+                            for ev in t.sse.feed(&decoded) {
+                                match &mut t.acc {
+                                    AccKind::Anthropic(a) => a.feed(&ev),
+                                    AccKind::Responses(a) => a.feed(&ev),
+                                    AccKind::Chat(a) => a.feed(&ev),
+                                    AccKind::None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                SinkEvent::Http(HttpObsEvent::ResponseStart { flow, headers, .. }) => {
+                    if let Some(t) = trackers.get_mut(&flow.0) {
+                        t.response_started = true;
+                        t.response_encoding = ContentEncoding::set_from_headers(headers);
+                    }
+                }
+                SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
+                    if let Some(mut t) = trackers.remove(&flow.0) {
+                        // 先取 raw JSON 再 finish（finish 消费 tracker）
+                        let (req_json, resp_json) = t.take_raw_json();
+                        llm_rec = t.finish(now, flow.0);
+                        // SQLite 双写：从 llm_rec 提取结构化数据
+                        if let Some(rec) = &llm_rec {
+                            if let JsonlEvent::LlmCall {
+                                provider,
+                                model,
+                                input_tokens,
+                                output_tokens,
+                                cache_read,
+                                cache_write,
+                                cache_read_in_input,
+                                stop_reason,
+                                parser_errors,
+                                content_preview,
+                            } = &rec.ev
+                            {
+                                let (pid, pname, dest) = flow_metas
+                                    .get(&flow.0)
+                                    .cloned()
+                                    .unwrap_or((None, None, String::new()));
+                                store.send(llm_inspector_trace_store::StoreEvent::LlmCall {
+                                    flow: flow.0,
+                                    ts_ms: now,
+                                    pid,
+                                    process_name: pname,
+                                    destination: dest,
+                                    provider: provider.clone(),
+                                    model: model.clone(),
+                                    input_tokens: *input_tokens,
+                                    output_tokens: *output_tokens,
+                                    cache_read: *cache_read,
+                                    cache_write: *cache_write,
+                                    cache_read_in_input: *cache_read_in_input,
+                                    stop_reason: stop_reason.clone(),
+                                    parser_errors: *parser_errors,
+                                    content_preview: content_preview.clone(),
+                                    request_json: req_json,
+                                    response_json: resp_json,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            // 原始事件行（JSONL）
             let rec = to_record(now, &ev);
             if let (Some(f), Some(rec)) = (out.as_mut(), rec) {
                 use std::io::Write;
@@ -589,7 +775,10 @@ mod tests {
     #[test]
     fn headers_pass_through_unsanitized() {
         let headers = vec![
-            ("Authorization".to_string(), "Bearer sk-real-value".to_string()),
+            (
+                "Authorization".to_string(),
+                "Bearer sk-real-value".to_string(),
+            ),
             ("Content-Type".to_string(), "application/json".to_string()),
         ];
         let out = sanitize_headers(&headers);

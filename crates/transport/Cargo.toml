@@ -9,6 +9,7 @@ rust-version.workspace = true
 llm-inspector-capture-core.workspace = true
 llm-inspector-trace-model.workspace = true
 llm-inspector-llm-protocol.workspace = true
+llm-inspector-trace-store.workspace = true
 llm-inspector-tls-mitm.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

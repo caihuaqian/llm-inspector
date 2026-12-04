@@ -1,12 +1,16 @@
 [package]
 name = "llm-inspector-export"
-description = "导出：JSON / JSONL（14 号实现）"
+description = "导出：JSON / JSONL（14 号）——全量导出；--redact 可选脱敏（将来）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
 llm-inspector-trace-model.workspace = true
+llm-inspector-trace-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
 
 [lints]
 workspace = true

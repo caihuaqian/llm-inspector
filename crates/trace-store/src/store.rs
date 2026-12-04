@@ -5,7 +5,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::Result;
@@ -13,7 +12,6 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use crate::schema::init_db;
-use llm_inspector_trace_model::{Completeness, FlowId};
 
 /// 写入侧事件（Observer → Store 的接口）。
 #[derive(Debug, Clone)]
@@ -200,9 +198,7 @@ impl Writer {
                 if count >= quota {
                     return Ok(()); // 超配额：静默跳过（采样语义）
                 }
-                let body_ref = body_preview
-                    .as_ref()
-                    .map(|b| self.write_blob(b));
+                let body_ref = body_preview.as_ref().map(|b| self.write_blob(b));
                 let body_size = body_preview.as_ref().map(|b| b.len() as i64);
                 self.conn.execute(
                     "INSERT INTO unknown_samples (month, host, path, ts_ms, method, content_type, body_ref, body_size)
@@ -234,10 +230,7 @@ pub struct Query {
 impl Query {
     pub fn open(db_path: &Path) -> Result<Self> {
         Ok(Query {
-            conn: Connection::open_with_flags(
-                db_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?,
+            conn: Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?,
         })
     }
 

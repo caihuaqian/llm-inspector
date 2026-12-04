@@ -17,6 +17,6 @@ pub mod openai;
 pub mod sse;
 
 pub use anthropic::{AnthropicAccumulator, AnthropicResponse};
-pub use detect::{Provider, detect_provider};
+pub use detect::{Provider, detect_by_body, detect_provider};
 pub use openai::{ChatCompletionsAccumulator, OpenAiResponse, ResponsesAccumulator};
 pub use sse::{SseEvent, SseParser};
