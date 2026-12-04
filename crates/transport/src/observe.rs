@@ -7,8 +7,11 @@
 
 use std::sync::Arc;
 
+use llm_inspector_trace_model::Usage;
 use llm_inspector_trace_model::{HttpObsEvent, ObsEvent};
 use serde::Serialize;
+use serde_json::Value;
+use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 
@@ -259,6 +262,7 @@ enum AccKind {
     Anthropic(llm_inspector_llm_protocol::AnthropicAccumulator),
     Responses(llm_inspector_llm_protocol::ResponsesAccumulator),
     Chat(llm_inspector_llm_protocol::ChatCompletionsAccumulator),
+    Gemini(llm_inspector_llm_protocol::GeminiAccumulator),
     None,
 }
 
@@ -272,7 +276,8 @@ impl FlowTracker {
             p::Provider::OpenAiChatCompletions => {
                 AccKind::Chat(p::ChatCompletionsAccumulator::new())
             }
-            p::Provider::LlmGeneric | p::Provider::Unknown => AccKind::None,
+            p::Provider::LlmGeneric => AccKind::Gemini(p::GeminiAccumulator::new()),
+            p::Provider::Unknown => AccKind::None,
         };
         let pending_body_check = matches!(provider, llm_inspector_llm_protocol::Provider::Unknown);
         FlowTracker {
@@ -346,7 +351,32 @@ impl FlowTracker {
                 let resp = serde_json::to_string(&r.snapshot).ok();
                 (r.usage, r.parser_errors, stop, content, resp)
             }
-            AccKind::None => return None,
+            AccKind::Gemini(mut a) => {
+                for ev in self.sse.finish() {
+                    a.feed(&ev);
+                }
+                let r = a.finish();
+                let stop = r
+                    .snapshot
+                    .get("candidates")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(|c| c.get("finishReason"))
+                    .cloned()
+                    .unwrap_or(json!(""));
+                let content = r.snapshot.get("_text").cloned().unwrap_or(json!(""));
+                let resp = serde_json::to_string(&r.snapshot).ok();
+                (r.usage, r.parser_errors, stop, content, resp)
+            }
+            AccKind::None => {
+                // LlmGeneric：body 指纹命中但无具体解析器——仍然存 raw blob，
+                // 元数据从请求体 best-effort 提取（不丢证据）
+                let usage = Usage::default();
+                let stop = json!("unknown");
+                let content = json!("");
+                let resp = None;
+                (usage, 0, stop, content, resp)
+            }
         };
         let _ = now_ms;
         let model = serde_json::from_slice::<serde_json::Value>(&self.request_body)
@@ -441,7 +471,7 @@ pub fn spawn_observer(
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         if t.request_body.len() < 4 * 1024 * 1024 {
                             let decoded = t.request_encoding.push(bytes);
-                            t.request_body = decoded;  // push 返回全量，替换不追加
+                            t.request_body = decoded; // push 返回全量，替换不追加
                         }
                         // 层 3：路径 Unknown → body 指纹兜底（QA-04 层⑤）
                         if t.pending_body_check && t.request_body.len() > 10 {
@@ -467,6 +497,7 @@ pub fn spawn_observer(
                                     AccKind::Anthropic(a) => a.feed(&ev),
                                     AccKind::Responses(a) => a.feed(&ev),
                                     AccKind::Chat(a) => a.feed(&ev),
+                                    AccKind::Gemini(a) => a.feed(&ev),
                                     AccKind::None => {}
                                 }
                             }
@@ -481,7 +512,9 @@ pub fn spawn_observer(
                 }
                 SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
                     if let Some(t) = trackers.remove(&flow.0) {
-                        if let Some((rec, _, _)) = t.finish_and_take(now, flow.0) { llm_rec = Some(rec); }
+                        if let Some((rec, _, _)) = t.finish_and_take(now, flow.0) {
+                            llm_rec = Some(rec);
+                        }
                     }
                 }
                 _ => {}
@@ -564,7 +597,7 @@ pub fn spawn_observer_with_store(
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         if t.request_body.len() < 4 * 1024 * 1024 {
                             let decoded = t.request_encoding.push(bytes);
-                            t.request_body = decoded;  // push 返回全量，替换不追加
+                            t.request_body = decoded; // push 返回全量，替换不追加
                         }
                         // 层 3：路径 Unknown → body 指纹兜底（QA-04 层⑤）
                         if t.pending_body_check && t.request_body.len() > 10 {
@@ -587,6 +620,7 @@ pub fn spawn_observer_with_store(
                                     AccKind::Anthropic(a) => a.feed(&ev),
                                     AccKind::Responses(a) => a.feed(&ev),
                                     AccKind::Chat(a) => a.feed(&ev),
+                                    AccKind::Gemini(a) => a.feed(&ev),
                                     AccKind::None => {}
                                 }
                             }
