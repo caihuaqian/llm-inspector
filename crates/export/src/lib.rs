@@ -4,7 +4,7 @@
 //! 全量导出（用户裁定 2026-12-04：不脱敏）；`--redact` 可选脱敏将来实现。
 
 use anyhow::Result;
-use llm_inspector_trace_store::{CallRow, Query};
+use llm_inspector_trace_store::Query;
 use std::path::Path;
 
 /// 导出格式。

@@ -163,6 +163,8 @@ struct FlowTracker {
     acc: AccKind,
     response_started: bool,
     response_encoding: ContentEncoding,
+    /// 响应侧已喂给 SSE parser 的字节数（push 全量返回时只喂增量）
+    sse_fed_len: usize,
 }
 
 /// 观测侧的实体解码（R06：压缩原文已在管道侧完整保留，此处解出语义层）。
@@ -205,18 +207,23 @@ impl ContentEncoding {
         }
     }
 
-    /// 喂入压缩字节，产出解压结果（Identity 直通；解压失败返回空——可追溯，Raw 已保留）。
+    /// 喂入压缩字节，返回**迄今为止的完整解压结果**（调用方用替换而非追加）。
+    ///
+    /// 多 chunk 语义：压缩数据在 `pending` 中持续累积，每次从全量重解。
+    /// 部分 zstd 流解码会失败（返回空），待后续 chunk 补全后一次性成功。
+    /// Identity 模式直接追加到 output 并返回全量。
     fn push(&mut self, compressed: &[u8]) -> Vec<u8> {
         match self.kind {
             Encoding::Identity => {
                 self.decompressed += compressed.len() as u64;
-                compressed.to_vec()
+                self.pending.extend_from_slice(compressed);
+                self.pending.clone()
             }
             _ => {
-                // 流式解压：每次重建游标太贵——v1 用追加式：decoder 状态保存于
-                // 一次性缓冲（SSE 场景 gzip 常为单成员流式，MultiGz/zstd 流式兼容）
                 self.pending.extend_from_slice(compressed);
-                let cursor = std::io::Cursor::new(std::mem::take(&mut self.pending));
+                // 从累积的 pending 全量重解（clone 不消费——partial 流会失败，
+                // 等后续 chunk 到齐后一次性解出）
+                let cursor = std::io::Cursor::new(self.pending.clone());
                 let mut out = Vec::new();
                 let result = match self.kind {
                     Encoding::Gzip => {
@@ -233,11 +240,16 @@ impl ContentEncoding {
                     }
                     Encoding::Identity => unreachable!(),
                 };
-                if result.is_none() {
-                    return Vec::new(); // 解压失败可追溯（R06），Raw 已保留
+                match result {
+                    Some(_) => {
+                        self.decompressed = out.len() as u64;
+                        out
+                    }
+                    None => {
+                        // 部分 zstd/gzip 流的正常状态——返回空，等下一个 chunk
+                        Vec::new()
+                    }
                 }
-                self.decompressed = out.len() as u64;
-                out
             }
         }
     }
@@ -272,6 +284,7 @@ impl FlowTracker {
             acc,
             response_started: false,
             response_encoding: ContentEncoding::default(),
+            sse_fed_len: 0,
         }
     }
 
@@ -413,7 +426,7 @@ pub fn spawn_observer(
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         if t.request_body.len() < 4 * 1024 * 1024 {
                             let decoded = t.request_encoding.push(bytes);
-                            t.request_body.extend_from_slice(&decoded);
+                            t.request_body = decoded;  // push 返回全量，替换不追加
                         }
                         // 层 3：路径 Unknown → body 指纹兜底（QA-04 层⑤）
                         if t.pending_body_check && t.request_body.len() > 10 {
@@ -430,7 +443,11 @@ pub fn spawn_observer(
                 SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         if t.response_started {
-                            for ev in t.sse.feed(bytes) {
+                            // push 返回全量 → 只喂增量（SSE 不重解析已处理事件）
+                            let decoded = t.response_encoding.push(bytes);
+                            let new_bytes = &decoded[t.sse_fed_len.min(decoded.len())..];
+                            t.sse_fed_len = decoded.len();
+                            for ev in t.sse.feed(new_bytes) {
                                 match &mut t.acc {
                                     AccKind::Anthropic(a) => a.feed(&ev),
                                     AccKind::Responses(a) => a.feed(&ev),
@@ -532,7 +549,7 @@ pub fn spawn_observer_with_store(
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         if t.request_body.len() < 4 * 1024 * 1024 {
                             let decoded = t.request_encoding.push(bytes);
-                            t.request_body.extend_from_slice(&decoded);
+                            t.request_body = decoded;  // push 返回全量，替换不追加
                         }
                         // 层 3：路径 Unknown → body 指纹兜底（QA-04 层⑤）
                         if t.pending_body_check && t.request_body.len() > 10 {

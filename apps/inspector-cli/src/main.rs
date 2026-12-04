@@ -6,7 +6,7 @@
 
 mod ca_cmd;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use llm_inspector_capture_core::{CaptureBackend, CaptureFilter};
 use llm_inspector_tls_mitm::CaStore;
