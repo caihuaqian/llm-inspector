@@ -289,8 +289,7 @@ impl FlowTracker {
     }
 
     /// 提取序列化的请求/响应 JSON（供 Store 存 blob）。
-    /// v1：请求 JSON 从缓冲解析；响应快照在 finish() 的返回值里（此处为 None，
-    /// 14 号后续完善——需要 finish 改为非消费式才能在 take 时同时访问）。
+    /// 请求：从缓冲直接解析；响应：finish_and_take 顺便带出。
     fn take_raw_json(&mut self) -> (Option<String>, Option<String>) {
         let req = serde_json::from_slice::<serde_json::Value>(&self.request_body)
             .ok()
@@ -298,8 +297,17 @@ impl FlowTracker {
         (req, None)
     }
 
-    fn finish(mut self, now_ms: u64, flow: u64) -> Option<JsonlRecord<'static>> {
-        let (usage, errors, stop, content) = match self.acc {
+    /// finish + 请求/响应 JSON 一起返回（修 response_blob_ref 空的问题）。
+    fn finish_and_take(
+        mut self,
+        now_ms: u64,
+        flow: u64,
+    ) -> Option<(JsonlRecord<'static>, Option<String>, Option<String>)> {
+        let request_json = serde_json::from_slice::<serde_json::Value>(&self.request_body)
+            .ok()
+            .map(|v| v.to_string());
+
+        let (usage, errors, stop, content, response_json) = match self.acc {
             AccKind::Anthropic(mut a) => {
                 for ev in self.sse.finish() {
                     a.feed(&ev);
@@ -311,7 +319,8 @@ impl FlowTracker {
                     .cloned()
                     .unwrap_or(serde_json::json!(""));
                 let content = content_text(&r.snapshot["content"]);
-                (r.usage, r.parser_errors, stop, content)
+                let resp = serde_json::to_string(&r.snapshot).ok();
+                (r.usage, r.parser_errors, stop, content, resp)
             }
             AccKind::Responses(mut a) => {
                 for ev in self.sse.finish() {
@@ -324,7 +333,8 @@ impl FlowTracker {
                     .cloned()
                     .unwrap_or(serde_json::json!(""));
                 let content = content_text(&r.snapshot["output"]);
-                (r.usage, r.parser_errors, stop, content)
+                let resp = serde_json::to_string(&r.snapshot).ok();
+                (r.usage, r.parser_errors, stop, content, resp)
             }
             AccKind::Chat(mut a) => {
                 for ev in self.sse.finish() {
@@ -333,9 +343,10 @@ impl FlowTracker {
                 let r = a.finish();
                 let stop = r.snapshot["choices"][0]["finish_reason"].clone();
                 let content = r.snapshot["choices"][0]["delta"]["content"].clone();
-                (r.usage, r.parser_errors, stop, content)
+                let resp = serde_json::to_string(&r.snapshot).ok();
+                (r.usage, r.parser_errors, stop, content, resp)
             }
-            AccKind::None => return None, // Unknown：A11 采样由 14 号落库处理
+            AccKind::None => return None,
         };
         let _ = now_ms;
         let model = serde_json::from_slice::<serde_json::Value>(&self.request_body)
@@ -343,24 +354,28 @@ impl FlowTracker {
             .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
             .unwrap_or_default();
         let stop_str = stop.as_str().unwrap_or("").to_string();
-        Some(JsonlRecord {
-            ts_ms: now_ms,
-            flow,
-            ev: JsonlEvent::LlmCall {
-                provider: format!("{:?}", self.provider),
-                model,
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-                cache_read: usage.cache_read_input_tokens,
-                cache_write: usage.cache_creation_input_tokens,
-                cache_read_in_input: usage.cache_read_in_input,
-                stop_reason: stop_str,
-                parser_errors: errors,
-                content_preview: content
-                    .as_str()
-                    .map(|c| c.chars().take(200).collect::<String>()),
+        Some((
+            JsonlRecord {
+                ts_ms: now_ms,
+                flow,
+                ev: JsonlEvent::LlmCall {
+                    provider: format!("{:?}", self.provider),
+                    model,
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    cache_read: usage.cache_read_input_tokens,
+                    cache_write: usage.cache_creation_input_tokens,
+                    cache_read_in_input: usage.cache_read_in_input,
+                    stop_reason: stop_str,
+                    parser_errors: errors,
+                    content_preview: content
+                        .as_str()
+                        .map(|c| c.chars().take(200).collect::<String>()),
+                },
             },
-        })
+            request_json,
+            response_json,
+        ))
     }
 }
 
@@ -466,7 +481,7 @@ pub fn spawn_observer(
                 }
                 SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
                     if let Some(t) = trackers.remove(&flow.0) {
-                        llm_rec = t.finish(now, flow.0);
+                        if let Some((rec, _, _)) = t.finish_and_take(now, flow.0) { llm_rec = Some(rec); }
                     }
                 }
                 _ => {}
@@ -585,12 +600,12 @@ pub fn spawn_observer_with_store(
                     }
                 }
                 SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
-                    if let Some(mut t) = trackers.remove(&flow.0) {
-                        // 先取 raw JSON 再 finish（finish 消费 tracker）
-                        let (req_json, resp_json) = t.take_raw_json();
-                        llm_rec = t.finish(now, flow.0);
-                        // SQLite 双写：从 llm_rec 提取结构化数据
-                        if let Some(rec) = &llm_rec {
+                    if let Some(t) = trackers.remove(&flow.0) {
+                        // finish_and_take：JSONL 记录 + 响应快照一起返回
+                        let result = t.finish_and_take(now, flow.0);
+                        if let Some((rec, request_json, resp_json)) = result {
+                            llm_rec = Some(rec);
+                            // SQLite 双写
                             if let JsonlEvent::LlmCall {
                                 provider,
                                 model,
@@ -602,7 +617,7 @@ pub fn spawn_observer_with_store(
                                 stop_reason,
                                 parser_errors,
                                 content_preview,
-                            } = &rec.ev
+                            } = &llm_rec.as_ref().unwrap().ev
                             {
                                 let (pid, pname, dest) = flow_metas
                                     .get(&flow.0)
@@ -624,7 +639,7 @@ pub fn spawn_observer_with_store(
                                     stop_reason: stop_reason.clone(),
                                     parser_errors: *parser_errors,
                                     content_preview: content_preview.clone(),
-                                    request_json: req_json,
+                                    request_json,
                                     response_json: resp_json,
                                 });
                             }
