@@ -132,15 +132,12 @@ async fn roundtrip(client_cfg: Arc<ClientConfig>, material: CaMaterial) -> Resul
 
     // 2. duplex：一端给客户端，一端给 MITM 管道（观测版 serve，无消费者也可跑——
     //    配额初始即满，测试流量极小）
-    let (_obs_rx, _obs_budget, obs) = llm_inspector_transport::observe::ObsSink::new(64, 1 << 20);
+    let (_obs_rx, obs) = llm_inspector_transport::observe::ObsSink::new(64);
     let mut upstream_roots = RootCertStore::empty();
     upstream_roots.add(pki.ca.clone()).unwrap();
     let factory = llm_inspector_transport::forward::UpstreamFactory::with_direct_connector(
         connector_with(upstream_roots, Egress::Direct),
     );
-    let budget = std::sync::Arc::new(llm_inspector_transport::observe::FlowBudget::new(
-        8 * 1024 * 1024,
-    ));
     let (client_io, server_io) = tokio::io::duplex(8192);
 
     // 服务侧：accept_tls → serve_observed（authority 指向上游）
@@ -153,7 +150,6 @@ async fn roundtrip(client_cfg: Arc<ClientConfig>, material: CaMaterial) -> Resul
             ProxyLeg::Direct,
             llm_inspector_trace_model::FlowId(1),
             obs,
-            budget,
             &factory,
             None,
         )

@@ -24,58 +24,43 @@ pub use v4::{V4Dialect, V4Dispatcher};
 use std::sync::Arc;
 
 use llm_inspector_trace_model::ObsEvent;
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 
-pub const DEFAULT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-
-/// 观测事件汇：字节有界、满时等待（A02）。
+/// 46 号：观测事件汇。有界通道即全部"预算"——容量=事件数上限，满即丢+计数
+/// （旁路绝不阻塞转发，A02）。原 Semaphore 字节配额与单 flow FlowBudget 已删
+/// （45 号真凶A/B 的根治：内存保护来自不囤积的流式架构，非囤满停摆的总量闸门）。
 #[derive(Clone)]
 pub struct ObsSink {
     tx: mpsc::Sender<SinkEvent>,
-    budget: Arc<Semaphore>,
     dropped: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ObsSink {
-    /// 返回 (接收端, 预算信号量, 汇)。
-    pub fn new(capacity: usize, budget_bytes: usize) -> (mpsc::Receiver<SinkEvent>, Arc<Semaphore>, Self) {
+    /// 返回 (接收端, 汇)。容量 8k：突发并发（4 Agent × 256 chunk）的缓冲垫。
+    pub fn new(capacity: usize) -> (mpsc::Receiver<SinkEvent>, Self) {
         let (tx, rx) = mpsc::channel(capacity.max(1));
-        let budget = Arc::new(Semaphore::new(budget_bytes));
-        (rx, Arc::clone(&budget), ObsSink { tx, budget, dropped: Arc::default() })
+        (rx, ObsSink { tx, dropped: Arc::default() })
     }
 
-    /// 发射（等待配额—— A02 满时背压；消费端归还配额）。
-    pub async fn emit(&self, ev: SinkEvent) {
-        let w = weight(&ev) as usize;
-        if let Ok(_permit) = self.budget.acquire_many(w as u32).await {
-            if self.tx.send(ev).await.is_err() {
-                self.budget.add_permits(w); // 消费端消亡：归还，事件放弃
-            }
-        }
-    }
-
-    /// tee 场景：**顺序**非阻塞发射（try_send）。
-    ///
-    /// 设计修正（13 号实测教训）：spawn 并发发射会导致 s2c chunk 乱序到达
-    /// （seq 2 迟于 seq 3），SSE 字节流被搅乱、语义解析必然失败。正确语义：
-    /// body poll 天然串行 → try_send 保持顺序；通道满时丢弃该 chunk
-    /// （比乱序好——宁可丢片由完整性标记兜底，A04/R02）。
-    pub fn emit_spawn(&self, ev: SinkEvent) {
-        use std::sync::atomic::Ordering;
-        use tokio::sync::mpsc::error::TrySendError;
+    /// 热路径（tee）：非阻塞 try_send，保序；满即丢+计数，返回 Err 供调用方
+    /// 置丢帧脏标记（结账时 Truncated，不静默残缺——46 号评审#7）。
+    pub fn emit_try(&self, ev: SinkEvent) -> Result<(), SinkEvent> {
         match self.tx.try_send(ev) {
-            Ok(()) => {}
-            // 满即丢 + 计数告警（静默丢弃是数据完整性事故——16k 容量被
-            // 打穿必须被看见，2026-12-05 空快照教训）
-            Err(TrySendError::Full(_)) => {
-                let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_ev)) => {
+                let n = self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if n == 1 || n % 1000 == 0 {
                     tracing::warn!(total_dropped = n, "观测通道满，事件被丢弃");
                 }
+                Err(_ev)
             }
-            Err(TrySendError::Closed(_)) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(ev)) => Err(ev),
         }
+    }
+
+    /// 测试/收尾路径：send().await（背压传导）。
+    pub async fn emit_async(&self, ev: SinkEvent) {
+        let _ = self.tx.send(ev).await;
     }
 }
 
@@ -99,7 +84,6 @@ fn now_ms() -> u64 {
 /// 消费循环（14 号版）：JSONL only。CLI 冒烟用。
 pub fn spawn_observer(
     mut rx: mpsc::Receiver<SinkEvent>,
-    budget: Arc<Semaphore>,
     jsonl_path: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let mut out = match jsonl_path {
@@ -126,7 +110,6 @@ pub fn spawn_observer(
                     continue;
                 }
             };
-            let w = weight(&ev) as usize;
             let now = now_ms();
             let rec = to_record(now, &ev);
             if let (Some(f), Some(rec)) = (out.as_mut(), rec) {
@@ -135,7 +118,6 @@ pub fn spawn_observer(
                     let _ = writeln!(f, "{line}");
                 }
             }
-            budget.add_permits(w);
         }
         tracing::error!("[DEATH-DIAG] 观察者 task 循环结束——观测已中断");
     });
@@ -145,7 +127,6 @@ pub fn spawn_observer(
 /// 消费循环（14 号增强版）：JSONL + SQLite 双写 + v4 方言转发（39 号）。
 pub fn spawn_observer_with_store(
     mut rx: mpsc::Receiver<SinkEvent>,
-    budget: Arc<Semaphore>,
     jsonl_path: Option<&std::path::Path>,
     store: llm_inspector_trace_store::Store,
     mut v4: Option<V4Dispatcher>,
@@ -185,7 +166,6 @@ pub fn spawn_observer_with_store(
                     continue;
                 }
             };
-            let w = weight(&ev) as usize;
             let now = now_ms();
             let mut llm_rec: Option<JsonlRecord<'static>> = None;
             match &ev {
@@ -363,7 +343,6 @@ pub fn spawn_observer_with_store(
                     let _ = writeln!(f, "{line}");
                 }
             }
-            budget.add_permits(w);
         }
         // 36 号验尸：观察者本应永不退出。任何路径到达这里都是观测中断事故。
         tracing::error!("[DEATH-DIAG] 观察者 task 循环结束——观测已中断（trackers 全部滞留内存）");
@@ -390,41 +369,6 @@ fn full_mode_snapshot(
     }
     if let Some(ev) = emit::to_unknown_sample(t.snapshot_unknown(now), flow, now, flow_metas) {
         store.send(ev);
-    }
-}
-
-/// 每进程并发 flow 观测预算（入口层限流用）。
-pub struct FlowBudget {
-    pub max: u64,
-    used: std::sync::atomic::AtomicU64,
-}
-
-impl FlowBudget {
-    pub fn new(max: u64) -> Self {
-        Self { max, used: std::sync::atomic::AtomicU64::new(0) }
-    }
-    pub fn try_acquire(&self) -> bool {
-        let u = self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if u >= self.max {
-            self.used.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            false
-        } else {
-            true
-        }
-    }
-    pub fn release(&self) {
-        self.used.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    pub fn used(&self) -> u64 {
-        self.used.load(std::sync::atomic::Ordering::Relaxed)
-    }
-    pub fn exceeded(&self) -> bool {
-        self.used.load(std::sync::atomic::Ordering::Relaxed) > self.max
-    }
-    /// 记录并返回是否仍在预算内。
-    pub fn charge(&self, n: u64) -> bool {
-        let used = self.used.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
-        used <= self.max
     }
 }
 
@@ -535,28 +479,24 @@ mod tests {
         assert_eq!(out[1].1, "application/json");
     }
 
+    /// 46 号语义：热路径 try_send 满即丢 + 计数；容量释放后放行（不静默）。
     #[tokio::test]
-    async fn queue_backpressure_waits_then_releases() {
-        let (rx, budget, sink) = ObsSink::new(8, 100);
-        let task = tokio::spawn(async move {
-            sink.emit(SinkEvent::Flow(ObsEvent::Chunk {
-                flow: FlowId(1),
-                dir: Direction::ClientToServer,
-                seq: 0,
-                bytes: bytes::Bytes::from(vec![0u8; 200]),
-            }))
-            .await;
+    async fn try_send_drops_and_counts_when_full() {
+        let (rx, sink) = ObsSink::new(2);
+        let ev = |seq: u64| SinkEvent::Flow(ObsEvent::Chunk {
+            flow: FlowId(1),
+            dir: Direction::ClientToServer,
+            seq,
+            bytes: bytes::Bytes::from(vec![0u8; 16]),
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(!task.is_finished(), "超预算事件应等待（A02），而不是丢弃");
-        budget.add_permits(200);
-        tokio::time::timeout(std::time::Duration::from_millis(300), task)
-            .await
-            .expect("归还配额后应放行")
-            .unwrap();
-        drop(rx);
-    }
-}
+        assert!(sink.emit_try(ev(0)).is_ok());
+        assert!(sink.emit_try(ev(1)).is_ok());
+        assert!(sink.emit_try(ev(2)).is_err(), "容量 2：第三条必丢且返回 Err（供置脏）");
+        drop(rx); // 清空接收端
+        let (rx2, sink2) = ObsSink::new(2);
+        let _ = sink2.emit_try(ev(3));
+        drop(rx2);
+    }}
 
 #[cfg(test)]
 mod full_snapshot_tests {

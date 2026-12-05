@@ -130,8 +130,7 @@ async fn run_combo(
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pipe_port = listener.local_addr().unwrap().port();
-    let (_rx, _budget, obs) = llm_inspector_transport::observe::ObsSink::new(64, 1 << 20);
-    let flow_budget = Arc::new(llm_inspector_transport::observe::FlowBudget::new(1 << 20));
+    let (_rx, obs) = llm_inspector_transport::observe::ObsSink::new(64);
     let authority = Arc::clone(authority);
     let factory = Arc::clone(factory);
     let up_port = upstream_addr.port();
@@ -143,7 +142,6 @@ async fn run_combo(
             let authority = Arc::clone(&authority);
             let factory = Arc::clone(&factory);
             let obs = obs.clone();
-            let fb = Arc::clone(&flow_budget);
             tokio::spawn(async move {
                 let Ok(intercepted) = accept_tls(&authority, sock, Some("localhost")).await else {
                     return;
@@ -155,7 +153,6 @@ async fn run_combo(
                     ProxyLeg::Direct,
                     llm_inspector_trace_model::FlowId(1),
                     obs,
-                    fb,
                     &factory,
                     None,
                 )

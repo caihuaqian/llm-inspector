@@ -175,10 +175,8 @@ impl LisRuntime {
 
         let sqlite = llm_inspector_trace_store::Store::open_with(data_dir, cfg)?;
         let jsonl = data_dir.join("traces.jsonl");
-        let (rx, budget_sem, obs) = llm_inspector_transport::observe::ObsSink::new(
-            16 * 1024, // 通道容量：观察者落后时的余量（2026-12-05 丢chunk修复）
-            llm_inspector_transport::observe::DEFAULT_BUDGET_BYTES,
-        );
+        // 46 号：容量 8k（突发并发缓冲垫）；字节配额已删（流式+落盘接管内存）
+        let (rx, obs) = llm_inspector_transport::observe::ObsSink::new(8 * 1024);
         let registry = llm_inspector_dialect_js::Registry::load_dir(&data_dir.join("dialects"));
         // 39 号 v4：apiVersion>=4 的方言各起一个引擎实例（单引擎线程多会话）
         let v4_dialects: Vec<llm_inspector_transport::observe::V4Dialect> = registry
@@ -198,7 +196,6 @@ impl LisRuntime {
         };
         llm_inspector_transport::observe::spawn_observer_with_store(
             rx,
-            budget_sem,
             Some(&jsonl),
             sqlite,
             dispatcher,
@@ -208,7 +205,6 @@ impl LisRuntime {
             authority,
             factory: llm_inspector_transport::forward::UpstreamFactory::new()?,
             obs,
-            flow_budget_max: llm_inspector_transport::entry::DEFAULT_FLOW_BUDGET,
             ws_connector: None,
         });
 

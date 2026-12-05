@@ -23,7 +23,7 @@ use hyper_util::server::conn::auto::Builder as ServerBuilder;
 use llm_inspector_tls_mitm::upstream::{Egress, TunnelConnector, connector_with};
 use llm_inspector_trace_model::{Direction, FlowId, HttpObsEvent};
 
-use crate::observe::{FlowBudget, ObsSink, SinkEvent};
+use crate::observe::{ObsSink, SinkEvent};
 
 pub type BoxedBody = BoxBody<Bytes, hyper::Error>;
 pub type ResponseResult = std::result::Result<Response<BoxedBody>, std::convert::Infallible>;
@@ -135,7 +135,6 @@ pub async fn serve_observed<S>(
     via: ProxyLeg,
     flow: FlowId,
     obs: ObsSink,
-    budget: Arc<FlowBudget>,
     factory: &UpstreamFactory,
     ws_connector: Option<tokio_tungstenite::Connector>,
 ) -> anyhow::Result<()>
@@ -149,7 +148,6 @@ where
     let service = service_fn(move |req: Request<Incoming>| {
         let client = Arc::clone(&client);
         let obs = obs.clone();
-        let budget = Arc::clone(&budget);
         let authority = authority.clone();
         let scheme = scheme.to_string();
         let ws_connector = ws_connector.clone();
@@ -163,7 +161,6 @@ where
                     &authority,
                     flow,
                     obs,
-                    Arc::clone(&budget),
                     ws_connector,
                 )
                 .await;
@@ -179,7 +176,7 @@ where
                 .map(|a| a.as_str().to_string())
                 .unwrap_or_default();
             strip_hop_by_hop(&mut parts.headers); // 转发前剥离；观测保留原始
-            obs.emit(SinkEvent::Http(HttpObsEvent::RequestStart {
+            obs.emit_async(SinkEvent::Http(HttpObsEvent::RequestStart {
                 flow,
                 req: req_n,
                 method: parts.method.as_str().to_string(),
@@ -197,7 +194,6 @@ where
             let req_body = tee_body(
                 body,
                 obs.clone(),
-                budget.clone(),
                 flow,
                 req_n,
                 false,
@@ -227,7 +223,7 @@ where
             match client.request(req).await {
                 Ok(res) => {
                     tracing::info!("RESPONSE_DOWN: {} for {}", res.status(), req_info);
-                    obs.emit(SinkEvent::Http(HttpObsEvent::ResponseStart {
+                    obs.emit_async(SinkEvent::Http(HttpObsEvent::ResponseStart {
                         flow,
                         req: req_n,
                         status: res.status().as_u16(),
@@ -241,7 +237,7 @@ where
                     // （H2 客户端腿直接报协议错；H1 腿传播的是上游连接的意图）
                     strip_response_hop_by_hop(&mut parts.headers);
                     // s2c 的 Tee 在流结束时发 RequestComplete（结账信号）
-                    let resp_body = tee_body(body, obs, budget, flow, req_n, true, Direction::ServerToClient);
+                    let resp_body = tee_body(body, obs, flow, req_n, true, Direction::ServerToClient);
                     Ok(Response::from_parts(parts, resp_body))
                 }
                 Err(e) => {
@@ -318,7 +314,6 @@ fn strip_hop_by_hop(headers: &mut http::HeaderMap) {
 fn tee_body<B>(
     body: B,
     obs: ObsSink,
-    budget: Arc<FlowBudget>,
     flow: FlowId,
     req: u64,
     emit_complete: bool,
@@ -330,13 +325,14 @@ where
     struct Tee<B> {
         inner: std::pin::Pin<Box<B>>,
         obs: ObsSink,
-        budget: Arc<FlowBudget>,
         flow: FlowId,
         req: u64,
         emit_complete: bool,
         dir: Direction,
         seq: AtomicU64,
         complete_sent: std::sync::atomic::AtomicBool,
+        // 46 号丢帧 marker：try_send 失败置脏——结账时标 Truncated（不静默残缺）
+        dropped: std::sync::atomic::AtomicBool,
     }
     impl<B> hyper::body::Body for Tee<B>
     where
@@ -352,24 +348,25 @@ where
             match this.inner.as_mut().poll_frame(cx) {
                 std::task::Poll::Ready(Some(Ok(frame))) => {
                     if let Some(data) = frame.data_ref() {
-                        // 单 flow 预算（契约 4）：超限即停发（FlowEnd 标 Truncated）
-                        if this.budget.charge(data.len() as u64) {
-                            let seq = this.seq.fetch_add(1, Ordering::Relaxed);
-                            let ev = match this.dir {
-                                Direction::ClientToServer => HttpObsEvent::RequestChunk {
-                                    flow: this.flow,
-                                    req: this.req,
-                                    seq,
-                                    bytes: data.clone(),
-                                },
-                                Direction::ServerToClient => HttpObsEvent::ResponseChunk {
-                                    flow: this.flow,
-                                    req: this.req,
-                                    seq,
-                                    bytes: data.clone(),
-                                },
-                            };
-                            this.obs.emit_spawn(SinkEvent::Http(ev));
+                        // 46 号：预算闸已删——观测永不因累计量停发（45 号真凶A）。
+                        // 通道满丢帧置脏标记，结账时 Truncated（不静默）
+                        let seq = this.seq.fetch_add(1, Ordering::Relaxed);
+                        let ev = match this.dir {
+                            Direction::ClientToServer => HttpObsEvent::RequestChunk {
+                                flow: this.flow,
+                                req: this.req,
+                                seq,
+                                bytes: data.clone(),
+                            },
+                            Direction::ServerToClient => HttpObsEvent::ResponseChunk {
+                                flow: this.flow,
+                                req: this.req,
+                                seq,
+                                bytes: data.clone(),
+                            },
+                        };
+                        if this.obs.emit_try(SinkEvent::Http(ev)).is_err() {
+                            this.dropped.store(true, Ordering::Relaxed);
                         }
                     }
                     std::task::Poll::Ready(Some(Ok(frame)))
@@ -382,10 +379,12 @@ where
                             .complete_sent
                             .swap(true, Ordering::Relaxed)
                     {
-                        this.obs.emit_spawn(SinkEvent::Http(HttpObsEvent::RequestComplete {
+                        if this.obs.emit_try(SinkEvent::Http(HttpObsEvent::RequestComplete {
                             flow: this.flow,
                             req: this.req,
-                        }));
+                        })).is_err() {
+                            this.dropped.store(true, Ordering::Relaxed);
+                        }
                     }
                     std::task::Poll::Ready(None)
                 }
@@ -396,13 +395,13 @@ where
     Tee {
         inner: Box::pin(body),
         obs,
-        budget,
         flow,
         req,
         emit_complete,
         dir,
         seq: AtomicU64::new(0),
         complete_sent: std::sync::atomic::AtomicBool::new(false),
+        dropped: std::sync::atomic::AtomicBool::new(false),
     }
     .boxed()
 }

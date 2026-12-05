@@ -18,7 +18,7 @@ use tokio::net::TcpStream;
 
 use crate::forward::{UpstreamFactory, serve_observed};
 use crate::forward::ProxyLeg;
-use crate::observe::{FlowBudget, ObsSink, SinkEvent};
+use crate::observe::{ObsSink, SinkEvent};
 use llm_inspector_trace_model::{
     Completeness, EndReason, FlowMeta, FlowRecord, IncompleteReason, ObsEvent,
 };
@@ -31,7 +31,6 @@ pub struct PipelineCtx {
     pub authority: Arc<DynamicCertAuthority>,
     pub factory: UpstreamFactory,
     pub obs: ObsSink,
-    pub flow_budget_max: u64,
     /// 上游 WS 连接器（None = 默认 native roots；测试注入受控根）。
     pub ws_connector: Option<tokio_tungstenite::Connector>,
 }
@@ -41,10 +40,9 @@ pub async fn handle_captured(conn: CapturedConnection, ctx: Arc<PipelineCtx>) {
     let flow = FlowId(conn.id.0);
     let meta = flatten_meta(&conn);
     ctx.obs
-        .emit(SinkEvent::Flow(ObsEvent::FlowStart { flow: meta }))
+        .emit_async(SinkEvent::Flow(ObsEvent::FlowStart { flow: meta }))
         .await;
 
-    let budget = Arc::new(FlowBudget::new(ctx.flow_budget_max));
     let mut peek = PeekIo::new(conn.stream);
 
     let outcome: std::result::Result<EndReason, String> = async {
@@ -52,15 +50,15 @@ pub async fn handle_captured(conn: CapturedConnection, ctx: Arc<PipelineCtx>) {
         // SOCKS 的 3 字节打招呼永远凑不满而挂死（2026-12-05 实测）
         let first = peek.peek(3).await.map_err(|e| format!("peek 失败: {e}"))?;
         if first.starts_with(b"CON") {
-            handle_connect_flow(peek, &conn.destination, &ctx, &budget, flow).await
+            handle_connect_flow(peek, &conn.destination, &ctx, flow).await
         } else if first.starts_with(&[0x16, 0x03]) {
-            handle_tls_flow(peek, &conn.destination, &ctx, &budget, flow).await
+            handle_tls_flow(peek, &conn.destination, &ctx, flow).await
         } else if is_socks5_greeting(&first) {
             // 26-P0：本地 SOCKS 代理腿（浏览器常配）。我们在代理服务器位置
             // 完成 SOCKS5 协商，解出目标后走既有 MITM 管线（与 CONNECT 腿同构）
-            handle_socks5_flow(peek, &conn.destination, &ctx, &budget, flow).await
+            handle_socks5_flow(peek, &conn.destination, &ctx, flow).await
         } else {
-            handle_plain_flow(peek, &conn.destination, &ctx, &budget, flow).await
+            handle_plain_flow(peek, &conn.destination, &ctx, flow).await
         }
     }
     .await;
@@ -69,16 +67,11 @@ pub async fn handle_captured(conn: CapturedConnection, ctx: Arc<PipelineCtx>) {
         Ok(r) => r,
         Err(e) => EndReason::Error(e),
     };
-    let completeness = if budget.exceeded() {
-        Completeness::Incomplete {
-            reason: IncompleteReason::Truncated,
-        }
-    } else {
-        // A04：写成功才标 Complete 由 14 号存储层最终判定；v1 管道侧默认 Complete
-        Completeness::Complete
-    };
+    // 46 号：FlowBudget 已删（观测不因累计量降级）；A04——写成功才标 Complete
+    // 由 14 号存储层判定，v1 管道侧默认 Complete。丢帧痕迹改由丢帧 marker 承担
+    let completeness = Completeness::Complete;
     ctx.obs
-        .emit(SinkEvent::Flow(ObsEvent::FlowEnd {
+        .emit_async(SinkEvent::Flow(ObsEvent::FlowEnd {
             flow,
             record: FlowRecord {
                 end_reason,
@@ -105,7 +98,6 @@ async fn handle_connect_flow<S>(
     mut peek: PeekIo<S>,
     original_dest: &Destination,
     ctx: &Arc<PipelineCtx>,
-    budget: &Arc<FlowBudget>,
     flow: llm_inspector_trace_model::FlowId,
 ) -> std::result::Result<EndReason, String>
 where
@@ -153,7 +145,7 @@ where
         .map_err(|e| format!("回 CONNECT 200 失败: {e}"))?;
 
     let via = loopback_leg(original_dest).map(ProxyLeg::HttpProxy).unwrap_or(ProxyLeg::Direct);
-    mitm_and_serve(peek, host, port, via, "https", ctx, budget, flow).await
+    mitm_and_serve(peek, host, port, via, "https", ctx, flow).await
 }
 
 /// TLS 直连腿。
@@ -161,14 +153,13 @@ async fn handle_tls_flow<S>(
     peek: PeekIo<S>,
     dest: &Destination,
     ctx: &Arc<PipelineCtx>,
-    budget: &Arc<FlowBudget>,
     flow: llm_inspector_trace_model::FlowId,
 ) -> std::result::Result<EndReason, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (host, port) = (dest.host(), dest.port());
-    match mitm_and_serve(peek, &host, port, ProxyLeg::Direct, "https", ctx, budget, flow).await {
+    match mitm_and_serve(peek, &host, port, ProxyLeg::Direct, "https", ctx, flow).await {
         Err(e) if e.starts_with("TLS:") => {
             // MITM 失败（形如坏握手）。v1 如实记录错误结束；
             // 完整的"失败续传盲隧道"（含已缓冲字节回放）在 12 号实现（R05）。
@@ -184,7 +175,6 @@ async fn handle_plain_flow<S>(
     peek: PeekIo<S>,
     dest: &Destination,
     ctx: &Arc<PipelineCtx>,
-    budget: &Arc<FlowBudget>,
     flow: llm_inspector_trace_model::FlowId,
 ) -> std::result::Result<EndReason, String>
 where
@@ -198,7 +188,6 @@ where
         ProxyLeg::Direct,
         flow,
         ctx.obs.clone(),
-        Arc::clone(budget),
         &ctx.factory,
         ctx.ws_connector.clone(),
     )
@@ -215,7 +204,6 @@ async fn mitm_and_serve<S>(
     via: ProxyLeg,
     scheme: &str,
     ctx: &Arc<PipelineCtx>,
-    budget: &Arc<FlowBudget>,
     flow: llm_inspector_trace_model::FlowId,
 ) -> std::result::Result<EndReason, String>
 where
@@ -232,7 +220,6 @@ where
         via,
         flow,
         ctx.obs.clone(),
-        Arc::clone(budget),
         &ctx.factory,
         ctx.ws_connector.clone(),
     )
@@ -280,7 +267,6 @@ async fn handle_socks5_flow<S>(
     mut peek: PeekIo<S>,
     original_dest: &Destination,
     ctx: &Arc<PipelineCtx>,
-    budget: &Arc<FlowBudget>,
     flow: llm_inspector_trace_model::FlowId,
 ) -> std::result::Result<EndReason, String>
 where
@@ -320,7 +306,7 @@ where
 
     tracing::debug!(%host, port, "SOCKS5 腿解出目标");
     let via = loopback_leg(original_dest).map(ProxyLeg::Socks5).unwrap_or(ProxyLeg::Direct);
-    mitm_and_serve(peek, &host, port, via, "https", ctx, budget, flow).await
+    mitm_and_serve(peek, &host, port, via, "https", ctx, flow).await
 }
 
 enum SocksHost {

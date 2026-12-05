@@ -118,9 +118,9 @@ async fn ws_upgrade_bridges_and_records() {
             .unwrap()
             .subsec_nanos()
     ));
-    let (rx, budget_sem, obs) = llm_inspector_transport::observe::ObsSink::new(64, 1 << 20);
-    llm_inspector_transport::observe::spawn_observer(rx, budget_sem, Some(&jsonl)).unwrap();
-    let flow_budget = Arc::new(llm_inspector_transport::observe::FlowBudget::new(1 << 20));
+    let (rx, obs) = llm_inspector_transport::observe::ObsSink::new(64);
+    llm_inspector_transport::observe::spawn_observer(
+        rx, Some(&jsonl)).unwrap();
     // 上游 WS 连接器：信任测试 CA（产品路径用默认 native roots）
     let mut ws_roots = RootCertStore::empty();
     ws_roots.add(up.ca.clone()).unwrap();
@@ -144,7 +144,6 @@ async fn ws_upgrade_bridges_and_records() {
             let authority = Arc::clone(&authority);
             let factory = Arc::clone(&factory);
             let obs = obs.clone();
-            let fb = Arc::clone(&flow_budget);
             let ws_conn = ws_connector.clone();
             tokio::spawn(async move {
                 let Ok(intercepted) = accept_tls(&authority, sock, Some("localhost")).await else {
@@ -157,7 +156,6 @@ async fn ws_upgrade_bridges_and_records() {
                     ProxyLeg::Direct,
                     llm_inspector_trace_model::FlowId(7),
                     obs,
-                    fb,
                     &factory,
                     ws_conn,
                 )

@@ -118,10 +118,7 @@ async fn run_capture(filter: CaptureFilter, cfg: llm_inspector_trace_store::Stor
         .unwrap_or_else(|_| ".".into());
     let jsonl = base.join("traces.jsonl");
     let sqlite = llm_inspector_trace_store::Store::open_with(&base, cfg).context("打开 trace-store 失败")?;
-    let (rx, budget_sem, obs) = llm_inspector_transport::observe::ObsSink::new(
-        1024,
-        llm_inspector_transport::observe::DEFAULT_BUDGET_BYTES,
-    );
+    let (rx, obs) = llm_inspector_transport::observe::ObsSink::new(8 * 1024);
     // 39 号 v4：方言引擎（每 v4 方言一个实例）
     let registry = llm_inspector_dialect_js::Registry::load_dir(&base.join("dialects"));
     let mut v4_dialects: Vec<llm_inspector_transport::observe::V4Dialect> = Vec::new();
@@ -134,7 +131,6 @@ async fn run_capture(filter: CaptureFilter, cfg: llm_inspector_trace_store::Stor
         .then(|| llm_inspector_transport::observe::V4Dispatcher::new(v4_dialects));
     llm_inspector_transport::observe::spawn_observer_with_store(
         rx,
-        budget_sem,
         Some(&jsonl),
         sqlite,
         dispatcher,
@@ -145,7 +141,6 @@ async fn run_capture(filter: CaptureFilter, cfg: llm_inspector_trace_store::Stor
         authority,
         factory: llm_inspector_transport::forward::UpstreamFactory::new()?,
         obs,
-        flow_budget_max: llm_inspector_transport::entry::DEFAULT_FLOW_BUDGET,
         ws_connector: None,
     });
 

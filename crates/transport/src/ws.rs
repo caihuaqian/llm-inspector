@@ -19,7 +19,7 @@ use tokio_tungstenite::tungstenite::protocol::{Message, Role, WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::forward::ResponseResult;
-use crate::observe::{FlowBudget, ObsSink, SinkEvent};
+use crate::observe::{ObsSink, SinkEvent};
 use llm_inspector_trace_model::{FlowId, HttpObsEvent};
 
 /// 判定是否为 WebSocket 升级请求（头语义检测，避免额外依赖）。
@@ -44,7 +44,6 @@ pub async fn handle_ws_upgrade(
     authority: &str,
     flow: FlowId,
     obs: ObsSink,
-    budget: Arc<FlowBudget>,
     ws_connector: Option<tokio_tungstenite::Connector>,
 ) -> ResponseResult {
     // 1. 上游握手：wss://{authority}{path?query}，子协议透传
@@ -118,7 +117,7 @@ pub async fn handle_ws_upgrade(
             Some(WebSocketConfig::default()),
         )
         .await;
-        bridge(client_ws, upstream_ws, flow, obs, budget).await;
+        bridge(client_ws, upstream_ws, flow, obs).await;
     });
 
     Ok(resp)
@@ -157,12 +156,11 @@ async fn bridge(
     upstream_ws: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     flow: FlowId,
     obs: ObsSink,
-    budget: Arc<FlowBudget>,
 ) {
     let (c_tx, c_rx) = client_ws.split();
     let (u_tx, u_rx) = upstream_ws.split();
-    let a = tokio::spawn(relay(c_rx, u_tx, flow, true, obs.clone(), budget.clone()));
-    let b = tokio::spawn(relay(u_rx, c_tx, flow, false, obs, budget));
+    let a = tokio::spawn(relay(c_rx, u_tx, flow, true, obs.clone()));
+    let b = tokio::spawn(relay(u_rx, c_tx, flow, false, obs));
     let _ = tokio::join!(a, b);
 }
 
@@ -173,7 +171,6 @@ async fn relay<R, W>(
     flow: FlowId,
     client_to_server: bool,
     obs: ObsSink,
-    budget: Arc<FlowBudget>,
 ) where
     R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
     W: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
@@ -186,7 +183,7 @@ async fn relay<R, W>(
     let mut seq: u64 = 0;
     while let Some(msg) = from.next().await {
         let Ok(msg) = msg else { break };
-        record(&obs, &budget, flow, dir, seq, &msg);
+        record(&obs, flow, dir, seq, &msg);
         seq += 1;
         if to.send(msg).await.is_err() {
             break;
@@ -197,7 +194,6 @@ async fn relay<R, W>(
 
 fn record(
     obs: &ObsSink,
-    budget: &FlowBudget,
     flow: FlowId,
     dir: llm_inspector_trace_model::Direction,
     seq: u64,
@@ -217,10 +213,8 @@ fn record(
         Message::Close(_) | Message::Ping(_) | Message::Pong(_) => Vec::new(),
         _ => Vec::new(),
     };
-    if !budget.charge(payload.len() as u64) {
-        return; // 单流预算截断（契约 4）
-    }
-    obs.emit_spawn(SinkEvent::Http(HttpObsEvent::WsFrame {
+    // 46 号：预算闸已删；emit_try 满丢置计数（旁路不阻塞转发）
+    let _ = obs.emit_try(SinkEvent::Http(HttpObsEvent::WsFrame {
         flow,
         dir,
         opcode,
