@@ -203,11 +203,11 @@ export default function App() {
           <div className="topbar-status"><span className="local-only"><SafetyCertificateOutlined />仅本机</span><ConnectionStatus live={live} /></div>
         </header>
         <main className="workspace-content">
-          <section className="page-heading">
-            <div><div className="eyebrow">LLM OBSERVABILITY</div><h1>{view === 'calls' ? '调用记录' : '用量统计'}</h1>
-              <p>{view === 'calls' ? '查看每一次模型调用，读懂请求、响应与用量。' : '从调用趋势到 token 用量，了解模型的使用情况。'}</p></div>
+          {view === 'calls' && <section className="page-heading">
+            <div><div className="eyebrow">LLM OBSERVABILITY</div><h1>调用记录</h1>
+              <p>查看每一次模型调用，读懂请求、响应与用量。</p></div>
             <Button className="refresh-button" icon={<ReloadOutlined />} loading={refreshing} onClick={() => void refresh()}>刷新数据</Button>
-          </section>
+          </section>}
           {error && <Alert className="service-alert" type="warning" showIcon title={error} />}
           {view === 'calls' && <>
             <div className="dash-controls" style={{ marginBottom: 14 }}>

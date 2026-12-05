@@ -237,23 +237,20 @@ export function Dashboard({ refreshKey = 0 }: { refreshKey?: number }) {
 
   return (
     <div className="dash">
-      <div className="dash-bar">
-        <div><h2>用量统计</h2><p>粒度与范围独立选择；四张卡片与图表使用同一范围</p></div>
+      <div className="dash-controls">
+        <h2 className="dash-title">用量统计</h2>
         <Segmented value={gran} onChange={(v) => switchGran(v as Gran)}
           options={[
             { label: '小时', value: 'hour' }, { label: '天', value: 'day' },
             { label: '周', value: 'week' }, { label: '月', value: 'month' },
           ]} />
-      </div>
-      <div className="dash-controls">
-        <DatePicker
+        <DatePicker size="small"
           value={anchor ? dayjs(`${anchor.y}-${String(anchor.m).padStart(2, '0')}-${String(anchor.d).padStart(2, '0')}`) : null}
           onChange={(d) => { if (d) gotoDay(d.year(), d.month() + 1, d.date()) }}
-          disabledDate={(cur) => cur.isAfter(dayjs(), 'day')}
-        />
+          disabledDate={(cur) => cur.isAfter(dayjs(), 'day')} />
         <Button size="small" onClick={() => gotoDay(today.y, today.m, today.d)}>今天</Button>
         <span className="dash-range mono">
-          范围：{fmtRange(range[0])} 至 {fmtRange(range[1])} · 北京时间（{gran === 'hour' ? '当日逐小时' : gran === 'day' ? '当月逐日' : gran === 'week' ? '当年逐周' : '当年逐月'}）
+          {fmtRange(range[0])} ~ {fmtRange(range[1])}（北京时间的{gran === 'hour' ? '当日' : gran === 'day' ? '当月' : '当年'}）
         </span>
       </div>
       <div className="dash-cards">
