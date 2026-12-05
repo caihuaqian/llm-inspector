@@ -29,7 +29,9 @@ pub struct DialectMeta {
     pub _level: String, // L3（合规分级标记，宿主仅记录）
     #[serde(default)]
     pub framing: Framing,
-    pub r#match: MatchSpec,
+    /// 多个 match 规则（任一命中即方言命中）
+    #[serde(default)]
+    pub r#match: Vec<MatchSpec>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Deserialize)]
@@ -56,17 +58,22 @@ pub struct MatchSpec {
 
 /// Rust 侧热路径匹配（零 JS 开销）
 fn meta_matches(m: &DialectMeta, host: &str, path: &str, method: &str, body_head: &[u8]) -> bool {
-    m.r#match.hosts.iter().any(|h| h == host)
-        && path.starts_with(&m.r#match.path_prefix)
-        && match m.r#match.method.as_deref() {
-            Some(want) => want.eq_ignore_ascii_case(method),
-            None => true,
-        }
-        && m.r#match
-            .body_contains
-            .as_ref().map(|x| x.as_str())
-            .map(|needle| !body_head.is_empty() && body_head.windows(needle.len()).any(|w| w == needle.as_bytes()))
-            .unwrap_or(true)
+    m.r#match.iter().any(|spec| {
+        spec.hosts.iter().any(|h| h == host)
+            && path.starts_with(&spec.path_prefix)
+            && match spec.method.as_deref() {
+                Some(want) => want.eq_ignore_ascii_case(method),
+                None => true,
+            }
+            && spec
+                .body_contains
+                .as_deref()
+                .map(|needle| {
+                    !body_head.is_empty()
+                        && body_head.windows(needle.len()).any(|w| w == needle.as_bytes())
+                })
+                .unwrap_or(true)
+    })
 }
 
 /// 一个已装载的方言文件（meta 已出 Rust；JS 端惰性建 session）
@@ -441,8 +448,8 @@ mod tests {
 export const meta = {
   apiVersion: 1, id: "web-test", provider: "test", level: "L3",
   framing: "line",
-  match: { hosts: ["api.test.com"], pathPrefix: "/chat", method: "POST",
-           bodyContains: "f.req=" },
+  match: [{ hosts: ["api.test.com"], pathPrefix: "/chat", method: "POST",
+            bodyContains: "f.req=" }],
 };
 export function createSession(req) {
   if (!req.body.includes("CHAT")) return null;   // 细筛
@@ -508,7 +515,7 @@ export function createSession(req) {
     fn infinite_loop_hits_timeout() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("evil.js"),
-            "export const meta = { apiVersion:1, id:'evil', provider:'x', level:'L3', match:{hosts:['a.com'],pathPrefix:'/'} };\n\
+            "export const meta = { apiVersion:1, id:'evil', provider:'x', level:'L3', match:[{hosts:['a.com'],pathPrefix:'/'}] };\n\
              export function createSession(){ return { feed(){ while(true){} } }; }"
         ).unwrap();
         let reg = Registry::load_dir(dir.path());
