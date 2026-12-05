@@ -174,9 +174,14 @@ struct FlowTracker {
     /// 请求元信息（Unknown 采样分类 + LlmCall 元数据用）
     host: String,
     path: String,
+    scheme: String,
     method: String,
     content_type: Option<String>,
     start_ms: u64,
+    /// 完整样本原料（33 号）
+    req_headers: Vec<(String, String)>,
+    response_status: Option<u16>,
+    response_headers: Vec<(String, String)>,
 }
 
 /// tracker 的 finish 结果：LLM 调用 → 记录；非 LLM → A11 月度采样素材。
@@ -185,10 +190,18 @@ pub(crate) enum Finished {
     Unknown {
         host: String,
         path: String,
+        url: String,
         method: String,
         content_type: Option<String>,
         ts_ms: u64,
-        body: Vec<u8>,
+        /// 完整样本原料（33 号：A11/full 两档由 store 分流）
+        req_headers: Vec<(String, String)>,
+        req_body: Vec<u8>,
+        req_decoded: Option<Vec<u8>>,
+        resp_status: Option<u16>,
+        resp_headers: Vec<(String, String)>,
+        resp_body: Vec<u8>,
+        resp_decoded: Option<Vec<u8>>,
     },
 }
 
@@ -322,6 +335,7 @@ enum AccKind {
 impl FlowTracker {
     fn new(
         host: &str,
+        scheme: &str,
         path: &str,
         method: &str,
         req_headers: &[(String, String)],
@@ -356,9 +370,13 @@ impl FlowTracker {
             response_raw: Vec::new(),
             host: host.to_string(),
             path: path.to_string(),
+            scheme: scheme.to_string(),
             method: method.to_string(),
             content_type,
             start_ms,
+            req_headers: req_headers.to_vec(),
+            response_status: None,
+            response_headers: Vec::new(),
         }
     }
 
@@ -374,21 +392,33 @@ impl FlowTracker {
     /// finish + 请求/响应 JSON 一起返回（修 response_blob_ref 空的问题）。
     /// provider=Unknown（非 LLM 流量）→ 返回 A11 采样素材，不产 LlmCall。
     fn finish_and_take(mut self, now_ms: u64, flow: u64) -> Finished {
-        // A11：识别不出的流量不写 calls 表（噪音），按分类键月度采样
+        // A11/33：识别不出的流量不写 calls 表；完整成对原料交 store 分流
         if matches!(self.provider, llm_inspector_llm_protocol::Provider::Unknown) {
-            const SAMPLE_CAP: usize = 1024 * 1024; // 单样本 1MB
-            let body = if self.request_body.len() > SAMPLE_CAP {
-                self.request_body[..SAMPLE_CAP].to_vec()
-            } else {
-                self.request_body
+            const SAMPLE_CAP: usize = 2 * 1024 * 1024; // 单样本 2MB（33 号护栏）
+            let cap = |mut b: Vec<u8>| {
+                b.truncate(SAMPLE_CAP);
+                b
             };
+            let req_decoded = decompress_once(&self.request_body, self.request_encoding_kind);
+            let req_decoded = (req_decoded != self.request_body).then_some(cap(req_decoded));
+            let resp_decoded = decompress_once(&self.response_raw, self.response_encoding_kind);
+            let resp_decoded = (resp_decoded != self.response_raw).then_some(cap(resp_decoded));
+            let path_only = self.path.split('?').next().unwrap_or("").to_string();
+            let url = format!("{}://{}{}", self.scheme, self.host, self.path);
             return Finished::Unknown {
                 host: self.host,
-                path: self.path.split('?').next().unwrap_or("").to_string(),
+                path: path_only,
+                url,
                 method: self.method,
                 content_type: self.content_type,
                 ts_ms: now_ms,
-                body,
+                req_headers: std::mem::take(&mut self.req_headers),
+                req_body: cap(std::mem::take(&mut self.request_body)),
+                req_decoded,
+                resp_status: self.response_status,
+                resp_headers: std::mem::take(&mut self.response_headers),
+                resp_body: cap(std::mem::take(&mut self.response_raw)),
+                resp_decoded,
             };
         }
         // 照抄 claude-tap `_decode_request_body_for_trace`：一次性解压
@@ -565,6 +595,7 @@ pub fn spawn_observer(
                     method,
                     path,
                     headers,
+                    scheme,
                     authority,
                     ..
                 }) => {
@@ -591,7 +622,7 @@ pub fn spawn_observer(
                             }
                         }
                     }
-                    trackers.insert(flow.0, FlowTracker::new(&host, path, &method, &headers, now));
+                    trackers.insert(flow.0, FlowTracker::new(&host, &scheme, path, &method, &headers, now));
                 }
                 SinkEvent::Http(HttpObsEvent::RequestChunk { flow, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
@@ -624,9 +655,11 @@ pub fn spawn_observer(
                         }
                     }
                 }
-                SinkEvent::Http(HttpObsEvent::ResponseStart { flow, headers, .. }) => {
+                SinkEvent::Http(HttpObsEvent::ResponseStart { flow, status, headers, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         t.response_started = true;
+                        t.response_status = Some(*status);
+                        t.response_headers = headers.clone();
                         t.response_encoding_kind = ContentEncoding::set_from_headers(headers).kind;
                     }
                 }
@@ -711,6 +744,7 @@ pub fn spawn_observer_with_store(
                     method,
                     path,
                     headers,
+                    scheme,
                     authority,
                     ..
                 }) => {
@@ -739,7 +773,7 @@ pub fn spawn_observer_with_store(
                     }
                     trackers.insert(
                         flow.0,
-                        FlowTracker::new(&host, path, &method, &headers, now),
+                        FlowTracker::new(&host, &scheme, path, &method, &headers, now),
                     );
                 }
                 SinkEvent::Http(HttpObsEvent::RequestChunk { flow, bytes, .. }) => {
@@ -771,9 +805,11 @@ pub fn spawn_observer_with_store(
                         }
                     }
                 }
-                SinkEvent::Http(HttpObsEvent::ResponseStart { flow, headers, .. }) => {
+                SinkEvent::Http(HttpObsEvent::ResponseStart { flow, status, headers, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
                         t.response_started = true;
+                        t.response_status = Some(*status);
+                        t.response_headers = headers.clone();
                         t.response_encoding_kind = ContentEncoding::set_from_headers(headers).kind;
                     }
                 }
@@ -862,19 +898,39 @@ fn emit_llm_call(
         Finished::Unknown {
             host,
             path,
+            url,
             method,
             content_type,
             ts_ms,
-            body,
+            req_headers,
+            req_body,
+            req_decoded,
+            resp_status,
+            resp_headers,
+            resp_body,
+            resp_decoded,
         } => {
+            let (pid, pname, _dest) = flow_metas
+                .get(&flow_id)
+                .cloned()
+                .unwrap_or((None, None, String::new()));
             store.send(llm_inspector_trace_store::StoreEvent::UnknownSample {
-                month: month_str(ts_ms),
+                flow: flow_id,
+                pid,
+                process_name: pname,
+                ts_ms,
                 host,
                 path,
-                ts_ms,
+                url,
                 method,
                 content_type,
-                body_preview: Some(body),
+                req_headers,
+                req_body,
+                req_decoded,
+                resp_status,
+                resp_headers,
+                resp_body,
+                resp_decoded,
             });
             None
         }

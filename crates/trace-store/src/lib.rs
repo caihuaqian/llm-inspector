@@ -15,4 +15,5 @@ pub mod store;
 
 pub use sampling::unknown_sample_key;
 pub use schema::init_db;
+pub use store::{StoreConfig, UnknownPolicy};
 pub use store::{CallDetail, CallRow, Query, Store, StoreEvent};

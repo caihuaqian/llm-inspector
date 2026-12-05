@@ -27,6 +27,14 @@ pub struct LisRuntime {
 impl LisRuntime {
     /// 组装完整管道。data_dir：traces.jsonl / traces.sqlite / blobs 的根目录。
     pub fn start(data_dir: &std::path::Path) -> anyhow::Result<Self> {
+        Self::start_with(data_dir, llm_inspector_trace_store::StoreConfig::default())
+    }
+
+    /// 带存储策略（33 号：unknown full/off + redact + record_host）。
+    pub fn start_with(
+        data_dir: &std::path::Path,
+        cfg: llm_inspector_trace_store::StoreConfig,
+    ) -> anyhow::Result<Self> {
         // 先建 runtime（observer 的 tokio::spawn 需要 reactor 上下文）
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -58,7 +66,7 @@ impl LisRuntime {
             llm_inspector_tls_mitm::CLIENT_ALPN,
         ));
 
-        let sqlite = llm_inspector_trace_store::Store::open(data_dir)?;
+        let sqlite = llm_inspector_trace_store::Store::open_with(data_dir, cfg)?;
         let jsonl = data_dir.join("traces.jsonl");
         let (rx, budget_sem, obs) = llm_inspector_transport::observe::ObsSink::new(
             1024,
@@ -147,10 +155,36 @@ use std::os::fd::{FromRawFd, OwnedFd};
 /// 启动运行时。data_dir 为 UTF-8 路径。成功返回句柄，失败返回 null。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lis_start(data_dir: *const c_char) -> *mut LisRuntime {
+    unsafe { lis_start_ex(data_dir, 0, 0, std::ptr::null()) }
+}
+
+/// 带存储策略启动（33 号）。policy：0=sample 1=full 2=off。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lis_start_ex(
+    data_dir: *const c_char,
+    policy: c_int,
+    redact: c_int,
+    record_host: *const c_char,
+) -> *mut LisRuntime {
     let Ok(dir) = CStr::from_ptr(data_dir).to_str() else {
         return std::ptr::null_mut();
     };
-    match LisRuntime::start(std::path::Path::new(dir)) {
+    let policy = match policy {
+        1 => llm_inspector_trace_store::UnknownPolicy::Full,
+        2 => llm_inspector_trace_store::UnknownPolicy::Off,
+        _ => llm_inspector_trace_store::UnknownPolicy::Sample,
+    };
+    let record_host = record_host
+        .as_ref()
+        .and_then(|h| CStr::from_ptr(h).to_str().ok())
+        .filter(|h| !h.is_empty())
+        .map(String::from);
+    let cfg = llm_inspector_trace_store::StoreConfig {
+        unknown_policy: Some(policy),
+        redact: redact != 0,
+        record_host,
+    };
+    match LisRuntime::start_with(std::path::Path::new(dir), cfg) {
         Ok(rt) => Box::into_raw(Box::new(rt)),
         Err(e) => {
             eprintln!("lis_start 失败: {e:#}");

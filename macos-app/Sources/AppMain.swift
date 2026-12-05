@@ -14,6 +14,9 @@ struct App {
     static func main() async {
         var filter: [String] = []
         var dataDir = NSHomeDirectory().appending("/.llm-inspector")
+        var unknown = "sample"
+        var recordHost = ""
+        var redact = false
         var args = Array(CommandLine.arguments.dropFirst())
         while !args.isEmpty {
             switch args.removeFirst() {
@@ -22,6 +25,12 @@ struct App {
                 filter += args.removeFirst().split(separator: ",").map(String.init)
             case "--data-dir" where !args.isEmpty:
                 dataDir = args.removeFirst()
+            case "--unknown" where !args.isEmpty:
+                unknown = args.removeFirst()
+            case "--record-host" where !args.isEmpty:
+                recordHost = args.removeFirst()
+            case "--redact":
+                redact = true
             default:
                 break
             }
@@ -33,7 +42,8 @@ struct App {
 
         do {
             try await SystemExtensionInstaller.run()
-            try await startProxy(filter: filter, dataDir: dataDir)
+            try await startProxy(filter: filter, dataDir: dataDir, unknown: unknown,
+                                 recordHost: recordHost, redact: redact)
             log.info("proxy started, filter=\(filter, privacy: .public)")
         } catch {
             FileHandle.standardError.write("LLM Inspector 启动失败: \(error)\n".data(using: .utf8)!)
@@ -41,7 +51,8 @@ struct App {
         }
     }
 
-    static func startProxy(filter: [String], dataDir: String) async throws {
+    static func startProxy(filter: [String], dataDir: String, unknown: String,
+                           recordHost: String, redact: Bool) async throws {
         let saved = try await NETransparentProxyManager.loadAllFromPreferences()
         let manager =
             saved.first(where: { m in
@@ -52,7 +63,10 @@ struct App {
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = networkExtensionIdentifier
         proto.serverAddress = "LLM Inspector" // 占位（不再用于 IPC）
-        proto.providerConfiguration = ["filter": filter, "data_dir": dataDir]
+        proto.providerConfiguration = [
+            "filter": filter, "data_dir": dataDir,
+            "unknown": unknown, "record_host": recordHost, "redact": redact,
+        ] as [String: Any]
 
         manager.protocolConfiguration = proto
         manager.localizedDescription = "LLM Inspector"

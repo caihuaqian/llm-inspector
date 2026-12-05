@@ -50,6 +50,15 @@ enum Command {
         /// 默认 spike 后端（借 mitmproxy 扩展）。
         #[arg(long)]
         b2: bool,
+        /// Unknown 流量策略（33 号）：sample（默认 A11）/ full（完整成对样本）/ off
+        #[arg(long, default_value = "sample")]
+        unknown: String,
+        /// full 模式：可选 host 收窄
+        #[arg(long)]
+        record_host: Option<String>,
+        /// 样本脱敏（Cookie/Authorization → [REDACTED]；自用默认关，20 号裁定）
+        #[arg(long)]
+        redact: bool,
     },
     /// 列出已记录的调用（14 号实现）
     List,
@@ -87,7 +96,7 @@ fn base() -> std::path::PathBuf {
 }
 
 /// 透明捕获主循环（10 号：SpikeBackend 研发后端 + 观测管道 + JSONL 落盘）。
-async fn run_capture(filter: CaptureFilter) -> Result<()> {
+async fn run_capture(filter: CaptureFilter, cfg: llm_inspector_trace_store::StoreConfig) -> Result<()> {
     // 初始化 tracing（RUST_LOG 控制 level）
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -108,7 +117,7 @@ async fn run_capture(filter: CaptureFilter) -> Result<()> {
         .map(|h| std::path::PathBuf::from(h).join(".llm-inspector"))
         .unwrap_or_else(|_| ".".into());
     let jsonl = base.join("traces.jsonl");
-    let sqlite = llm_inspector_trace_store::Store::open(&base).context("打开 trace-store 失败")?;
+    let sqlite = llm_inspector_trace_store::Store::open_with(&base, cfg).context("打开 trace-store 失败")?;
     let (rx, budget_sem, obs) = llm_inspector_transport::observe::ObsSink::new(
         1024,
         llm_inspector_transport::observe::DEFAULT_BUDGET_BYTES,
@@ -151,7 +160,13 @@ async fn run_capture(filter: CaptureFilter) -> Result<()> {
 
 /// B2 形态：数据面（管道）跑在扩展进程内，CLI 只负责拉起激活 + 陪着等。
 /// 记录由扩展直接写 ~/.llm-inspector（与 spike 共用同一目录/CLI 查询）。
-fn run_capture_b2(filter: CaptureFilter) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn run_capture_b2(
+    filter: CaptureFilter,
+    unknown: &str,
+    record_host: Option<&str>,
+    redact: bool,
+) -> Result<()> {
     let args = match &filter {
         CaptureFilter::ProcessName(p) => vec!["--filter".to_string(), p.clone()],
         CaptureFilter::Pid(pid) => vec!["--filter".to_string(), pid.to_string()],
@@ -168,8 +183,16 @@ fn run_capture_b2(filter: CaptureFilter) -> Result<()> {
     }
     println!("llm-inspector capture --b2（自有系统扩展 · 数据面在扩展进程内）");
     println!("  激活过程可能需要在 系统设置→隐私与安全性 点允许；Ctrl-C 停止");
-    let status = std::process::Command::new(&app)
-        .args(&args)
+    let mut cmd = std::process::Command::new(&app);
+    cmd.args(&args)
+        .arg("--unknown").arg(unknown);
+    if let Some(rh) = record_host {
+        cmd.arg("--record-host").arg(rh);
+    }
+    if redact {
+        cmd.arg("--redact");
+    }
+    let status = cmd
         .arg("--data-dir")
         .arg(
             std::env::var("HOME")
@@ -194,7 +217,7 @@ async fn main() -> Result<()> {
             CaAction::Untrust => ca_cmd::untrust(&store()),
             CaAction::Show => ca_cmd::show(&store()),
         },
-        Command::Capture { process, pid, b2 } => {
+        Command::Capture { process, pid, b2, unknown, record_host, redact } => {
             // 安全红线（2026-12-05 事故）：无过滤 = 拦截全机流量，出问题波及整机。
             // 必须显式指定进程；恢复脚本见 scripts/lis-off.sh。
             let filter = match (process, pid) {
@@ -207,10 +230,20 @@ async fn main() -> Result<()> {
                     )
                 }
             };
+            let policy = match unknown.as_str() {
+                "full" => llm_inspector_trace_store::UnknownPolicy::Full,
+                "off" => llm_inspector_trace_store::UnknownPolicy::Off,
+                _ => llm_inspector_trace_store::UnknownPolicy::Sample,
+            };
+            let cfg = llm_inspector_trace_store::StoreConfig {
+                unknown_policy: Some(policy),
+                redact,
+                record_host: record_host.clone(),
+            };
             if b2 {
-                return run_capture_b2(filter);
+                return run_capture_b2(filter, &unknown, record_host.as_deref(), redact);
             }
-            run_capture(filter).await
+            run_capture(filter, cfg).await
         }
         Command::List => {
             let q = llm_inspector_trace_store::Query::open(&base().join("traces.sqlite"))?;

@@ -10,6 +10,12 @@ import OSLog
 @_silgen_name("lis_start")
 func c_lis_start(_ dataDir: UnsafePointer<CChar>) -> UnsafeMutableRawPointer?
 
+@_silgen_name("lis_start_ex")
+func c_lis_start_ex(
+    _ dataDir: UnsafePointer<CChar>, _ policy: Int32, _ redact: Int32,
+    _ recordHost: UnsafePointer<CChar>?
+) -> UnsafeMutableRawPointer?
+
 @_silgen_name("lis_attach_flow")
 func c_lis_attach_flow(
     _ rt: UnsafeMutableRawPointer?, _ fd: Int32, _ pid: UInt32,
@@ -40,7 +46,21 @@ class TransparentProxyProvider: NETransparentProxyProvider {
             ?? NSHomeDirectory().appending("/.llm-inspector")
         self.spec = InterceptConf(actions: filterActions)
 
-        guard let rt = dataDir.withCString({ c_lis_start($0) }) else {
+        // 存储策略（33 号）：0=sample 1=full 2=off
+        let policyNum: Int32
+        switch (config?["unknown"] as? String ?? "sample") {
+        case "full": policyNum = 1
+        case "off": policyNum = 2
+        default: policyNum = 0
+        }
+        let redact: Int32 = (config?["redact"] as? Bool ?? false) ? 1 : 0
+        let recordHost = (config?["record_host"] as? String) ?? ""
+
+        guard let rt = dataDir.withCString({ dirIn in
+            recordHost.withCString { hostIn in
+                c_lis_start_ex(dirIn, policyNum, redact, recordHost.isEmpty ? nil : hostIn)
+            }
+        }) else {
             log.error("lis_start failed (data_dir=\(dataDir, privacy: .public))")
             throw ProviderError.rustStartFailed
         }
