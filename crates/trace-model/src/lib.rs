@@ -114,6 +114,8 @@ pub enum ObsEvent {
 pub enum HttpObsEvent {
     RequestStart {
         flow: FlowId,
+        /// 连接内请求序号（keep-alive 复用下的归属键，与 flow 组成二元组）
+        req: u64,
         method: String,
         path: String,
         headers: Vec<(String, String)>,
@@ -124,18 +126,26 @@ pub enum HttpObsEvent {
     },
     RequestChunk {
         flow: FlowId,
+        req: u64,
         seq: u64,
         bytes: Bytes,
     },
     ResponseStart {
         flow: FlowId,
+        req: u64,
         status: u16,
         headers: Vec<(String, String)>,
     },
     ResponseChunk {
         flow: FlowId,
+        req: u64,
         seq: u64,
         bytes: Bytes,
+    },
+    /// 请求-响应交换完成（响应体流结束；keep-alive 归属的结账信号）
+    RequestComplete {
+        flow: FlowId,
+        req: u64,
     },
     WsFrame {
         flow: FlowId,

@@ -144,6 +144,8 @@ where
 {
     let client = factory.client_for(via).await;
 
+    // 连接内请求序号（keep-alive 复用下的归属键；响应字节必须记回自己的 req）
+    let req_counter = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let service = service_fn(move |req: Request<Incoming>| {
         let client = Arc::clone(&client);
         let obs = obs.clone();
@@ -151,6 +153,8 @@ where
         let authority = authority.clone();
         let scheme = scheme.to_string();
         let ws_connector = ws_connector.clone();
+        let req_counter = Arc::clone(&req_counter);
+        let req_n = req_counter.fetch_add(1, Ordering::Relaxed);
         async move {
             // WS 升级：走专用桥（Codex prefer_websockets 的硬需求——透传不降级）
             if crate::ws::is_ws_upgrade(&req) {
@@ -177,6 +181,7 @@ where
             strip_hop_by_hop(&mut parts.headers); // 转发前剥离；观测保留原始
             obs.emit(SinkEvent::Http(HttpObsEvent::RequestStart {
                 flow,
+                req: req_n,
                 method: parts.method.as_str().to_string(),
                 path: parts
                     .uri
@@ -194,6 +199,8 @@ where
                 obs.clone(),
                 budget.clone(),
                 flow,
+                req_n,
+                false,
                 Direction::ClientToServer,
             );
 
@@ -222,6 +229,7 @@ where
                     tracing::info!("RESPONSE_DOWN: {} for {}", res.status(), req_info);
                     obs.emit(SinkEvent::Http(HttpObsEvent::ResponseStart {
                         flow,
+                        req: req_n,
                         status: res.status().as_u16(),
                         headers: header_vec(res.headers()), // 全量记录
                     }))
@@ -232,7 +240,8 @@ where
                     // connection/keep-alive/transfer-encoding 不得进客户端腿
                     // （H2 客户端腿直接报协议错；H1 腿传播的是上游连接的意图）
                     strip_response_hop_by_hop(&mut parts.headers);
-                    let resp_body = tee_body(body, obs, budget, flow, Direction::ServerToClient);
+                    // s2c 的 Tee 在流结束时发 RequestComplete（结账信号）
+                    let resp_body = tee_body(body, obs, budget, flow, req_n, true, Direction::ServerToClient);
                     Ok(Response::from_parts(parts, resp_body))
                 }
                 Err(e) => {
@@ -305,11 +314,14 @@ fn strip_hop_by_hop(headers: &mut http::HeaderMap) {
 }
 
 /// body 的 tee 包装：逐 frame 转发 + 旁路发射 chunk 事件（poll 不阻塞）。
+#[allow(clippy::too_many_arguments)]
 fn tee_body<B>(
     body: B,
     obs: ObsSink,
     budget: Arc<FlowBudget>,
     flow: FlowId,
+    req: u64,
+    emit_complete: bool,
     dir: Direction,
 ) -> BoxedBody
 where
@@ -320,8 +332,11 @@ where
         obs: ObsSink,
         budget: Arc<FlowBudget>,
         flow: FlowId,
+        req: u64,
+        emit_complete: bool,
         dir: Direction,
         seq: AtomicU64,
+        complete_sent: std::sync::atomic::AtomicBool,
     }
     impl<B> hyper::body::Body for Tee<B>
     where
@@ -343,11 +358,13 @@ where
                             let ev = match this.dir {
                                 Direction::ClientToServer => HttpObsEvent::RequestChunk {
                                     flow: this.flow,
+                                    req: this.req,
                                     seq,
                                     bytes: data.clone(),
                                 },
                                 Direction::ServerToClient => HttpObsEvent::ResponseChunk {
                                     flow: this.flow,
+                                    req: this.req,
                                     seq,
                                     bytes: data.clone(),
                                 },
@@ -356,6 +373,21 @@ where
                         }
                     }
                     std::task::Poll::Ready(Some(Ok(frame)))
+                }
+                std::task::Poll::Ready(None) => {
+                    // 流结束：s2c 发 RequestComplete（请求-响应交换的结账信号，
+                    // keep-alive 归属的修复核心——早于后续 RequestStart 也照结不误）
+                    if this.emit_complete
+                        && !this
+                            .complete_sent
+                            .swap(true, Ordering::Relaxed)
+                    {
+                        this.obs.emit_spawn(SinkEvent::Http(HttpObsEvent::RequestComplete {
+                            flow: this.flow,
+                            req: this.req,
+                        }));
+                    }
+                    std::task::Poll::Ready(None)
                 }
                 other => other,
             }
@@ -366,8 +398,11 @@ where
         obs,
         budget,
         flow,
+        req,
+        emit_complete,
         dir,
         seq: AtomicU64::new(0),
+        complete_sent: std::sync::atomic::AtomicBool::new(false),
     }
     .boxed()
 }

@@ -134,10 +134,15 @@ enum JsonlEvent<'a> {
         scheme: &'a str,
         authority: &'a str,
         headers: &'a [(String, String)],
+        req: u64,
+    },
+    RequestComplete {
+        req: u64,
     },
     ResponseStart {
         status: u16,
         headers: &'a [(String, String)],
+        req: u64,
     },
     WsFrame {
         dir: &'static str,
@@ -696,7 +701,7 @@ pub fn spawn_observer(
         None => None,
     };
     tokio::spawn(async move {
-        let mut trackers: std::collections::HashMap<u64, FlowTracker> =
+        let mut trackers: std::collections::HashMap<(u64, u64), FlowTracker> =
             std::collections::HashMap::new();
         let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(200));
         flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -721,12 +726,12 @@ pub fn spawn_observer(
             match &ev {
                 SinkEvent::Http(HttpObsEvent::RequestStart {
                     flow,
+                    req,
                     method,
                     path,
                     headers,
                     scheme,
                     authority,
-                    ..
                 }) => {
                     let host = headers
                         .iter()
@@ -738,26 +743,14 @@ pub fn spawn_observer(
                             (!a.is_empty()).then_some(a)
                         })
                         .unwrap_or_default();
-                    // H2 多路复用：同一 flow 上多个请求，先 finish 旧 tracker 再建新的
-                    // （否则后面的非 LLM 请求会覆盖前面 LLM 请求的 tracker）
-                    if let Some(old) = trackers.remove(&flow.0) {
-                        if let Finished::Llm(boxed) = old.finish_and_take(now, flow.0) {
-                            let (rec, _, _) = *boxed;
-                            if let Some(f) = out.as_mut() {
-                                use std::io::Write;
-                                if let Ok(line) = serde_json::to_string(&rec) {
-                                    let _ = writeln!(f, "{line}");
-                                }
-                            }
-                        }
-                    }
+                    let key = (flow.0, *req);
                     trackers.insert(
-                            flow.0,
-                            FlowTracker::new(&host, &scheme, path, &method, &headers, now, &dialects),
-                        );
+                        key,
+                        FlowTracker::new(&host, &scheme, path, &method, &headers, now, &dialects),
+                    );
                 }
-                SinkEvent::Http(HttpObsEvent::RequestChunk { flow, bytes, .. }) => {
-                    if let Some(t) = trackers.get_mut(&flow.0) {
+                SinkEvent::Http(HttpObsEvent::RequestChunk { flow, req, bytes, .. }) => {
+                    if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
                         if t.request_body.len() < 4 * 1024 * 1024 {
                             t.request_body.extend_from_slice(bytes);
                         }
@@ -777,8 +770,8 @@ pub fn spawn_observer(
                         }
                     }
                 }
-                SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, bytes, .. }) => {
-                    if let Some(t) = trackers.get_mut(&flow.0) {
+                SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, req, bytes, .. }) => {
+                    if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
                         if t.response_started {
                             // 照抄 claude-tap：只累积原始字节（O(1)/chunk），
                             // FlowEnd 一次性解压（finish_and_take 里处理）
@@ -787,18 +780,32 @@ pub fn spawn_observer(
                         }
                     }
                 }
-                SinkEvent::Http(HttpObsEvent::ResponseStart { flow, status, headers, .. }) => {
-                    if let Some(t) = trackers.get_mut(&flow.0) {
+                SinkEvent::Http(HttpObsEvent::ResponseStart { flow, req, status, headers, .. }) => {
+                    if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
                         t.response_started = true;
                         t.response_status = Some(*status);
                         t.response_headers = headers.clone();
                         t.response_encoding_kind = ContentEncoding::set_from_headers(headers).kind;
                     }
                 }
-                SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
-                    if let Some(t) = trackers.remove(&flow.0) {
+                SinkEvent::Http(HttpObsEvent::RequestComplete { flow, req }) => {
+                    if let Some(t) = trackers.remove(&(flow.0, *req)) {
                         if let Finished::Llm(boxed) = t.finish_and_take(now, flow.0) {
                             llm_rec = Some(boxed.0);
+                        }
+                    }
+                }
+                SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
+                    let keys: Vec<(u64, u64)> = trackers
+                        .keys()
+                        .filter(|(f, _)| *f == flow.0)
+                        .cloned()
+                        .collect();
+                    for k in keys {
+                        if let Some(t) = trackers.remove(&k) {
+                            if let Finished::Llm(boxed) = t.finish_and_take(now, k.0) {
+                                llm_rec = Some(boxed.0);
+                            }
                         }
                     }
                 }
@@ -850,7 +857,7 @@ pub fn spawn_observer_with_store(
         None => None,
     };
     tokio::spawn(async move {
-        let mut trackers: std::collections::HashMap<u64, FlowTracker> =
+        let mut trackers: std::collections::HashMap<(u64, u64), FlowTracker> =
             std::collections::HashMap::new();
         let mut flow_metas: std::collections::HashMap<u64, (Option<u32>, Option<String>, String)> =
             std::collections::HashMap::new();
@@ -886,12 +893,12 @@ pub fn spawn_observer_with_store(
                 }
                 SinkEvent::Http(HttpObsEvent::RequestStart {
                     flow,
+                    req,
                     method,
                     path,
                     headers,
                     scheme,
                     authority,
-                    ..
                 }) => {
                     let host = headers
                         .iter()
@@ -903,12 +910,9 @@ pub fn spawn_observer_with_store(
                             (!a.is_empty()).then_some(a)
                         })
                         .unwrap_or_default();
-                    // H1 keep-alive / H2 多路复用：同一 flow 换请求时，先 finish 旧
-                    // tracker（否则静默覆盖——LLM 调用数据直接丢失）
-                    if let Some(old) = trackers.remove(&flow.0) {
-                        llm_rec =
-                            emit_llm_call(flow.0, old.finish_and_take(now, flow.0), &flow_metas, &store);
-                    }
+                    // keep-alive 归属修复（32 号）：按 (flow, req) 记账，各自的
+                    // RequestComplete / FlowEnd 结账——请求 N+1 不再顶掉 N 的响应
+                    let key = (flow.0, *req);
                     // destination 修正：FlowStart 记的是 TCP 目标（环回代理腿），
                     // 真实 host 以请求头为准
                     if !host.is_empty() {
@@ -917,12 +921,12 @@ pub fn spawn_observer_with_store(
                             .and_modify(|e| e.2 = host.clone());
                     }
                     trackers.insert(
-                        flow.0,
+                        key,
                         FlowTracker::new(&host, &scheme, path, &method, &headers, now, &dialects),
                     );
                 }
-                SinkEvent::Http(HttpObsEvent::RequestChunk { flow, bytes, .. }) => {
-                    if let Some(t) = trackers.get_mut(&flow.0) {
+                SinkEvent::Http(HttpObsEvent::RequestChunk { flow, req, bytes, .. }) => {
+                    if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
                         if t.request_body.len() < 4 * 1024 * 1024 {
                             t.request_body.extend_from_slice(bytes);
                         }
@@ -943,25 +947,38 @@ pub fn spawn_observer_with_store(
                         }
                     }
                 }
-                SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, bytes, .. }) => {
-                    if let Some(t) = trackers.get_mut(&flow.0) {
+                SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, req, bytes, .. }) => {
+                    if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
                         if t.response_started {
                             t.response_raw.extend_from_slice(bytes);
                         }
                     }
                 }
-                SinkEvent::Http(HttpObsEvent::ResponseStart { flow, status, headers, .. }) => {
-                    if let Some(t) = trackers.get_mut(&flow.0) {
+                SinkEvent::Http(HttpObsEvent::ResponseStart { flow, req, status, headers, .. }) => {
+                    if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
                         t.response_started = true;
                         t.response_status = Some(*status);
                         t.response_headers = headers.clone();
                         t.response_encoding_kind = ContentEncoding::set_from_headers(headers).kind;
                     }
                 }
-                SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
-                    if let Some(t) = trackers.remove(&flow.0) {
+                SinkEvent::Http(HttpObsEvent::RequestComplete { flow, req }) => {
+                    if let Some(t) = trackers.remove(&(flow.0, *req)) {
                         llm_rec =
                             emit_llm_call(flow.0, t.finish_and_take(now, flow.0), &flow_metas, &store);
+                    }
+                }
+                SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
+                    // 连接关闭：清该 flow 全部在途请求（各结各账）
+                    let keys: Vec<(u64, u64)> = trackers
+                        .keys()
+                        .filter(|(f, _)| *f == flow.0)
+                        .cloned()
+                        .collect();
+                    for k in keys {
+                        if let Some(t) = trackers.remove(&k) {
+                            llm_rec = emit_llm_call(k.0, t.finish_and_take(now, k.0), &flow_metas, &store);
+                        }
                     }
                 }
                 _ => {}
@@ -1133,6 +1150,7 @@ fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a>> {
         ),
         SinkEvent::Http(HttpObsEvent::RequestStart {
             flow,
+            req,
             method,
             path,
             headers,
@@ -1146,10 +1164,12 @@ fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a>> {
                 scheme,
                 authority,
                 headers,
+                req: *req,
             },
         ),
         SinkEvent::Http(HttpObsEvent::ResponseStart {
             flow,
+            req,
             status,
             headers,
         }) => (
@@ -1157,9 +1177,13 @@ fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a>> {
             JsonlEvent::ResponseStart {
                 status: *status,
                 headers,
+                req: *req,
             },
         ),
-        SinkEvent::Http(HttpObsEvent::RequestChunk { flow, seq, bytes }) => (
+        SinkEvent::Http(HttpObsEvent::RequestComplete { flow, req }) => {
+            (flow.0, JsonlEvent::RequestComplete { req: *req })
+        }
+        SinkEvent::Http(HttpObsEvent::RequestChunk { flow, req, seq, bytes }) => (
             flow.0,
             JsonlEvent::Chunk {
                 dir: "c2s",
@@ -1168,7 +1192,7 @@ fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a>> {
                 preview: preview(bytes),
             },
         ),
-        SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, seq, bytes }) => (
+        SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, req, seq, bytes }) => (
             flow.0,
             JsonlEvent::Chunk {
                 dir: "s2c",
