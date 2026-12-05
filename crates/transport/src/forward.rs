@@ -32,7 +32,12 @@ pub type UpstreamClient = Client<HttpsConnector<TunnelConnector>, BoxedBody>;
 /// 构建上游客户端（直连；根信任与 ALPN 见 tls-mitm::upstream）。
 pub fn upstream_client() -> anyhow::Result<UpstreamClient> {
     let c: UpstreamClient =
-        Client::builder(TokioExecutor::new()).build(llm_inspector_tls_mitm::upstream_connector()?);
+        Client::builder(TokioExecutor::new())
+                // gemini.google.com 等响应头 >16KB（巨型 cookie）——h2 默认
+                // max_frame_size=16384 会拒帧 RST（2026-12-05 实测）
+                .http2_max_frame_size(1_048_576)
+                .http2_max_header_list_size(1_048_576)
+                .build(llm_inspector_tls_mitm::upstream_connector()?);
     Ok(c)
 }
 
@@ -71,7 +76,12 @@ impl UpstreamFactory {
 
     /// 测试钩子：注入受控连接器（自定义根）。
     pub fn with_direct_connector(connector: HttpsConnector<TunnelConnector>) -> Self {
-        let direct: UpstreamClient = Client::builder(TokioExecutor::new()).build(connector);
+        let direct: UpstreamClient = Client::builder(TokioExecutor::new())
+                // gemini.google.com 等响应头 >16KB（巨型 cookie）——h2 默认
+                // max_frame_size=16384 会拒帧 RST（2026-12-05 实测）
+                .http2_max_frame_size(1_048_576)
+                .http2_max_header_list_size(1_048_576)
+                .build(connector);
         UpstreamFactory {
             direct: Arc::new(direct),
             via_cache: Mutex::new(HashMap::new()),
@@ -102,7 +112,12 @@ impl UpstreamFactory {
         }
         let connector = connector_with(roots, egress);
         let client: Arc<UpstreamClient> =
-            Arc::new(Client::builder(TokioExecutor::new()).build(connector));
+            Arc::new(Client::builder(TokioExecutor::new())
+                // gemini.google.com 等响应头 >16KB（巨型 cookie）——h2 默认
+                // max_frame_size=16384 会拒帧 RST（2026-12-05 实测）
+                .http2_max_frame_size(1_048_576)
+                .http2_max_header_list_size(1_048_576)
+                .build(connector));
         self.via_cache
             .lock()
             .unwrap()
