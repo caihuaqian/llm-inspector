@@ -1,0 +1,15 @@
+[package]
+name = "llm-inspector-dialect-js"
+description = "QuickJS 方言宿主（32 号）：dialects/*.js 单文件插件的装载/匹配/沙箱执行"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+rquickjs = "0.15"
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

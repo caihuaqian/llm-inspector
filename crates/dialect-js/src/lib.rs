@@ -1,0 +1,345 @@
+//! QuickJS 方言宿主（32 号 P2）：`dialects/*.js` 单文件插件的装载/匹配/沙箱执行。
+//!
+//! 架构契约（32 号 §二语义五条）：
+//! - **meta 热路径留 Rust**：加载时读一次 `export const meta`，之后 hosts/pathPrefix
+//!   匹配零 JS 调用；命中才 createSession
+//! - **沙箱三件套**：不注册任何 io/net 模块（QuickJS 裸 runtime）；
+//!   内存上限 32MB；单次 feed/finish 50ms 超时（interrupt handler）
+//! - **错误隔离**：JS 异常 → Err 返回，调用方降级 raw blob，绝不 panic 跨 FFI
+//! - **Session = 单次 HTTP 请求交换**；归约（delta→snapshot）在调用方
+
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result};
+use rquickjs::{Context, Function, Module, Persistent, Runtime, Value};
+
+const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
+const CALL_TIMEOUT_MS: i64 = 50;
+
+/// 方言元数据（从 .js 的 `export const meta` 读入；热路径在 Rust 匹配）
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DialectMeta {
+    pub api_version: u32,
+    pub id: String,
+    pub provider: String,
+    #[serde(rename = "level")]
+    pub _level: String, // L3（合规分级标记，宿主仅记录）
+    #[serde(default)]
+    pub framing: Framing,
+    pub r#match: MatchSpec,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Framing {
+    #[default]
+    Sse,
+    Line,
+    Buffer,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchSpec {
+    pub hosts: Vec<String>,
+    pub path_prefix: String,
+    #[serde(default = "default_method")]
+    pub method: String,
+    #[serde(default)]
+    pub body_contains: Option<String>,
+}
+
+fn default_method() -> String {
+    "POST".into()
+}
+
+/// Rust 侧热路径匹配（零 JS 开销）
+fn meta_matches(m: &DialectMeta, host: &str, path: &str, method: &str, body_head: &[u8]) -> bool {
+    m.r#match.hosts.iter().any(|h| h == host)
+        && path.starts_with(&m.r#match.path_prefix)
+        && m.r#match.method.eq_ignore_ascii_case(method)
+        && m.r#match
+            .body_contains
+            .as_deref()
+            .map(|needle| body_head.windows(needle.len().min(body_head.len().max(1))).any(|w| w == needle.as_bytes()) || body_head.windows(needle.len()).any(|w| w == needle.as_bytes()))
+            .unwrap_or(true)
+}
+
+/// 一个已装载的方言文件（meta 已出 Rust；JS 端惰性建 session）
+pub struct DialectFile {
+    pub meta: DialectMeta,
+    source: String,
+}
+
+impl DialectFile {
+    pub fn load(path: &Path) -> Result<Self> {
+        let source = std::fs::read_to_string(path)
+            .with_context(|| format!("读方言文件 {}", path.display()))?;
+        // 只为读 meta 建一次性 runtime（加载期；此后匹配不再碰 JS）
+        let rt = Runtime::new()?;
+        rt.set_memory_limit(MEMORY_LIMIT);
+        let ctx = Context::full(&rt)?;
+        let meta_json: String = ctx.with(|c| {
+            let m = Module::declare(c.clone(), "dialect", source.as_bytes())?;
+            // 0.15 API：declare → eval（求值）→ get；未求值直接 get 是未定义行为
+            let (m, _p) = m.eval()?;
+            let meta = m.get::<_, Value>("meta")?;
+            let json_mod = c.globals().get::<_, rquickjs::Object>("JSON")?;
+            let stringify: Function = json_mod.get("stringify")?;
+            let s: String = stringify.call((meta,))?;
+            Ok::<_, rquickjs::Error>(s)
+        })?;
+        let meta: DialectMeta =
+            serde_json::from_str(&meta_json).context("方言 meta 反序列化失败")?;
+        if meta.api_version != 1 {
+            anyhow::bail!("方言 {} apiVersion={} 不受支持（宿主支持 1）", meta.id, meta.api_version);
+        }
+        Ok(DialectFile { meta, source })
+    }
+}
+
+/// 方言注册表：目录装载 + 热路径匹配
+pub struct Registry {
+    files: Vec<DialectFile>,
+}
+
+impl Registry {
+    /// 装载目录下全部 .js；单文件失败跳过并告警（不拖垮其他方言）
+    pub fn load_dir(dir: &Path) -> Self {
+        let mut files = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) == Some("js") {
+                    match DialectFile::load(&p) {
+                        Ok(f) => {
+                            tracing::info!(dialect = %f.meta.id, "方言已装载");
+                            files.push(f);
+                        }
+                        Err(err) => {
+                            tracing::warn!(path = %p.display(), %err, "方言装载失败（跳过）")
+                        }
+                    }
+                }
+            }
+        }
+        Registry { files }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// 热路径匹配（Rust；零 JS 调用）
+    pub fn find(
+        &self,
+        host: &str,
+        path: &str,
+        method: &str,
+        body_head: &[u8],
+    ) -> Option<&DialectFile> {
+        self.files
+            .iter()
+            .find(|f| meta_matches(&f.meta, host, path, method, body_head))
+    }
+}
+
+/// 一次方言会话：JS 侧 createSession 返回对象的持有者（Persistent 跨 with 存活）。
+/// feed/finish 返回 delta 的 JSON 字符串（归约在调用方）。
+pub struct DialectSession {
+    // 字段顺序 = drop 顺序：session 必须先于 ctx/_rt 释放
+    //（rquickjs 警告：Persistent 活得比 Runtime 长 → FreeRuntime 断言崩溃）
+    session: Persistent<Value<'static>>,
+    deadline: Arc<AtomicI64>,
+    ctx: Context,
+    _rt: Runtime,
+}
+
+/// 请求上下文（32 号 v2 接口：不传 Cookie/Auth）
+pub struct ReqCtx {
+    pub url: String,
+    pub method: String,
+    pub body: String,
+}
+
+impl DialectFile {
+    /// 建会话：createSession(req) 返回 null = 细筛不中（非 LLM 调用）
+    pub fn create_session(&self, req: &ReqCtx) -> Result<Option<DialectSession>> {
+        let rt = Runtime::new()?;
+        rt.set_memory_limit(MEMORY_LIMIT);
+        let deadline = Arc::new(AtomicI64::new(0));
+        {
+            let deadline = Arc::clone(&deadline);
+            rt.set_interrupt_handler(Some(Box::new(move || {
+                let dl = deadline.load(Ordering::Relaxed);
+                dl != 0 && now_ms() > dl
+            })));
+        }
+        let ctx = Context::full(&rt)?;
+        let created = ctx.with(|c| -> Result<Option<Persistent<Value<'static>>>> {
+            let m = Module::declare(c.clone(), "dialect", self.source.as_bytes())?;
+            let (m, _p) = m.eval()?;
+            let create: Function = m.get("createSession")?;
+            let req_obj = rquickjs::Object::new(c.clone())?;
+            req_obj.set("url", req.url.as_str())?;
+            req_obj.set("method", req.method.as_str())?;
+            req_obj.set("body", req.body.as_str())?;
+            let session: Option<Value> = create.call((req_obj,))?;
+            match session {
+                None => Ok(None), // 细筛否决
+                Some(v) if v.is_null() || v.is_undefined() => Ok(None),
+                Some(v) => Ok(Some(Persistent::save(&c, v))),
+            }
+        })?;
+        Ok(created.map(|session| DialectSession {
+            session,
+            deadline,
+            ctx,
+            _rt: rt,
+        }))
+    }
+}
+
+impl DialectSession {
+    /// 喂一帧（宿主已按 meta.framing 切好）；返回 delta 或 None
+    pub fn feed(&mut self, frame: &str) -> Result<Option<serde_json::Value>> {
+        self.call_method("feed", (frame,))
+    }
+
+    /// 流结束 flush；无 finish 方法则 None
+    pub fn finish(&mut self) -> Result<Option<serde_json::Value>> {
+        self.call_method("finish", ())
+    }
+
+    fn call_method<A>(&mut self, name: &str, args: A) -> Result<Option<serde_json::Value>>
+    where
+        A: for<'js> rquickjs::function::IntoArgs<'js>,
+    {
+        self.deadline
+            .store(now_ms() + CALL_TIMEOUT_MS, Ordering::Relaxed);
+        let session = self.session.clone();
+        let r = self.ctx.with(|c| -> Result<Option<String>> {
+            let obj: rquickjs::Object = session.restore(&c)?.into_object().unwrap();
+            let f: Function = obj
+                .get(name)
+                .with_context(|| format!("方言会话缺 {name} 方法"))?;
+            let out: Option<Value> = f.call(args)?;
+            match out {
+                None => Ok(None),
+                Some(v) if v.is_null() || v.is_undefined() => Ok(None),
+                Some(v) => {
+                    let json_mod = c.globals().get::<_, rquickjs::Object>("JSON")?;
+                    let stringify: Function = json_mod.get("stringify")?;
+                    let s: String = stringify.call((v,))?;
+                    Ok(Some(s))
+                }
+            }
+        });
+        self.deadline.store(0, Ordering::Relaxed);
+        match r {
+            Err(e) => Err(e).with_context(|| "方言调用失败（超时/异常）"),
+            Ok(None) => Ok(None),
+            Ok(Some(s)) => serde_json::from_str(&s)
+                .map(Some)
+                .context("方言 delta JSON 解析失败"),
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_DIALECT: &str = r#"
+export const meta = {
+  apiVersion: 1, id: "web-test", provider: "test", level: "L3",
+  framing: "line",
+  match: { hosts: ["api.test.com"], pathPrefix: "/chat", method: "POST",
+           bodyContains: "f.req=" },
+};
+export function createSession(req) {
+  if (!req.body.includes("CHAT")) return null;   // 细筛
+  let n = 0;
+  return {
+    feed(chunk) { n += 1; return { deltaText: chunk, userPrompt: req.body }; },
+    finish() { return { stopReason: "done", usage: { inputTokens: n } }; },
+  };
+}
+"#;
+
+    #[test]
+    fn load_match_and_session_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("web-test.js"), TEST_DIALECT).unwrap();
+        let reg = Registry::load_dir(dir.path());
+        assert_eq!(reg.files.len(), 1);
+
+        // 热路径匹配：host/path/method/body
+        assert!(reg.find("api.test.com", "/chat/x", "POST", b"f.req=1").is_some());
+        assert!(reg.find("api.test.com", "/chat", "GET", b"").is_none(), "方法不匹配");
+        assert!(reg.find("other.com", "/chat", "POST", b"f.req=").is_none(), "host 不匹配");
+        assert!(reg.find("api.test.com", "/chat", "POST", b"zzz").is_none(), "body 指纹不匹配");
+
+        // 会话：细筛 + feed/finish
+        let d = reg.find("api.test.com", "/chat", "POST", b"f.req=1").unwrap();
+        let s = d
+            .create_session(&ReqCtx {
+                url: "https://api.test.com/chat".into(),
+                method: "POST".into(),
+                body: "f.req=CHAT".into(),
+            })
+            .unwrap()
+            .expect("细筛应命中");
+        let mut s = s;
+        let d1 = s.feed("hello").unwrap().unwrap();
+        assert_eq!(d1["deltaText"], "hello");
+        assert_eq!(d1["userPrompt"], "f.req=CHAT");
+        let fin = s.finish().unwrap().unwrap();
+        assert_eq!(fin["stopReason"], "done");
+
+        // 细筛否决
+        let s2 = d
+            .create_session(&ReqCtx {
+                url: "https://api.test.com/chat".into(),
+                method: "POST".into(),
+                body: "f.req=NOPE".into(),
+            })
+            .unwrap();
+        assert!(s2.is_none(), "细筛应否决");
+    }
+
+    #[test]
+    fn bad_dialect_is_skipped_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.js"), "export const meta = { nonsense }").unwrap();
+        std::fs::write(dir.path().join("good.js"), TEST_DIALECT).unwrap();
+        let reg = Registry::load_dir(dir.path());
+        assert_eq!(reg.files.len(), 1, "坏方言跳过，好方言存活");
+    }
+
+    #[test]
+    fn infinite_loop_hits_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("evil.js"),
+            "export const meta = { apiVersion:1, id:'evil', provider:'x', level:'L3', match:{hosts:['a.com'],pathPrefix:'/'} };\n\
+             export function createSession(){ return { feed(){ while(true){} } }; }"
+        ).unwrap();
+        let reg = Registry::load_dir(dir.path());
+        let d = reg.find("a.com", "/", "POST", b"").unwrap();
+        let mut s = d.create_session(&ReqCtx { url:"https://a.com/".into(), method:"POST".into(), body:"".into() }).unwrap().unwrap();
+        let t0 = std::time::Instant::now();
+        let r = s.feed("x");
+        assert!(r.is_err(), "死循环必须被超时打断");
+        assert!(t0.elapsed().as_millis() < 2000, "50ms 超时量级");
+    }
+}
