@@ -39,6 +39,8 @@ pub enum Framing {
     Sse,
     Line,
     Buffer,
+    /// v3：chunk 到即喂（通道类协议：响应永不 EOF，JS 自管帧缓冲）
+    Stream,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -95,8 +97,12 @@ impl DialectFile {
         })?;
         let meta: DialectMeta =
             serde_json::from_str(&meta_json).context("方言 meta 反序列化失败")?;
-        if meta.api_version != 1 {
-            anyhow::bail!("方言 {} apiVersion={} 不受支持（宿主支持 1）", meta.id, meta.api_version);
+        if meta.api_version != 1 && meta.api_version != 3 {
+            anyhow::bail!(
+                "方言 {} apiVersion={} 不受支持（宿主支持 1/3）",
+                meta.id,
+                meta.api_version
+            );
         }
         Ok(DialectFile { meta, source })
     }
@@ -470,7 +476,7 @@ mod web_gemini_e2e {
             Err(e) => panic!("web-gemini.js 装载失败: {e:#}"),
         };
         assert_eq!(d.meta.id, "WebGemini");
-        assert_eq!(d.meta.framing, Framing::Buffer);
+        assert_eq!(d.meta.framing, Framing::Stream);
 
         // 热路径
         assert!(meta_matches(&d.meta, "geminiweb-pa.clients6.google.com", "/v1/processSession", "POST", b""));

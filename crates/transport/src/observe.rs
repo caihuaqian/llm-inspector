@@ -1016,6 +1016,35 @@ pub fn spawn_observer_with_store(
                         }
                     }
                 }
+                SinkEvent::Http(HttpObsEvent::ResponseStart { flow, req, status, headers, .. }) => {
+                    if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
+                        t.response_started = true;
+                        t.response_status = Some(*status);
+                        t.response_headers = headers.clone();
+                        t.response_encoding_kind = ContentEncoding::set_from_headers(headers).kind;
+                        // v3 流式方言：ResponseStart 即建会话（请求体此时已齐）
+                        if let Some(d) = t.dialect.clone() {
+                            let req_str = String::from_utf8_lossy(&t.request_body).into_owned();
+                            let url = format!("{}://{}{}", t.scheme, t.host, t.path);
+                            let rctx = llm_inspector_dialect_js::ReqCtx {
+                                url,
+                                method: t.method.clone(),
+                                body: req_str,
+                            };
+                            match d.create_session(&rctx) {
+                                Ok(Some(sess)) => {
+                                    t.dialect_session = Some(sess);
+                                    if t.response_encoding_kind == Encoding::Gzip {
+                                        t.dialect_gz =
+                                            Some(flate2::write::MultiGzDecoder::new(Vec::new()));
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => tracing::warn!(dialect = %d.meta.id, %e, "流式建会话失败"),
+                            }
+                        }
+                    }
+                }
                 SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, req, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
                         if t.response_started {
