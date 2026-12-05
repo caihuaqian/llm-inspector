@@ -49,6 +49,11 @@ pub enum StoreEvent {
         input_tokens: u64,
         output_tokens: u64,
     },
+    /// v4：会话终结——悬空 Pending 行标 interrupted 结案（39 号 §5.3 兜底）
+    SessionEnd {
+        session_key: String,
+        ts_end: u64,
+    },
     /// 一次完整的 LLM 调用（经典路径：一次 INSERT 终审；FlowTracker finish 后发出）
     LlmCall {
         flow: u64,
@@ -314,6 +319,20 @@ impl Writer {
 
     fn handle(&mut self, ev: StoreEvent) -> Result<()> {
         match ev {
+            StoreEvent::SessionEnd { session_key, ts_end } => {
+                // conv 回收：该会话的悬空 Pending 行如实结案（stopReason=interrupted）
+                self.conn.execute(
+                    "UPDATE calls SET stop_reason='interrupted', completeness='Complete',
+                        duration_ms=?1 - ts_ms
+                     WHERE conversation_key=?2 AND completeness='Pending'",
+                    rusqlite::params![ts_end as i64, session_key],
+                )?;
+                self.conn.execute(
+                    "UPDATE sessions SET ended_ms=?1, status='closed' WHERE session_key=?2",
+                    rusqlite::params![ts_end as i64, session_key],
+                )?;
+                Ok(())
+            }
             StoreEvent::CallStart {
                 flow,
                 session_key,
@@ -695,5 +714,49 @@ mod two_phase_tests {
             .query_row("SELECT last_active_ms FROM sessions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(last_active, 61000);
+    }
+}
+
+#[cfg(test)]
+mod session_end_tests {
+    use super::*;
+
+    /// 39 号 §5.3 兜底：call_end 永不到达（会话被杀）→ SessionEnd 把悬空
+    /// Pending 标 interrupted 结案；session 行关闭。
+    #[test]
+    fn session_end_marks_dangling_pending_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.send(StoreEvent::CallStart {
+            flow: 1,
+            session_key: "web:s9".into(),
+            call_id: "c1".into(),
+            source: "gemini.google.com".into(),
+            provider: "WebGemini".into(),
+            model: String::new(),
+            request: "问题".into(),
+            ts_start: 1000,
+        });
+        store.send(StoreEvent::SessionEnd {
+            session_key: "web:s9".into(),
+            ts_end: 60000,
+        });
+        store.close();
+        let q = Query::open(&dir.path().join("traces.sqlite")).unwrap();
+        let (stop, completeness, dur): (String, String, i64) = q.conn
+            .query_row(
+                "SELECT COALESCE(stop_reason,''), completeness, duration_ms FROM calls",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((stop.as_str(), completeness.as_str()), ("interrupted", "Complete"));
+        assert_eq!(dur, 59000, "duration 到被杀时刻");
+        let (status, ended): (String, i64) = q.conn
+            .query_row("SELECT status, COALESCE(ended_ms,0) FROM sessions", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((status.as_str(), ended), ("closed", 60000));
     }
 }

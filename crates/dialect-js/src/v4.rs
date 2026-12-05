@@ -64,11 +64,12 @@ impl V4Engine {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
         let (emit_tx, emit_rx) = sync_channel::<EmittedCall>(EMIT_CHANNEL_CAP);
         let emit_dropped = Arc::new(AtomicU64::new(0));
+        let engine_dropped = Arc::clone(&emit_dropped);
         let source = source.to_string();
         std::thread::Builder::new()
             .name("dialect-v4".into())
             .stack_size(8 * 1024 * 1024)
-            .spawn(move || engine_main(source, cmd_rx, emit_tx))
+            .spawn(move || engine_main(source, cmd_rx, emit_tx, engine_dropped))
             .context("v4 引擎线程启动失败")?;
         Ok(Self {
             cmd_tx,
@@ -96,7 +97,12 @@ impl V4Engine {
 
 // ――― 引擎线程 ―――
 
-fn engine_main(source: String, cmd_rx: Receiver<Cmd>, emit_tx: SyncSender<EmittedCall>) {
+fn engine_main(
+    source: String,
+    cmd_rx: Receiver<Cmd>,
+    emit_tx: SyncSender<EmittedCall>,
+    emit_dropped: Arc<AtomicU64>,
+) {
     let Ok(rt) = Runtime::new() else { tracing::warn!("[v4] Runtime::new 失败"); return };
     rt.set_memory_limit(crate::MEMORY_LIMIT);
     install_interrupt(&rt);
@@ -131,7 +137,7 @@ fn engine_main(source: String, cmd_rx: Receiver<Cmd>, emit_tx: SyncSender<Emitte
             Cmd::Dispatch { conv, ev } => {
                 if !sessions.contains_key(&conv) {
                     if let JsEvent::Request { .. } = ev {
-                        match create_accumulator(&ctx, &create, &conv, &emit_tx) {
+                        match create_accumulator(&ctx, &create, &conv, &emit_tx, &emit_dropped) {
                             Some(s) => {
                                 sessions.insert(conv.clone(), s);
                             }
@@ -158,6 +164,7 @@ fn create_accumulator(
     create: &Persistent<Function<'static>>,
     conv: &str,
     emit_tx: &SyncSender<EmittedCall>,
+    dropped: &Arc<AtomicU64>,
 ) -> Option<Persistent<Value<'static>>> {
     ctx.with(|c| {
         let handlers = rquickjs::Object::new(c.clone()).ok()?;

@@ -145,6 +145,11 @@ impl V4Dispatcher {
                 d.engine.dispatch(&conv, JsEvent::SessionEnd { ts: now });
                 d.engine.drop_session(&conv);
             }
+            // 39 号 §5.3 兜底：悬空 Pending 标 interrupted + session 关闭
+            store.send(llm_inspector_trace_store::StoreEvent::SessionEnd {
+                session_key: format!("web:{conv}"),
+                ts_end: now,
+            });
             self.conv_last.remove(&conv);
         }
         self.poll_emits(store);
