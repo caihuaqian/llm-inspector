@@ -182,6 +182,8 @@ struct FlowTracker {
     req_headers: Vec<(String, String)>,
     response_status: Option<u16>,
     response_headers: Vec<(String, String)>,
+    /// 命中的 JS 方言（32 号；provider 字段用方言 id 覆盖）
+    dialect: Option<Arc<llm_inspector_dialect_js::DialectFile>>,
 }
 
 /// tracker 的 finish 结果：LLM 调用 → 记录；非 LLM → A11 月度采样素材。
@@ -340,9 +342,15 @@ impl FlowTracker {
         method: &str,
         req_headers: &[(String, String)],
         start_ms: u64,
+        dialects: &llm_inspector_dialect_js::Registry,
     ) -> Self {
         use llm_inspector_llm_protocol as p;
         let provider = p::detect_provider(host, path);
+        let dialect = if matches!(provider, llm_inspector_llm_protocol::Provider::Unknown) {
+            dialects.find(host, path, method, b"").cloned().map(Arc::new)
+        } else {
+            None
+        };
         let acc = match provider {
             p::Provider::AnthropicMessages => AccKind::Anthropic(p::AnthropicAccumulator::new()),
             p::Provider::OpenAiResponses => AccKind::Responses(p::ResponsesAccumulator::new()),
@@ -377,6 +385,7 @@ impl FlowTracker {
             req_headers: req_headers.to_vec(),
             response_status: None,
             response_headers: Vec::new(),
+            dialect,
         }
     }
 
@@ -392,6 +401,76 @@ impl FlowTracker {
     /// finish + 请求/响应 JSON 一起返回（修 response_blob_ref 空的问题）。
     /// provider=Unknown（非 LLM 流量）→ 返回 A11 采样素材，不产 LlmCall。
     fn finish_and_take(mut self, now_ms: u64, flow: u64) -> Finished {
+        // 32 号：JS 方言命中 → QuickJS 解析 → LlmCall（失败降级 Unknown 采样）
+        if let Some(d) = self.dialect.take() {
+            let request_dec = decompress_once(&self.request_body, self.request_encoding_kind);
+            let response_dec = decompress_once(&self.response_raw, self.response_encoding_kind);
+            let req_str = String::from_utf8_lossy(&request_dec).into_owned();
+            let url = format!("{}://{}{}", self.scheme, self.host, self.path);
+            let session = llm_inspector_dialect_js::ReqCtx {
+                url,
+                method: self.method.clone(),
+                body: req_str.clone(),
+            };
+            match d.create_session(&session) {
+                Ok(Some(mut sess)) => {
+                    let resp_str = String::from_utf8_lossy(&response_dec).into_owned();
+                    let mut delta = sess.feed(&resp_str).ok().flatten().unwrap_or_default();
+                    if let Some(fin) = sess.finish().ok().flatten() {
+                        delta = merge_delta(delta, fin);
+                    }
+                    let user_prompt = delta
+                        .get("userPrompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let text = delta
+                        .get("deltaText")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let stop = delta
+                        .get("stopReason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("done");
+                    let preview = if !text.is_empty() { &text } else { &user_prompt };
+                    let record = JsonlRecord {
+                        ts_ms: now_ms,
+                        flow,
+                        ev: JsonlEvent::LlmCall {
+                            provider: d.meta.id.clone(),
+                            model: String::new(),
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cache_read: 0,
+                            cache_write: 0,
+                            cache_read_in_input: false,
+                            stop_reason: stop.to_string(),
+                            parser_errors: 0,
+                            content_preview: Some(preview.chars().take(200).collect()),
+                            duration_ms: now_ms.saturating_sub(self.start_ms),
+                        },
+                    };
+                    let snapshot = serde_json::json!({
+                        "userPrompt": user_prompt,
+                        "text": text,
+                        "conversationId": delta.get("conversationId").cloned().unwrap_or(serde_json::Value::Null),
+                        "_dialect": d.meta.id,
+                    });
+                    let _ = self; // 后续不可再用 self（部分字段已 move）
+                    return Finished::Llm(Box::new((
+                        record,
+                        if req_str.is_empty() { None } else { Some(req_str) },
+                        Some(snapshot.to_string()),
+                    )));
+                }
+                Ok(None) => { /* 细筛否决 → 落到 Unknown 采样 */ }
+                Err(e) => {
+                    tracing::warn!(dialect = %d.meta.id, error = %e, "方言解析失败（降级 raw 采样）");
+                }
+            }
+        }
+
         // A11/33：识别不出的流量不写 calls 表；完整成对原料交 store 分流
         if matches!(self.provider, llm_inspector_llm_protocol::Provider::Unknown) {
             const SAMPLE_CAP: usize = 2 * 1024 * 1024; // 单样本 2MB（33 号护栏）
@@ -539,6 +618,24 @@ impl FlowTracker {
     }
 }
 
+/// 两个 DialectDelta 的 v0 归并（feed + finish 两段）：文本拼接、其余首见优先。
+fn merge_delta(mut a: serde_json::Value, b: serde_json::Value) -> serde_json::Value {
+    if let (Some(x), Some(y)) = (
+        a.get("deltaText").and_then(|v| v.as_str()),
+        b.get("deltaText").and_then(|v| v.as_str()),
+    ) {
+        let merged = format!("{x}{y}");
+        a["deltaText"] = serde_json::Value::String(merged);
+    }
+    if let Some(obj) = b.as_object() {
+        for (k, v) in obj {
+            if k == "deltaText" { continue; }
+            a.as_object_mut().unwrap().entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    a
+}
+
 /// 提取内容预览（Anthropic content 数组 / Responses output 数组）。
 fn content_text(v: &serde_json::Value) -> serde_json::Value {
     let Some(arr) = v.as_array() else {
@@ -563,6 +660,9 @@ pub fn spawn_observer(
     budget: Arc<Semaphore>,
     jsonl_path: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
+    let dialects = Arc::new(llm_inspector_dialect_js::Registry::load_dir(std::path::Path::new(
+        "/nonexistent-dialects",
+    ))); // 空 registry（方言仅 with_store 路径）
     let mut out = match jsonl_path {
         Some(p) => {
             if let Some(dir) = p.parent() {
@@ -622,7 +722,10 @@ pub fn spawn_observer(
                             }
                         }
                     }
-                    trackers.insert(flow.0, FlowTracker::new(&host, &scheme, path, &method, &headers, now));
+                    trackers.insert(
+                            flow.0,
+                            FlowTracker::new(&host, &scheme, path, &method, &headers, now, &dialects),
+                        );
                 }
                 SinkEvent::Http(HttpObsEvent::RequestChunk { flow, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&flow.0) {
@@ -700,6 +803,7 @@ pub fn spawn_observer_with_store(
     budget: Arc<Semaphore>,
     jsonl_path: Option<&std::path::Path>,
     store: llm_inspector_trace_store::Store,
+    dialects: Arc<llm_inspector_dialect_js::Registry>,
 ) -> anyhow::Result<()> {
     let mut out = match jsonl_path {
         Some(p) => {
@@ -773,7 +877,7 @@ pub fn spawn_observer_with_store(
                     }
                     trackers.insert(
                         flow.0,
-                        FlowTracker::new(&host, &scheme, path, &method, &headers, now),
+                        FlowTracker::new(&host, &scheme, path, &method, &headers, now, &dialects),
                     );
                 }
                 SinkEvent::Http(HttpObsEvent::RequestChunk { flow, bytes, .. }) => {

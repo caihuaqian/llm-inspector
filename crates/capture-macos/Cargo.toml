@@ -13,6 +13,7 @@ llm-inspector-capture-core = { path = "../capture-core" }
 llm-inspector-transport = { path = "../transport" }
 llm-inspector-tls-mitm = { path = "../tls-mitm" }
 llm-inspector-trace-store = { path = "../trace-store" }
+llm-inspector-dialect-js = { path = "../dialect-js" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "time"] }
 anyhow = { workspace = true }
 tracing = { workspace = true }

@@ -64,11 +64,12 @@ fn meta_matches(m: &DialectMeta, host: &str, path: &str, method: &str, body_head
         && m.r#match
             .body_contains
             .as_deref()
-            .map(|needle| body_head.windows(needle.len().min(body_head.len().max(1))).any(|w| w == needle.as_bytes()) || body_head.windows(needle.len()).any(|w| w == needle.as_bytes()))
+            .map(|needle| !body_head.is_empty() && body_head.windows(needle.len()).any(|w| w == needle.as_bytes()))
             .unwrap_or(true)
 }
 
 /// 一个已装载的方言文件（meta 已出 Rust；JS 端惰性建 session）
+#[derive(Clone)]
 pub struct DialectFile {
     pub meta: DialectMeta,
     source: String,
@@ -82,6 +83,7 @@ impl DialectFile {
         let rt = Runtime::new()?;
         rt.set_memory_limit(MEMORY_LIMIT);
         let ctx = Context::full(&rt)?;
+        ctx.with(|c| inject_lis(&c)).ok();
         let meta_json: String = ctx.with(|c| {
             let m = Module::declare(c.clone(), "dialect", source.as_bytes())?;
             // 0.15 API：declare → eval（求值）→ get；未求值直接 get 是未定义行为
@@ -179,6 +181,7 @@ impl DialectFile {
             })));
         }
         let ctx = Context::full(&rt)?;
+        ctx.with(|c| inject_lis(&c)).ok();
         let created = ctx.with(|c| -> Result<Option<Persistent<Value<'static>>>> {
             let m = Module::declare(c.clone(), "dialect", self.source.as_bytes())?;
             let (m, _p) = m.eval()?;
@@ -247,6 +250,92 @@ impl DialectSession {
                 .context("方言 delta JSON 解析失败"),
         }
     }
+}
+
+/// 宿主原生工具集（注入为全局 `Lis`）：QuickJS 无 Web API（atob/TextDecoder），
+/// 这些是方言解析的刚需——由 Rust 提供，一次实现一次测试（字节精确、
+/// 非法序列用替换符语义，杜绝手搓代理对类 bug）。纯函数、无 io，沙箱安全。
+fn inject_lis<'js>(c: &rquickjs::Ctx<'js>) -> Result<()> {
+    let lis = rquickjs::Object::new(c.clone())?;
+    // base64 → 二进制字符串（每字符一字节，charCode 0-255）
+    lis.set(
+        "b64decode",
+        Function::new(c.clone(), |s: String| -> String {
+            use base64::Engine;
+            match base64::engine::general_purpose::STANDARD.decode(s.trim()) {
+                Ok(bytes) => bytes.iter().map(|&b| char::from_u32(b as u32).unwrap()).collect(),
+                Err(_) => String::new(),
+            }
+        })?,
+    )?;
+    lis.set(
+        "b64encode",
+        Function::new(c.clone(), |s: String| -> String {
+            use base64::Engine;
+            let bytes: Vec<u8> = s.chars().map(|c| (c as u32) as u8).collect();
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        })?,
+    )?;
+    // 二进制字符串 → UTF-8 解码（非法序列替换符，不崩）
+    lis.set(
+        "utf8decode",
+        Function::new(c.clone(), |s: String| -> String {
+            let bytes: Vec<u8> = s.chars().map(|c| c as u32 as u8).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        })?,
+    )?;
+    // UTF-8 编码 → 二进制字符串
+    lis.set(
+        "utf8encode",
+        Function::new(c.clone(), |s: String| -> String {
+            s.as_bytes().iter().map(|&b| char::from_u32(b as u32).unwrap()).collect()
+        })?,
+    )?;
+    // urlencoded 表单单字段提取（QuickJS 无 URLSearchParams；零 JS 对象构造，
+    // 规避闭包返回值的生命周期绑定）
+    lis.set(
+        "formField",
+        Function::new(c.clone(), |body: String, name: String| -> Option<String> {
+            for kv in body.split('&') {
+                let Some(eq) = kv.find('=') else { continue };
+                if &kv[..eq] == name {
+                    return Some(percent_decode(&kv[eq + 1..].replace('+', " ")));
+                }
+            }
+            None
+        })?,
+    )?;
+    c.globals().set("Lis", lis)?;
+    Ok(())
+}
+
+/// 极简 percent-decode（%XX）
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() + 1 && i + 2 < bytes.len() + 1 {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if i + 2 < bytes.len() {
+                if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push(h << 4 | l);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn now_ms() -> i64 {
@@ -341,5 +430,92 @@ export function createSession(req) {
         let r = s.feed("x");
         assert!(r.is_err(), "死循环必须被超时打断");
         assert!(t0.elapsed().as_millis() < 2000, "50ms 超时量级");
+    }
+}
+
+#[cfg(test)]
+mod web_gemini_e2e {
+    use super::*;
+
+    /// 真·端到端：装载 ../dialects/web-gemini.js + 喂 ~/.llm-inspector/samples 实录。
+    /// 任一文件缺失则跳过（开发机测试，非 CI 依赖）。
+    #[test]
+    fn real_sample_roundtrip() {
+        let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dialects/web-gemini.js");
+        if !js.exists() {
+            eprintln!("skip: {}", js.display());
+            return;
+        }
+        let d = match DialectFile::load(&js) {
+            Ok(d) => d,
+            Err(e) => panic!("web-gemini.js 装载失败: {e:#}"),
+        };
+        assert_eq!(d.meta.id, "WebGemini");
+        assert_eq!(d.meta.framing, Framing::Buffer);
+
+        // 热路径
+        assert!(meta_matches(&d.meta, "geminiweb-pa.clients6.google.com", "/v1/processSession", "POST", b""));
+        assert!(!meta_matches(&d.meta, "gemini.google.com", "/_/BardChatUi/x", "POST", b""));
+
+        // 真样本目录里找提问腿 + 回答腿
+        let sdir = std::path::PathBuf::from(
+            std::env::var("HOME").unwrap_or_default(),
+        )
+        .join(".llm-inspector/samples");
+        let files: Vec<_> = std::fs::read_dir(&sdir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.contains("geminiweb-pa"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        if files.is_empty() {
+            eprintln!("skip: 无 geminiweb-pa 样本");
+            return;
+        }
+        let load = |p: &std::path::Path| -> Option<(String, String, String)> {
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+            let req = &v["request"];
+            let body = req["body_text"].as_str().map(String::from).or_else(|| {
+                use base64::Engine;
+                req["body_b64"]
+                    .as_str()
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })?;
+            let resp = v["response"]["body_text"].as_str().map(String::from).or_else(|| {
+                use base64::Engine;
+                v["response"]["body_b64"]
+                    .as_str()
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })?;
+            Some((req["url"].as_str()?.to_string(), body, resp))
+        };
+        let mut saw_prompt = false;
+        let mut saw_text = false;
+        for f in &files {
+            let Some((url, body, resp)) = load(f) else { continue };
+            let Some(mut sess) = d
+                .create_session(&ReqCtx { url: url.clone(), method: "POST".into(), body })
+                .expect("建会话失败")
+            else { continue };
+            let delta = sess.feed(&resp).expect("feed 失败").unwrap_or_default();
+            if delta.get("userPrompt").and_then(|v| v.as_str()).map(|s| s.len()).unwrap_or(0) > 5 {
+                saw_prompt = true;
+                println!("userPrompt: {}", delta["userPrompt"].as_str().unwrap_or(""));
+            }
+            if delta.get("deltaText").and_then(|v| v.as_str()).map(|s| s.len()).unwrap_or(0) > 50 {
+                saw_text = true;
+                println!("deltaText 长度: {}", delta["deltaText"].as_str().unwrap_or("").len());
+            }
+        }
+        assert!(saw_prompt, "至少一个样本应提取出 userPrompt");
+        assert!(saw_text, "至少一个样本应提取出 deltaText");
     }
 }

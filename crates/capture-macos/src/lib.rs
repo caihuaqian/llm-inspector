@@ -72,11 +72,15 @@ impl LisRuntime {
             1024,
             llm_inspector_transport::observe::DEFAULT_BUDGET_BYTES,
         );
+        let dialects = std::sync::Arc::new(llm_inspector_dialect_js::Registry::load_dir(
+            &data_dir.join("dialects"),
+        ));
         llm_inspector_transport::observe::spawn_observer_with_store(
             rx,
             budget_sem,
             Some(&jsonl),
             sqlite,
+            dialects,
         )?;
 
         let ctx = Arc::new(PipelineCtx {

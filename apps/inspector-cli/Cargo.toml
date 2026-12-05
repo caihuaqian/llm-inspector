@@ -21,6 +21,7 @@ llm-inspector-transport.workspace = true
 llm-inspector-capture-spike.workspace = true
 llm-inspector-trace-model.workspace = true
 llm-inspector-trace-store.workspace = true
+llm-inspector-dialect-js.workspace = true
 tokio-stream.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

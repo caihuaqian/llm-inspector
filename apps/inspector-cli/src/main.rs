@@ -122,11 +122,15 @@ async fn run_capture(filter: CaptureFilter, cfg: llm_inspector_trace_store::Stor
         1024,
         llm_inspector_transport::observe::DEFAULT_BUDGET_BYTES,
     );
+    let dialects = std::sync::Arc::new(llm_inspector_dialect_js::Registry::load_dir(
+        &base.join("dialects"),
+    ));
     llm_inspector_transport::observe::spawn_observer_with_store(
         rx,
         budget_sem,
         Some(&jsonl),
         sqlite,
+        dialects,
     )
     .context("启动观测消费线程失败")?;
 

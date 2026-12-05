@@ -823,6 +823,7 @@ dependencies = [
  "hyper-util",
  "llm-inspector-capture-core",
  "llm-inspector-capture-spike",
+ "llm-inspector-dialect-js",
  "llm-inspector-export",
  "llm-inspector-tls-mitm",
  "llm-inspector-trace-model",
@@ -910,6 +911,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "llm-inspector-capture-core",
+ "llm-inspector-dialect-js",
  "llm-inspector-tls-mitm",
  "llm-inspector-trace-store",
  "llm-inspector-transport",
@@ -934,6 +936,7 @@ name = "llm-inspector-dialect-js"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "rquickjs",
  "serde",
  "serde_json",
@@ -1028,6 +1031,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "llm-inspector-capture-core",
+ "llm-inspector-dialect-js",
  "llm-inspector-llm-protocol",
  "llm-inspector-tls-mitm",
  "llm-inspector-trace-model",
