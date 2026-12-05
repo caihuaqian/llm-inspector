@@ -30,7 +30,7 @@ enum FlowPump {
                         } else if errno == EINTR {
                             continue
                         } else {
-                            log.error("[flow \(flowId)] outbound write errno=\(errno)")
+                            log.error("[DEATH-DIAG][flow \(flowId)] outbound write errno=\(errno) written=\(written)")
                             return finish(handle: handle, flow: flow)
                         }
                     }
@@ -57,7 +57,7 @@ enum FlowPump {
             }
             flow.write(chunk) { error in
                 if let error {
-                    log.error("[flow \(flowId)] flow write: \(String(describing: error), privacy: .public)")
+                    log.error("[DEATH-DIAG][flow \(flowId)] flow write: \(String(describing: error), privacy: .public)")
                     h.readabilityHandler = nil
                     _ = try? h.close()
                 }

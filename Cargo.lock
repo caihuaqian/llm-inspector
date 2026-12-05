@@ -910,6 +910,7 @@ name = "llm-inspector-capture-macos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "llm-inspector-capture-core",
  "llm-inspector-dialect-js",
  "llm-inspector-tls-mitm",

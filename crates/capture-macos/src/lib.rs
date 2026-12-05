@@ -18,6 +18,72 @@ use llm_inspector_capture_core::{CapturedConnection, CapturedStream, ConnectionI
 use llm_inspector_transport::entry::{handle_captured, PipelineCtx};
 
 /// 进程内运行时（Swift 持有不透明指针）。
+/// 36 号：把 panic 信息落到 extension.log（系统扩展无 stderr 可见）
+static LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!(
+            "[DEATH-DIAG] Rust panic: {} at {}",
+            info,
+            info.location().map(|l| l.to_string()).unwrap_or_default()
+        );
+        eprintln!("{msg}");
+        if let Some(path) = LOG_PATH.get() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{msg}");
+            }
+        }
+        default(info);
+    }));
+}
+
+/// 36 号：心跳——写时间戳到 extension.log（观察者循环每 30 秒调一次；
+/// 如果 extension.log 里心跳断了，就能精确定位死亡时刻）
+pub fn heartbeat(data_dir: &std::path::Path) {
+    use std::io::Write;
+    let log = data_dir.join("extension.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+        let rss = get_rss_kb();
+        let _ = writeln!(f, "[HEARTBEAT] ts={} rss={}KB", now_secs(), rss);
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "macos")]
+fn get_rss_kb() -> u64 {
+    // mach_task_basic_info 拿 RSS
+    unsafe {
+        let mut info: libc::mach_task_basic_info_data_t = std::mem::zeroed();
+        let mut count = (std::mem::size_of::<libc::mach_task_basic_info_data_t>()
+            / std::mem::size_of::<libc::natural_t>()) as libc::mach_msg_type_number_t;
+        let kr = libc::task_info(
+            libc::mach_task_self(),
+            libc::MACH_TASK_BASIC_INFO,
+            &mut info as *mut _ as libc::task_info_t,
+            &mut count,
+        );
+        if kr == libc::KERN_SUCCESS {
+            info.resident_size / 1024
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn get_rss_kb() -> u64 {
+    0
+}
+
 pub struct LisRuntime {
     rt: tokio::runtime::Runtime,
     ctx: Arc<PipelineCtx>,
@@ -91,6 +157,19 @@ impl LisRuntime {
             ws_connector: None,
         });
 
+        LOG_PATH.get_or_init(|| data_dir.join("extension.log"));
+        install_panic_hook();
+        // 36 号：心跳线程（30 秒一次，RSS + 时间戳——死亡时刻精确定位）
+        {
+            let dir = data_dir.to_path_buf();
+            std::thread::Builder::new()
+                .name("lis-heartbeat".into())
+                .spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    heartbeat(&dir);
+                })
+                .ok();
+        }
         tracing::info!(dir = %data_dir.display(), "LIS 管道已启动（扩展进程内）");
         drop(_guard);
         Ok(LisRuntime {

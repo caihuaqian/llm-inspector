@@ -33,6 +33,23 @@ enum ProviderError: Error {
 }
 
 class TransparentProxyProvider: NETransparentProxyProvider {
+    // 36 号：诊断计数器——死前处理了多少流
+    let flowCounter = AtomicInt(0)
+
+    final class AtomicInt {
+        private let lock = NSLock()
+        private var value = 0
+        init(_ v: Int) { value = v }
+        func load(ordering: MemoryOrder) -> Int {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+        func add(_ n: Int) {
+            lock.lock(); defer { lock.unlock() }
+            value += n
+        }
+        enum MemoryOrder { case relaxed }
+    }
     private var runtime: UnsafeMutableRawPointer?
     private var spec: InterceptConf?
 
@@ -92,7 +109,11 @@ class TransparentProxyProvider: NETransparentProxyProvider {
     }
 
     override func stopProxy(with reason: NEProviderStopReason) async {
-        log.info("stopProxy \(String(describing: reason), privacy: .public)")
+        // 36 号：静默死亡排查——记录完整 reason + 时间戳
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        log.info("[DEATH-DIAG] stopProxy at \(formatter.string(from: Date()), privacy: .public) reason=\(String(describing: reason), privacy: .public) rawValue=\(reason.rawValue) flowsSeen=\(flowCounter.load(ordering: .relaxed))")
+        print("[DEATH-DIAG] stopProxy reason=\(reason.rawValue) at \(formatter.string(from: Date()))")
         if let rt = self.runtime {
             c_lis_stop(rt)
             self.runtime = nil
@@ -119,7 +140,8 @@ class TransparentProxyProvider: NETransparentProxyProvider {
             return false
         }
 
-        log.info("intercept pid=\(processInfo.pid) dst=\(remote.hostname, privacy: .public):\(remote.port, privacy: .public)")
+        flowCounter.add(1)
+        log.info("[DEATH-DIAG] intercept flow#\(flowCounter.load(ordering: .relaxed)) pid=\(processInfo.pid) dst=\(remote.hostname, privacy: .public):\(remote.port, privacy: .public)")
 
         Task {
             do {
