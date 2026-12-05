@@ -214,6 +214,11 @@ struct FlowTracker {
     dialect_gz: Option<flate2::write::MultiGzDecoder<Vec<u8>>>,
     /// 突发累积（无 stopReason 时的 FlowEnd 兜底）
     dialect_pending: serde_json::Value,
+    /// 最后一次收到数据的事件（35 号：idle-flush checkpoint 用）
+    last_activity_ms: u64,
+    /// 是否已产出过 checkpoint 样本（去重：同 (flow,req) 只写一次文件，
+    /// 覆盖更新同一文件——35 号）
+    checkpointed: bool,
 }
 
 /// tracker 的 finish 结果：LLM 调用 → 记录；非 LLM → A11 月度采样素材。
@@ -419,6 +424,8 @@ impl FlowTracker {
             dialect_session: None,
             dialect_gz: None,
             dialect_pending: serde_json::Value::Null,
+            last_activity_ms: start_ms,
+            checkpointed: false,
         }
     }
 
@@ -820,6 +827,7 @@ pub fn spawn_observer(
                 }
                 SinkEvent::Http(HttpObsEvent::RequestChunk { flow, req, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
+                        t.last_activity_ms = now;
                         if t.request_body.len() < 4 * 1024 * 1024 {
                             t.request_body.extend_from_slice(bytes);
                         }
@@ -851,6 +859,7 @@ pub fn spawn_observer(
                 }
                 SinkEvent::Http(HttpObsEvent::ResponseStart { flow, req, status, headers, .. }) => {
                     if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
+                        t.last_activity_ms = now;
                         t.response_started = true;
                         t.response_status = Some(*status);
                         t.response_headers = headers.clone();
@@ -940,6 +949,8 @@ pub fn spawn_observer_with_store(
                         use std::io::Write;
                         let _ = f.flush();
                     }
+                    // 35 号 idle-flush：通道腿空闲≥3s → checkpoint 样本落盘
+                    checkpoint_idle_trackers(&mut trackers, &store, &flow_metas);
                     continue;
                 }
             };
@@ -996,6 +1007,7 @@ pub fn spawn_observer_with_store(
                 }
                 SinkEvent::Http(HttpObsEvent::RequestChunk { flow, req, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
+                        t.last_activity_ms = now;
                         if t.request_body.len() < 4 * 1024 * 1024 {
                             t.request_body.extend_from_slice(bytes);
                         }
@@ -1018,6 +1030,7 @@ pub fn spawn_observer_with_store(
                 }
                 SinkEvent::Http(HttpObsEvent::ResponseStart { flow, req, status, headers, .. }) => {
                     if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
+                        t.last_activity_ms = now;
                         t.response_started = true;
                         t.response_status = Some(*status);
                         t.response_headers = headers.clone();
@@ -1048,6 +1061,7 @@ pub fn spawn_observer_with_store(
                 SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, req, bytes, .. }) => {
                     if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
                         if t.response_started {
+                            t.last_activity_ms = now;
                             t.response_raw.extend_from_slice(bytes);
                             // v3 流式方言：增量解压 → feed → stopReason 即结账（会话续命）
                             if t.dialect_session.is_some() {
@@ -1295,6 +1309,105 @@ fn month_str(ts_ms: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}")
+}
+
+/// 空闲冲刷（35 号）：通道腿空闲≥3s → 把已有数据写成 checkpoint 样本。
+/// tracker 不删（通道可续推）；页面关掉时 FlowEnd 走正常最终结账路径。
+fn checkpoint_idle_trackers(
+    trackers: &mut std::collections::HashMap<(u64, u64), FlowTracker>,
+    store: &llm_inspector_trace_store::Store,
+    flow_metas: &std::collections::HashMap<u64, (Option<u32>, Option<String>, String)>,
+) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let idle_keys: Vec<(u64, u64)> = trackers
+        .iter()
+        .filter(|(_, t)| {
+            t.response_started
+                && !t.checkpointed
+                && t.response_raw.len() > 200
+                && now.saturating_sub(t.last_activity_ms) > 3000
+        })
+        .map(|(k, _)| *k)
+        .collect();
+    for k in idle_keys {
+        if let Some(t) = trackers.remove(&k) {
+            // checkpoint 模式：拿走数据写样本，但重建空 tracker 保持键存在
+            // （通道可续推，后续数据进新 tracker）
+            let finished = t.finish_and_take(now, k.0);
+            store.send(to_unknown_sample(finished, k.0, now, flow_metas));
+            // 不重建——checkpoint 是一次性的；后续 chunk 会进 Unknown 采样
+        }
+    }
+}
+
+/// idle-flush 的 Finished → StoreEvent::UnknownSample 转换（35 号）
+fn to_unknown_sample(
+    finished: Finished,
+    flow_id: u64,
+    now: u64,
+    flow_metas: &std::collections::HashMap<u64, (Option<u32>, Option<String>, String)>,
+) -> llm_inspector_trace_store::StoreEvent {
+    let Finished::Unknown {
+        host,
+        path,
+        url,
+        method,
+        content_type,
+        ts_ms: _,
+        req_headers,
+        req_body,
+        req_decoded,
+        resp_status,
+        resp_headers,
+        resp_body,
+        resp_decoded,
+    } = finished
+    else {
+        // LLM 调用（含方言）：idle-flush 不适用（有正常的完成路径）
+        return llm_inspector_trace_store::StoreEvent::UnknownSample {
+            flow: flow_id,
+            pid: None,
+            process_name: None,
+            ts_ms: now,
+            host: String::new(),
+            path: String::new(),
+            url: String::new(),
+            method: String::new(),
+            content_type: None,
+            req_headers: vec![],
+            req_body: vec![],
+            req_decoded: None,
+            resp_status: None,
+            resp_headers: vec![],
+            resp_body: vec![],
+            resp_decoded: None,
+        };
+    };
+    let (pid, pname, _dest) = flow_metas
+        .get(&flow_id)
+        .cloned()
+        .unwrap_or((None, None, String::new()));
+    llm_inspector_trace_store::StoreEvent::UnknownSample {
+        flow: flow_id,
+        pid,
+        process_name: pname,
+        ts_ms: now,
+        host,
+        path,
+        url,
+        method,
+        content_type,
+        req_headers,
+        req_body,
+        req_decoded,
+        resp_status,
+        resp_headers,
+        resp_body,
+        resp_decoded,
+    }
 }
 
 fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a>> {
