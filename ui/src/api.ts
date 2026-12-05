@@ -1,4 +1,4 @@
-import type { CallRow, CallDetail, ProviderSummary } from './types'
+import type { CallRow, CallDetail, ProviderSummary, RangeStats } from './types'
 
 /** 读面后端（inspector serve）。绝对地址：vite dev 与 Tauri 产物同源适用。 */
 const API = 'http://127.0.0.1:8642'
@@ -37,4 +37,11 @@ export function subscribeCalls(onCall: (c: CallRow) => void, onState?: (up: bool
   es.onopen = () => onState?.(true)
   es.onerror = () => onState?.(false)
   return () => es.close()
+}
+
+/** 44 号：范围统计（bucket × [fromMs, toMs) 半开，北京时间）。 */
+export async function fetchStats(bucket: string, fromMs: number, toMs: number, signal?: AbortSignal): Promise<RangeStats> {
+  const r = await fetch(`${API}/api/stats?bucket=${bucket}&from_ms=${fromMs}&to_ms=${toMs}`, { signal })
+  if (!r.ok) throw new Error(`stats: ${r.status}`)
+  return r.json()
 }

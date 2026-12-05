@@ -33,3 +33,13 @@ export interface ProviderSummary {
   cache_read: number
   avg_duration_ms: number
 }
+
+/** 44 号：统一范围统计。 */
+export interface RangeStats {
+  bucket: string
+  from_ms: number
+  to_ms: number
+  timezone: string
+  totals: { calls: number; input_tokens: number; output_tokens: number; cache_read: number }
+  rows: { bucket: string; provider: string; calls: number; input_tokens: number; output_tokens: number; cache_read: number }[]
+}

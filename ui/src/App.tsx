@@ -19,7 +19,23 @@ export default function App() {
   const [refreshKey, setRefreshKey] = useState(0)
   const [error, setError] = useState('')
   const [live, setLive] = useState(false)
-  const [view, setView] = useState<WorkspaceView>('calls')
+  // 44 号 §五.五：#calls/#stats 直达 + 切换同步 + 前进/后退导航
+  const viewFromHash = (): WorkspaceView =>
+    window.location.hash === '#stats' ? 'dash' : 'calls' // 未知 hash 归一化为默认
+  const [view, setView] = useState<WorkspaceView>(viewFromHash)
+  useEffect(() => {
+    const onHash = () => setView(viewFromHash())
+    window.addEventListener('hashchange', onHash)
+    if (window.location.hash !== (viewFromHash() === 'dash' ? '#stats' : '#calls')) {
+      window.location.hash = viewFromHash() === 'dash' ? '#stats' : '#calls' // 首次归一化
+    }
+    return () => window.removeEventListener('hashchange', onHash)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  const changeView = (v: WorkspaceView) => {
+    setView(v)
+    window.location.hash = v === 'dash' ? '#stats' : '#calls'
+  }
   const [onlyLlm, setOnlyLlm] = useState(true)
   const [query, setQuery] = useState('')
   const [provider, setProvider] = useState('all')
@@ -120,7 +136,7 @@ export default function App() {
 
   return (
     <div className="app">
-      <Sidebar view={view} onChange={setView} />
+      <Sidebar view={view} onChange={changeView} />
       <div className="workspace">
         <header className="workspace-topbar">
           <div className="breadcrumb"><span>工作空间</span><span className="breadcrumb-divider">/</span><strong>{view === 'calls' ? '调用记录' : '用量统计'}</strong></div>

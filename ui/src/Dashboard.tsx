@@ -1,6 +1,9 @@
 import { useEffect, useId, useMemo, useState } from 'react'
-import { Alert, Segmented, Empty, Spin } from 'antd'
+import { Alert, Segmented, Empty, Spin, DatePicker, Button } from 'antd'
+import dayjs from 'dayjs'
 import { providerInfo } from './display'
+import { fetchStats } from './api'
+import type { RangeStats } from './types'
 
 /**
  * 统计 dashboard：时间桶 × provider 聚合（/api/stats）。
@@ -13,6 +16,7 @@ export interface StatsRow {
   calls: number
   input_tokens: number
   output_tokens: number
+  cache_read: number
 }
 
 /** 颜色跟随实体（固定槽位，多出的折进 Other） */
@@ -37,6 +41,7 @@ interface Bucket {
   calls: number
   inTok: number
   outTok: number
+  cacheTok: number
 }
 
 function toBuckets(rows: StatsRow[]): Bucket[] {
@@ -45,13 +50,54 @@ function toBuckets(rows: StatsRow[]): Bucket[] {
     let b = map.get(r.bucket)
     if (!b) {
       const label = r.bucket.length > 10 ? r.bucket.slice(5) : r.bucket
-      b = { key: r.bucket, label, byProvider: new Map(), calls: 0, inTok: 0, outTok: 0 }
+      b = { key: r.bucket, label, byProvider: new Map(), calls: 0, inTok: 0, outTok: 0, cacheTok: 0 }
       map.set(r.bucket, b)
     }
     b.byProvider.set(r.provider, { calls: r.calls, inTok: r.input_tokens, outTok: r.output_tokens })
     b.calls += r.calls; b.inTok += r.input_tokens; b.outTok += r.output_tokens
+    b.cacheTok += r.cache_read
   }
-  return [...map.values()]
+  return [...map.values()].sort((a, b) => a.key.localeCompare(b.key))
+}
+
+/** 44 号：北京时间 civil（UTC+8 无夏令时，纯整数运算）。 */
+function civilCN(ms: number): { y: number; m: number; d: number } {
+  const local = ms + 8 * 3600 * 1000
+  const days = Math.floor(local / 86_400_000)
+  const z = days + 719_468
+  const era = Math.floor(z / 146_097)
+  const doe = z - era * 146_097
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36_524) - Math.floor(doe / 146_096)) / 365)
+  const y0 = yoe + era * 400
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100))
+  const mp = Math.floor((5 * doy + 2) / 153)
+  const d = doy - Math.floor((153 * mp + 2) / 5) + 1
+  const m = mp < 10 ? mp + 3 : mp - 9
+  return { y: m <= 2 ? y0 + 1 : y0, m, d }
+}
+function daysFromCivil(y: number, m: number, d: number): number {
+  const yy = m <= 2 ? y - 1 : y
+  const era = Math.floor(yy / 400)
+  const yoe = yy - era * 400
+  const mp = m > 2 ? m - 3 : m + 9
+  const doy = Math.floor((153 * mp + 2) / 5) + d - 1
+  return era * 146_097 + yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy - 719_468
+}
+/** 北京时间当日 0 点（ms） */
+const dayStartCN = (y: number, m: number, d: number) => daysFromCivil(y, m, d) * 86_400_000 - 8 * 3600 * 1000
+
+type Gran = 'hour' | 'day' | 'week' | 'month'
+/** 44 号 §二：粒度决定范围控件（hour=选某天、day=选某月、week/month=选某年） */
+function defaultRange(g: Gran, anchorDay: { y: number; m: number; d: number }): [number, number] {
+  if (g === 'hour') {
+    const s = dayStartCN(anchorDay.y, anchorDay.m, anchorDay.d)
+    return [s, s + 86_400_000]
+  }
+  if (g === 'day') {
+    const [ny, nm] = anchorDay.m === 12 ? [anchorDay.y + 1, 1] : [anchorDay.y, anchorDay.m + 1]
+    return [dayStartCN(anchorDay.y, anchorDay.m, 1), dayStartCN(ny, nm, 1)]
+  }
+  return [dayStartCN(anchorDay.y, 1, 1), dayStartCN(anchorDay.y + 1, 1, 1)]
 }
 
 function providerColor(p: string): string {
@@ -151,58 +197,82 @@ function StackedBars({
 }
 
 export function Dashboard({ refreshKey = 0 }: { refreshKey?: number }) {
-  const [bucket, setBucket] = useState<'hour' | 'day' | 'week' | 'month'>('hour')
-  const [rows, setRows] = useState<StatsRow[]>([])
+  const [gran, setGran] = useState<Gran>('hour')
+  const today = civilCN(Date.now())
+  const [anchor, setAnchor] = useState(today) // 所选日（hour）/月由日推导/年
+  const [range, setRange] = useState<[number, number]>(() => defaultRange('hour', today))
+  const [data, setData] = useState<RangeStats | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(false)
 
   useEffect(() => {
     const controller = new AbortController()
-    setLoading(true)
-    setError(false)
-    fetch(`http://127.0.0.1:8642/api/stats?bucket=${bucket}`, { signal: controller.signal })
-      .then((response) => { if (!response.ok) throw new Error('stats'); return response.json() })
-      .then(setRows)
-      .catch(() => { if (!controller.signal.aborted) setError(true) })
+    setLoading(true); setError(false)
+    fetchStats(gran, range[0], range[1], controller.signal)
+      .then(setData)
+      .catch(() => { if (!controller.signal.aborted) { setError(true); setData(null) } })
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
-  }, [bucket, refreshKey])
+  }, [gran, range, refreshKey])
 
-  const buckets = useMemo(() => toBuckets(rows), [rows])
+  const switchGran = (g: Gran) => {
+    setGran(g)
+    setRange(defaultRange(g, anchor)) // 切粒度按默认范围初始化（44 号 §二）
+  }
+  const gotoDay = (y: number, m: number, d: number) => {
+    const a = { y, m, d }
+    setAnchor(a); setRange(defaultRange(gran, a))
+  }
+  const fmtRange = (ms: number) => {
+    const c = civilCN(ms)
+    return `${c.y}-${String(c.m).padStart(2, '0')}-${String(c.d).padStart(2, '0')}`
+  }
+
+  const buckets = useMemo(() => toBuckets(data?.rows ?? []), [data])
+  const t = data?.totals
+  const empty = !loading && !error && buckets.length === 0
 
   return (
     <div className="dash">
       <div className="dash-bar">
-        <div><h2>调用与用量趋势</h2><p>按时间汇总，查看不同协议的使用情况</p></div>
-        <Segmented value={bucket} onChange={(v) => setBucket(v as typeof bucket)}
+        <div><h2>用量统计</h2><p>粒度与范围独立选择；四张卡片与图表使用同一范围</p></div>
+        <Segmented value={gran} onChange={(v) => switchGran(v as Gran)}
           options={[
             { label: '小时', value: 'hour' }, { label: '天', value: 'day' },
             { label: '周', value: 'week' }, { label: '月', value: 'month' },
           ]} />
       </div>
-      {loading ? <div className="dash-empty center"><Spin /></div> : error ? <Alert type="warning" showIcon title="统计数据读取失败，请刷新重试。" /> : buckets.length === 0 ? (
-        <div className="dash-empty"><Empty description="这个时间粒度下暂无统计记录" /></div>
-      ) : (
+      <div className="dash-controls">
+        <DatePicker
+          value={anchor ? dayjs(`${anchor.y}-${String(anchor.m).padStart(2, '0')}-${String(anchor.d).padStart(2, '0')}`) : null}
+          onChange={(d) => { if (d) gotoDay(d.year(), d.month() + 1, d.date()) }}
+          disabledDate={(cur) => cur.isAfter(dayjs(), 'day')}
+        />
+        <Button size="small" onClick={() => gotoDay(today.y, today.m, today.d)}>今天</Button>
+        <span className="dash-range mono">
+          范围：{fmtRange(range[0])} 至 {fmtRange(range[1])} · 北京时间（{gran === 'hour' ? '当日逐小时' : gran === 'day' ? '当月逐日' : gran === 'week' ? '当年逐周' : '当年逐月'}）
+        </span>
+      </div>
+      <div className="dash-cards">
+        {([['LLM 调用', t?.calls ?? 0], ['输入用量', t?.input_tokens ?? 0],
+           ['输出用量', t?.output_tokens ?? 0], ['缓存读取', t?.cache_read ?? 0]] as const)
+          .map(([label, v]) => (
+            <div key={label} className="dash-card"><span>{label}</span><strong className="mono">{fmtTok(Number(v))}</strong></div>
+          ))}
+      </div>
+      {loading ? <div className="dash-empty center"><Spin /></div>
+        : error ? <Alert type="warning" showIcon title="统计数据读取失败，请刷新重试。" />
+        : empty ? <div className="dash-empty"><Empty description="所选范围暂无统计记录" /></div> : (
         <div className="dash-grid">
-          <StackedBars
-            buckets={buckets}
-            title="调用次数"
-            valueFmt={(n) => String(Math.round(n))}
-            seriesOf={(b) =>
-              [...b.byProvider.entries()].map(([p, v]) => ({
-                name: providerInfo(p).protocol, value: v.calls, color: providerColor(p),
-              }))
-            }
-          />
-          <StackedBars
-            buckets={buckets}
-            title="Tokens（输入 / 输出）"
-            valueFmt={fmtTok}
+          <StackedBars buckets={buckets} title="调用次数" valueFmt={(n) => String(Math.round(n))}
+            seriesOf={(b) => [...b.byProvider.entries()].map(([p, v]) => ({
+              name: providerInfo(p).protocol, value: v.calls, color: providerColor(p) }))} />
+          <StackedBars buckets={buckets} title="Tokens（输入 / 输出 / 缓存读取）" valueFmt={fmtTok}
             seriesOf={(b) => [
               { name: '输入', value: b.inTok, color: '#1d45a8' },
               { name: '输出', value: b.outTok, color: '#0398d5' },
-            ]}
-          />
+              { name: '缓存读取', value: b.cacheTok, color: '#277a60' },
+            ]} />
         </div>
       )}
     </div>
