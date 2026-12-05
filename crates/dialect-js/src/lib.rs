@@ -16,6 +16,8 @@ use anyhow::{Context as _, Result};
 use rquickjs::{Context, Function, Module, Persistent, Runtime, Value};
 
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
+
+pub mod v4;
 const CALL_TIMEOUT_MS: i64 = 50;
 
 /// 方言元数据（从 .js 的 `export const meta` 读入；热路径在 Rust 匹配）
@@ -32,6 +34,13 @@ pub struct DialectMeta {
     /// 多个 match 规则（任一命中即方言命中）
     #[serde(default)]
     pub r#match: Vec<MatchSpec>,
+    /// v4：宿主路由键声明（"query:gsessionid" = 从请求 URL query 提取；
+    /// "flow" = 每条连接一个会话；缺省 = flow）
+    #[serde(default)]
+    pub conversation_key: Option<String>,
+    /// v4：source 锚定（网页方言 = 站点域名；缺省 = 宿主从进程派生）
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Deserialize)]
@@ -57,7 +66,7 @@ pub struct MatchSpec {
 }
 
 /// Rust 侧热路径匹配（零 JS 开销）
-fn meta_matches(m: &DialectMeta, host: &str, path: &str, method: &str, body_head: &[u8]) -> bool {
+pub fn meta_matches(m: &DialectMeta, host: &str, path: &str, method: &str, body_head: &[u8]) -> bool {
     m.r#match.iter().any(|spec| {
         spec.hosts.iter().any(|h| h == host)
             && path.starts_with(&spec.path_prefix)

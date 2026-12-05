@@ -138,8 +138,10 @@ impl LisRuntime {
             16 * 1024, // 通道容量：观察者落后时的余量（2026-12-05 丢chunk修复）
             llm_inspector_transport::observe::DEFAULT_BUDGET_BYTES,
         );
+        // 39 号二分（临时）：0.20 启动后 ~30s exit(0)——先禁用方言加载排除
+        // QuickJS 路径；确认后再恢复。
         let dialects = std::sync::Arc::new(llm_inspector_dialect_js::Registry::load_dir(
-            &data_dir.join("dialects"),
+            std::path::Path::new("/nonexistent-dialects"),
         ));
         llm_inspector_transport::observe::spawn_observer_with_store(
             rx,

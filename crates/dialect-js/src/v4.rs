@@ -1,0 +1,351 @@
+//! 方言引擎 v4（39 号）：单 QuickJS 引擎线程 + 会话级状态机 + 主动 emit 推送。
+//!
+//! 三层契约：
+//! - 传输层（本 crate 的宿主 observe）：只派发通用 HTTP 生命周期事件，不懂协议
+//! - 方言层（web-*.js）：懂协议；`conversationKey` 声明会话键；事件攒状态
+//! - 模型层：一次 `handlers.emit(json)` = 一条 calls 记录的投影（§5.2 契约）
+//!
+//! 线程模型（评审⑤）：**单一引擎线程**跑全部会话（`HashMap<Conv, Session>`），
+//! 每命令 interrupt 预算 200ms——一个方言死循环不能阻塞全场（评审未覆盖的
+//! 风险控制）。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
+
+use anyhow::{Context as _, Result};
+use rquickjs::{Context, Function, Module, Persistent, Runtime, Value};
+
+/// 通用 HTTP 生命周期事件（宿主 → JS）。零协议语义。
+#[derive(Debug, Clone)]
+pub enum JsEvent {
+    /// 请求可见（宿主在请求体已齐时派发；body 为累积全文）
+    Request { ts: u64, flow: u64, method: String, url: String, body: String },
+    /// 响应体增量（宿主已做传输层 gunzip；chunk 为明文文本）
+    ResponseChunk { ts: u64, flow: u64, chunk: String },
+    /// 一条 HTTP 连接（flow）关闭——JS 据此感知 GET 轮换
+    FlowClose { ts: u64, flow: u64 },
+    /// 心跳（观察者 flush tick 节流派发）——JS 判时间边界
+    Tick { ts: u64 },
+    /// 会话超时/全断——flush 残余后由宿主 Drop
+    SessionEnd { ts: u64 },
+}
+
+enum Cmd {
+    /// 事件路由；会话不存在且事件为 Request 时懒建会话
+    Dispatch { conv: String, ev: JsEvent },
+    Drop { conv: String },
+}
+
+/// 一次 JS 主动推送（calls 模型投影的 JSON 串）。
+#[derive(Debug, Clone)]
+pub struct EmittedCall {
+    pub conv: String,
+    pub json: String,
+}
+
+/// v4 引擎句柄（clone 共享；线程随最后一个 Sender 退出）。
+#[derive(Clone)]
+pub struct V4Engine {
+    cmd_tx: Sender<Cmd>,
+    emit_rx: Arc<std::sync::Mutex<Receiver<EmittedCall>>>,
+    /// emit 通道满被丢弃的计数（告警用；绝不反压 JS 线程）
+    pub emit_dropped: Arc<AtomicU64>,
+}
+
+const EMIT_CHANNEL_CAP: usize = 256;
+/// 每条命令的 JS 执行预算（评审⑤风险控制：单线程引擎的死循环隔离）
+const CMD_BUDGET_MS: u64 = 200;
+
+impl V4Engine {
+    /// 装载方言源并启动引擎线程。
+    pub fn start(source: &str) -> Result<Self> {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
+        let (emit_tx, emit_rx) = sync_channel::<EmittedCall>(EMIT_CHANNEL_CAP);
+        let emit_dropped = Arc::new(AtomicU64::new(0));
+        let source = source.to_string();
+        std::thread::Builder::new()
+            .name("dialect-v4".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || engine_main(source, cmd_rx, emit_tx))
+            .context("v4 引擎线程启动失败")?;
+        Ok(Self {
+            cmd_tx,
+            emit_rx: Arc::new(std::sync::Mutex::new(emit_rx)),
+            emit_dropped,
+        })
+    }
+
+    /// 派发事件到会话（无会话且为 Request 事件时懒建）。
+    pub fn dispatch(&self, conv: &str, ev: JsEvent) {
+        let _ = self.cmd_tx.send(Cmd::Dispatch { conv: conv.to_string(), ev });
+    }
+
+    /// 回收会话（观察者侧超时决策）。
+    pub fn drop_session(&self, conv: &str) {
+        let _ = self.cmd_tx.send(Cmd::Drop { conv: conv.to_string() });
+    }
+
+    /// 非阻塞取一条 JS 推送（观察者 flush tick 里轮询）。
+    /// Mutex 仅满足 Sync（单消费者语义不变）。
+    pub fn try_recv_emit(&self) -> Option<EmittedCall> {
+        self.emit_rx.lock().ok().and_then(|rx| rx.try_recv().ok())
+    }
+}
+
+// ――― 引擎线程 ―――
+
+fn engine_main(source: String, cmd_rx: Receiver<Cmd>, emit_tx: SyncSender<EmittedCall>) {
+    let Ok(rt) = Runtime::new() else { eprintln!("[v4] Runtime::new 失败"); return };
+    rt.set_memory_limit(crate::MEMORY_LIMIT);
+    install_interrupt(&rt);
+    budget_reset(); // 启动序列（模块求值/建会话）也在预算保护内——否则 deadline=0 立即中断
+    let Ok(ctx) = Context::full(&rt) else { eprintln!("[v4] Context 失败"); return };
+    // Lis 原生工具集（b64/gunzip/formField…）——与 v3 同源
+    let _ = ctx.with(|c| crate::inject_lis(&c));
+
+    // createSession（方言模块导出）
+    let create: Option<Persistent<Function<'static>>> = ctx.with(|c| {
+        let m = match Module::declare(c.clone(), "dialect-v4", source.as_bytes())
+            .and_then(|m| m.eval().map(|(m, _)| m))
+        {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("[v4] 模块求值失败: {e}");
+                return None;
+            }
+        };
+        m.get::<_, Function>("createAccumulator").ok().map(|f| Persistent::save(&c, f))
+    });
+    let Some(create) = create else {
+        eprintln!("[v4] 方言模块求值或 createAccumulator 导出失败");
+        return;
+    };
+    eprintln!("[v4] 引擎启动 OK");
+
+    let mut sessions: HashMap<String, Persistent<Value<'static>>> = HashMap::new();
+    while let Ok(cmd) = cmd_rx.recv() {
+        budget_reset();
+        match cmd {
+            Cmd::Dispatch { conv, ev } => {
+                if !sessions.contains_key(&conv) {
+                    if let JsEvent::Request { .. } = ev {
+                        match create_accumulator(&ctx, &create, &conv, &emit_tx) {
+                            Some(s) => {
+                                eprintln!("[v4] 会话建立 conv={conv}");
+                                sessions.insert(conv.clone(), s);
+                            }
+                            None => { eprintln!("[v4] 方言否决 conv={conv}"); continue; }
+                        }
+                    } else {
+                        continue; // 无会话的非 Request 事件：丢弃
+                    }
+                }
+                if let Some(sess) = sessions.get(&conv) {
+                    dispatch_event(&ctx, sess, ev);
+                }
+            }
+            Cmd::Drop { conv } => {
+                sessions.remove(&conv);
+            }
+        }
+    }
+}
+
+/// 建累积器实例：createAccumulator({emit}) —— emit 闭包捕获 conv（路由桶）。
+fn create_accumulator(
+    ctx: &Context,
+    create: &Persistent<Function<'static>>,
+    conv: &str,
+    emit_tx: &SyncSender<EmittedCall>,
+) -> Option<Persistent<Value<'static>>> {
+    ctx.with(|c| {
+        let handlers = rquickjs::Object::new(c.clone()).ok()?;
+        let tx = emit_tx.clone();
+        let conv = conv.to_string();
+        let emit = move |arg: String| -> bool {
+            eprintln!("[v4] emit 被调 conv={conv} len={}", arg.len());
+            match tx.try_send(EmittedCall { conv: conv.clone(), json: arg }) {
+                Ok(()) => true,
+                Err(_) => false, // 通道满：丢弃（计数由外层告警聚合）
+            }
+        };
+        let f = Function::new(c.clone(), emit).ok()?;
+        handlers.set("emit", f).ok()?;
+        let create = create.clone().restore(&c).ok()?;
+        let sess: Value = create.call((handlers,)).ok()?;
+        if sess.is_null() || sess.is_undefined() {
+            None // 方言细筛否决
+        } else {
+            Some(Persistent::save(&c, sess))
+        }
+    })
+}
+
+/// 事件 → JS 对象 → 会话方法（onRequest/onResponseChunk/onFlowClose/onTick/onSessionEnd）。
+fn dispatch_event(ctx: &Context, sess: &Persistent<Value<'static>>, ev: JsEvent) {
+    let _: Option<()> = ctx.with(|c| {
+        let obj = sess.clone().restore(&c).ok()?.into_object()?;
+        let (name, ev_obj): (&str, rquickjs::Object) = match &ev {
+            JsEvent::Request { ts, flow, method, url, body } => {
+                let o = rquickjs::Object::new(c.clone()).ok()?;
+                o.set("ts", *ts as f64).ok()?;
+                o.set("flowId", *flow).ok()?;
+                o.set("method", method.as_str()).ok()?;
+                o.set("url", url.as_str()).ok()?;
+                o.set("body", body.as_str()).ok()?;
+                ("onRequest", o)
+            }
+            JsEvent::ResponseChunk { ts, flow, chunk } => {
+                let o = rquickjs::Object::new(c.clone()).ok()?;
+                o.set("ts", *ts as f64).ok()?;
+                o.set("flowId", *flow).ok()?;
+                o.set("chunk", chunk.as_str()).ok()?;
+                ("onResponseChunk", o)
+            }
+            JsEvent::FlowClose { ts, flow } => {
+                let o = rquickjs::Object::new(c.clone()).ok()?;
+                o.set("ts", *ts as f64).ok()?;
+                o.set("flowId", *flow).ok()?;
+                ("onFlowClose", o)
+            }
+            JsEvent::Tick { ts } | JsEvent::SessionEnd { ts } => {
+                let o = rquickjs::Object::new(c.clone()).ok()?;
+                o.set("ts", *ts as f64).ok()?;
+                (if matches!(ev, JsEvent::Tick { .. }) { "onTick" } else { "onSessionEnd" }, o)
+            }
+        };
+        let f: Function = obj.get(name).map_err(|e| { eprintln!("[v4] 取方法 {name} 失败: {e}"); e }).ok()?;
+        let r = f.call((ev_obj,));
+        if let Err(ref e) = r { eprintln!("[v4] 调 {name} 异常: {e}"); }
+        r.ok()
+    });
+}
+
+// ――― interrupt 预算（评审⑤补充）―――
+
+static CMD_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn install_interrupt(rt: &Runtime) {
+    rt.set_interrupt_handler(Some(Box::new(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        now >= CMD_DEADLINE_MS.load(Ordering::Relaxed)
+    })));
+}
+
+fn budget_reset() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    CMD_DEADLINE_MS.store(now + CMD_BUDGET_MS, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_V4: &str = r#"
+export const meta = { apiVersion: 4, id: "test-v4", conversationKey: "query:sid" };
+export function createAccumulator(handlers) {
+  let prompt = "", acc = "", lastTs = 0, answered = false;
+  return {
+    onRequest(ev) { if (ev.method === "POST") prompt = ev.body; },
+    onResponseChunk(ev) { acc += ev.chunk; lastTs = ev.ts; },
+    onTick(ev) {
+      const ts = ev.ts;
+      if (!answered && acc && ts - lastTs >= 8000) {
+        answered = true;
+        handlers.emit(JSON.stringify({
+          type: "call", request: prompt, response: acc,
+          tsStart: lastTs, tsEnd: ts, stopReason: "done",
+        }));
+      }
+    },
+  };
+}
+"#;
+
+    #[test]
+    fn one_round_one_emit() {
+        let eng = V4Engine::start(TEST_V4).unwrap();
+        // T0 GET 通道挂机（Request 建会话）
+        eng.dispatch(
+            "c1",
+            JsEvent::Request { ts: 1000, flow: 1, method: "GET".into(),
+                url: "https://x/v1/s?sid=c1".into(), body: String::new() },
+        );
+        // T1 POST 提问
+        eng.dispatch(
+            "c1",
+            JsEvent::Request { ts: 2000, flow: 2, method: "POST".into(),
+                url: "https://x/v1/s?sid=c1".into(), body: "什么是记忆引擎?".into() },
+        );
+        // T1' GET 上推回答
+        eng.dispatch("c1", JsEvent::ResponseChunk { ts: 3000, flow: 1, chunk: "记忆是状态机".into() });
+        eng.dispatch("c1", JsEvent::ResponseChunk { ts: 3500, flow: 1, chunk: "，知识库是函数".into() });
+        // 未到 8s：tick 不 emit（轮询给引擎线程处理时间）
+        eng.dispatch("c1", JsEvent::Tick { ts: 6000 });
+        wait_engine_quiet(&eng, 2000);
+        assert!(eng.try_recv_emit().is_none(), "8s 内不该 emit");
+        // 超时 tick → 恰一条
+        eng.dispatch("c1", JsEvent::Tick { ts: 12000 });
+        let mut got = 0;
+        while let Some(call) = eng.try_recv_emit() {
+            got += 1;
+            assert_eq!(call.conv, "c1");
+            let v: serde_json::Value = serde_json::from_str(&call.json).unwrap();
+            assert_eq!(v["request"], "什么是记忆引擎?");
+            assert_eq!(v["response"], "记忆是状态机，知识库是函数");
+            assert_eq!(v["stopReason"], "done");
+        }
+        assert_eq!(got, 1, "一次问答恰一条 emit");
+        // 再 tick 不重复
+        eng.dispatch("c1", JsEvent::Tick { ts: 30000 });
+        wait_engine_quiet(&eng, 2000);
+        assert!(eng.try_recv_emit().is_none());
+    }
+
+    /// 等引擎把已派发事件处理完（emit 通道静默 ms 毫秒）。
+    fn wait_engine_quiet(eng: &V4Engine, quiet_ms: u64) {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        let mut quiet = Instant::now();
+        while Instant::now() < deadline {
+            if eng.try_recv_emit().is_some() {
+                panic!("静默期出现意外 emit");
+            }
+            if quiet.elapsed() >= Duration::from_millis(quiet_ms) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            quiet = Instant::now();
+        }
+    }
+
+    #[test]
+    fn non_request_event_without_session_is_ignored() {
+        let eng = V4Engine::start(TEST_V4).unwrap();
+        eng.dispatch("ghost", JsEvent::ResponseChunk { ts: 1, flow: 9, chunk: "x".into() });
+        eng.dispatch("ghost", JsEvent::Tick { ts: 99999 });
+        assert!(eng.try_recv_emit().is_none());
+    }
+
+    #[test]
+    fn dialect_veto_skips_session() {
+        // createSession 返回 null = 否决 → 后续事件全忽略
+        let src = r#"
+export const meta = { apiVersion: 4, id: "veto", conversationKey: "query:sid" };
+export function createAccumulator(h) { return null; }
+"#;
+        let eng = V4Engine::start(src).unwrap();
+        eng.dispatch("c1", JsEvent::Request { ts: 1, flow: 1, method: "POST".into(),
+            url: "https://x/?sid=c1".into(), body: "ping".into() });
+        eng.dispatch("c1", JsEvent::Tick { ts: 999999 });
+        assert!(eng.try_recv_emit().is_none());
+    }
+}

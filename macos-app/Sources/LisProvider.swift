@@ -112,7 +112,7 @@ class TransparentProxyProvider: NETransparentProxyProvider {
         // 36 号：静默死亡排查——记录完整 reason + 时间戳
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
-        log.info("[DEATH-DIAG] stopProxy at \(formatter.string(from: Date()), privacy: .public) reason=\(String(describing: reason), privacy: .public) rawValue=\(reason.rawValue) flowsSeen=\(flowCounter.load(ordering: .relaxed))")
+        log.info("[DEATH-DIAG] stopProxy at \(formatter.string(from: Date()), privacy: .public) reason=\(String(describing: reason), privacy: .public) rawValue=\(reason.rawValue) flowsSeen=\(self.flowCounter.load(ordering: .relaxed))")
         print("[DEATH-DIAG] stopProxy reason=\(reason.rawValue) at \(formatter.string(from: Date()))")
         if let rt = self.runtime {
             c_lis_stop(rt)
@@ -141,7 +141,7 @@ class TransparentProxyProvider: NETransparentProxyProvider {
         }
 
         flowCounter.add(1)
-        log.info("[DEATH-DIAG] intercept flow#\(flowCounter.load(ordering: .relaxed)) pid=\(processInfo.pid) dst=\(remote.hostname, privacy: .public):\(remote.port, privacy: .public)")
+        log.info("[DEATH-DIAG] intercept flow#\(self.flowCounter.load(ordering: .relaxed)) pid=\(processInfo.pid) dst=\(remote.hostname, privacy: .public):\(remote.port, privacy: .public)")
 
         Task {
             do {

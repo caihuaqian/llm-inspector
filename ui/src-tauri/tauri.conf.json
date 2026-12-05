@@ -26,6 +26,6 @@
   "bundle": {
     "active": true,
     "targets": ["app"],
-    "icon": ["icons/app-icon.png"]
+    "icon": ["icons/app-icon.png", "icons/AppIcon.icns"]
   }
 }

@@ -41,6 +41,8 @@ mkdir -p "$RM/Contents/MacOS" "$REXT/Contents/MacOS"
 cp "$OUT/LLM-Inspector" "$RM/Contents/MacOS/"
 cp "$OUT/network-extension" "$REXT/Contents/MacOS/"
 cp macos-app/Resources/AppInfo.plist "$RM/Contents/Info.plist"
+mkdir -p "$RM/Contents/Resources"
+cp ui/src-tauri/icons/AppIcon.icns "$RM/Contents/Resources/AppIcon.icns"
 cp macos-app/Resources/ExtensionInfo.plist "$REXT/Contents/Info.plist"
 
 # 签名：默认 ad-hoc（本地编译验证）；正式用 SIGN_IDENTITY="Developer ID Application: ..." 传入

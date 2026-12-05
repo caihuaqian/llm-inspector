@@ -11,13 +11,44 @@ fn load_sample(path: &std::path::Path) -> Option<(String, String, String)> {
             .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
             .map(|b| String::from_utf8_lossy(&b).into_owned())
     })?;
-    let resp = v["response"]["body_text"].as_str().map(String::from).or_else(|| {
+    // 响应：gzip 头存在 → 必走 body_b64 解压路径（body_text 是 lossy 乱码，不可信）；
+    // 否则 body_text 优先、body_b64 兜底
+    let is_gzip = v["response"]["headers"]
+        .as_array()
+        .map(|hs| {
+            hs.iter().any(|h| {
+                h[0].as_str().unwrap_or("").eq_ignore_ascii_case("content-encoding")
+                    && h[1].as_str().unwrap_or("").contains("gzip")
+            })
+        })
+        .unwrap_or(false);
+    let resp = if is_gzip {
         use base64::Engine;
         v["response"]["body_b64"].as_str()
             .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-    })?;
+            .map(|bytes| gunzip_lossy(&bytes))?
+    } else {
+        v["response"]["body_text"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                use base64::Engine;
+                v["response"]["body_b64"].as_str()
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })?
+    };
     Some((req["url"].as_str()?.to_string(), body, resp))
+}
+
+/// gzip 部分流容错解压（流未闭合时解到断点为止——长轮询快照常态）。
+fn gunzip_lossy(bytes: &[u8]) -> String {
+    use std::io::Read;
+    let mut d = flate2::read::MultiGzDecoder::new(bytes);
+    let mut out = Vec::new();
+    let _ = d.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[test]
@@ -92,4 +123,35 @@ fn replay_all_gemini_samples() {
     println!("回放 {total} 样本: prompts={prompts} texts={texts}");
     assert!(prompts >= 1, "至少一个提问腿提取出 userPrompt");
     assert!(texts >= 1, "至少一个通道腿提取出 deltaText");
+}
+
+/// 单样本调试：437KB GET 长轮询快照 → 逐段 feed → 打印每段 delta
+#[test]
+fn debug_get_stream_sample() {
+    let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dialects/web-gemini.js");
+    let f = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+        .join(".llm-inspector/samples/1796459997261-31-geminiweb-pa.clients6.google.com-96d46a68.json");
+    if !f.exists() { eprintln!("skip"); return; }
+    let Some((url, body, resp)) = load_sample(&f) else { eprintln!("load 失败"); return; };
+    eprintln!("resp 长度 {} 头 80 字节: {:?}", resp.len(), &resp.as_bytes()[..80.min(resp.len())]);
+    let d = DialectFile::load(&js).expect("方言装载");
+    let Some(mut sess) = d.create_session(&ReqCtx { url, method: "GET".into(), body }).expect("建会话") else {
+        eprintln!("细筛否决"); return; };
+    let n = 8;
+    let step = resp.len().max(1) / n;
+    for i in 0..n {
+        let s = i * step;
+        let e = ((i + 1) * step).min(resp.len());
+        let dl = sess.feed(&resp[s..e]).expect("feed");
+        if let Some(dl) = dl {
+            eprintln!("feed#{i} → deltaText 长度 {} stop={:?}", 
+                dl.get("deltaText").and_then(|v| v.as_str()).map(|s| s.chars().count()).unwrap_or(0),
+                dl.get("stopReason"));
+        }
+    }
+    if let Some(dl) = sess.finish().expect("finish") {
+        eprintln!("finish → deltaText {} 字符 stop={:?}", 
+            dl.get("deltaText").and_then(|v| v.as_str()).map(|s| s.chars().count()).unwrap_or(0),
+            dl.get("stopReason"));
+    }
 }
