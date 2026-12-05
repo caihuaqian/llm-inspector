@@ -392,7 +392,17 @@ impl FlowTracker {
                 ts_ms: now_ms,
                 flow,
                 ev: JsonlEvent::LlmCall {
-                    provider: format!("{:?}", self.provider),
+                    // 43 号：响应裁决后协议升级——LlmGeneric 且由 GeminiAccumulator
+                    // 成功消化（响应 snapshot 有内容）→ 记为 Gemini（展示与统计归族）
+                    provider: if matches!(self.provider, llm_inspector_llm_protocol::Provider::LlmGeneric)
+                        && response_json.is_some()
+                    {
+                        // LlmGeneric 只配 GeminiAccumulator（detect_by_body 路由），
+                        // 解析产出 snapshot 即判 Gemini（43 号）
+                        "Gemini".to_string()
+                    } else {
+                        format!("{:?}", self.provider)
+                    },
                     model,
                     input_tokens: usage.input_tokens,
                     output_tokens: usage.output_tokens,

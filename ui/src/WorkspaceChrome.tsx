@@ -13,7 +13,7 @@ export function Sidebar({ view, onChange }: {
   return (
     <aside className="sidebar">
       <a className="brand" href="#" onClick={(e) => { e.preventDefault(); onChange('calls') }} aria-label="LLM Inspector 首页">
-        <img src="/inspector-mark.png" alt="" className="brand-icon" />
+        <img src="/logo-primary.png" alt="" className="brand-icon" />
         <span><strong>LLM Inspector</strong><small>每一次调用，清晰可见</small></span>
       </a>
       <div className="nav-section-label">工作空间</div>

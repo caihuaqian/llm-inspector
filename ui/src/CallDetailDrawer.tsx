@@ -22,6 +22,7 @@ export function CallDetailDrawer({ open, detail, loading, error, request, respon
         <span><CodeOutlined />{processLabel(detail.process_name)}{detail.pid ? ` · ${detail.pid}` : ''}</span>
         <span><ClockCircleOutlined />{timeLabel(detail.ts_ms)} · {durationLabel(detail.duration_ms)}</span>
         {detail.destination && <span className="detail-destination"><GlobalOutlined />{detail.destination}</span>}
+        <span className="mono" title="定位键：sqlite calls.id（对 Claude 报这条即可）">id={detail.id}{detail.flow_id ? ` · flow=${detail.flow_id}` : ''}</span>
       </div>
       <div className="detail-stats">
         {[

@@ -2,7 +2,7 @@ import { Table, Tooltip } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { CodeOutlined, RightOutlined, ToolOutlined } from '@ant-design/icons'
 import type { CallRow } from './types'
-import { dateLabel, durationLabel, fmtTokens, processLabel, providerInfo, timeLabel } from './display'
+import { dateLabel, durationLabel, fmtTokens, processLabel, providerInfo, stopReasonLabel, timeLabel } from './display'
 
 export function ProviderBadge({ provider }: { provider: string }) {
   const info = providerInfo(provider)
@@ -10,21 +10,19 @@ export function ProviderBadge({ provider }: { provider: string }) {
 }
 
 function CallStatus({ call }: { call: CallRow }) {
-  if (call.parser_errors) return <span className="call-status warning">解析异常</span>
-  if (/incomplete|truncated|error|interrupted/i.test(call.completeness)) {
-    return <span className="call-status warning">未完整记录</span>
-  }
-  if (call.stop_reason === 'tool_use' || call.stop_reason === 'tool_calls') {
-    return <span className="call-status tool"><ToolOutlined />工具调用</span>
-  }
-  if (call.stop_reason && call.stop_reason !== 'unknown') {
-    const labels: Record<string, string> = { stop: '已完成', end_turn: '已完成', max_tokens: '达到上限', length: '达到上限' }
-    return <span className="call-status">{labels[call.stop_reason] ?? call.stop_reason}</span>
-  }
-  return <span className="secondary">—</span>
+  if (call.parser_errors) return <Tooltip title={`parser_errors=${call.parser_errors}（原始数据仍可查看）`}><span className="call-status warning">解析异常</span></Tooltip>
+  const { label, kind } = stopReasonLabel(call.stop_reason, call.completeness)
+  const tip = call.stop_reason ? `${call.stop_reason} · ${call.provider}` : (call.completeness ?? undefined)
+  const inner = kind === 'tool'
+    ? <span className="call-status tool"><ToolOutlined />{label}</span>
+    : kind === 'done'
+      ? <span className="call-status">{label}</span>
+      : <span className="call-status warning">{label}</span>
+  return tip ? <Tooltip title={tip}>{inner}</Tooltip> : inner
 }
 
 const columns: ColumnsType<CallRow> = [
+  { title: '#', dataIndex: 'id', width: 64, render: (v: number) => <span className="mono secondary" title={`calls.id=${v}（对 sqlite 记录的定位键）`}>#{v}</span> },
   { title: '模型 / 协议', key: 'model', width: 255,
     render: (_, row) => <div className="model-cell"><strong title={row.model}>{row.model || '未识别模型'}</strong>
       <span className="model-protocol"><ProviderBadge provider={row.provider} /><span>{providerInfo(row.provider).protocol}</span></span>
