@@ -6,6 +6,11 @@ import { fetchCalls, fetchDetail, fetchSummary, fetchBlob, subscribeCalls } from
 /** 每批拉取条数（12/页 × 8 页） */
 const PAGE_BATCH = 96
 
+/** 当前页数据切片（antd 异步分页模式：dataSource=单页，total=总数） */
+function pageSlice(rows: CallRow[], page: number, size = 12): CallRow[] {
+  return rows.slice((page - 1) * size, page * size)
+}
+
 const RANGE_LABEL: Record<string, string> = {
   month: '近一个月', '3m': '近三个月', '6m': '近六个月', year: '近一年', all: '全部',
 }
@@ -227,7 +232,7 @@ export default function App() {
                   options={[{ label: 'LLM 调用', value: 'llm' }, { label: '全部记录', value: 'all' }]} />
               </div>
             </div>
-            <CallTable calls={visibleCalls} loading={loading} onOpen={(id) => void openDetail(id)}
+            <CallTable calls={pageSlice(visibleCalls, page)} loading={loading} onOpen={(id) => void openDetail(id)}
                 page={page} total={filtered ? visibleCalls.length : totals.calls} onPageChange={changePageSync} />
             {!loading && calls.length === 0 && !error && <p className="capture-hint">启动 capture 后发起一次模型调用，记录会自动出现在这里。</p>}
             <div className="panel-footer"><span><span className={live ? 'footer-dot connected' : 'footer-dot'} />{live ? '新调用自动更新' : '等待实时连接'}</span>
