@@ -46,24 +46,23 @@ pub enum Framing {
 pub struct MatchSpec {
     pub hosts: Vec<String>,
     pub path_prefix: String,
-    #[serde(default = "default_method")]
-    pub method: String,
+    /// 方法过滤（None = 任意方法——gemini 的回答流腿是 GET 长轮询）
+    pub method: Option<String>,
     #[serde(default)]
     pub body_contains: Option<String>,
-}
-
-fn default_method() -> String {
-    "POST".into()
 }
 
 /// Rust 侧热路径匹配（零 JS 开销）
 fn meta_matches(m: &DialectMeta, host: &str, path: &str, method: &str, body_head: &[u8]) -> bool {
     m.r#match.hosts.iter().any(|h| h == host)
         && path.starts_with(&m.r#match.path_prefix)
-        && m.r#match.method.eq_ignore_ascii_case(method)
+        && match m.r#match.method.as_deref() {
+            Some(want) => want.eq_ignore_ascii_case(method),
+            None => true,
+        }
         && m.r#match
             .body_contains
-            .as_deref()
+            .as_ref().map(|x| x.as_str())
             .map(|needle| !body_head.is_empty() && body_head.windows(needle.len()).any(|w| w == needle.as_bytes()))
             .unwrap_or(true)
 }
