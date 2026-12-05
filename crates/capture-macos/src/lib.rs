@@ -214,6 +214,12 @@ impl LisRuntime {
 
         LOG_PATH.get_or_init(|| data_dir.join("extension.log"));
         STARTED_AT_MS.get_or_init(now_secs);
+        // SIGPIPE 必须忽略（2026-12-05 lldb 定案）：Rust staticlib 链进 Swift 壳
+        // 不会装 Rust runtime 的信号默认——写已关闭 socket（agent 的 1081 CONNECT
+        // 腿快速开关连接）直接 SIGPIPE 终止进程，0.20~0.25 的全部"静默死亡"即此。
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
         install_exit_epitaph();
         install_panic_hook();
         // 36 号：心跳线程（30 秒一次，RSS + 时间戳——死亡时刻精确定位）
