@@ -669,19 +669,31 @@ pub fn spawn_observer(
                 std::fs::create_dir_all(dir)?;
             }
             // 追加而非截断（2026-12-05 事故）：扩展/CLI 每次重启都清空原始证据流
-            Some(
+            Some(std::io::BufWriter::new(
                 std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(p)?,
-            )
+            ))
         }
         None => None,
     };
     tokio::spawn(async move {
         let mut trackers: std::collections::HashMap<u64, FlowTracker> =
             std::collections::HashMap::new();
-        while let Some(ev) = rx.recv().await {
+        let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(200));
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let ev = tokio::select! {
+                ev = rx.recv() => match ev { Some(e) => e, None => break },
+                _ = flush_tick.tick() => {
+                    if let Some(f) = out.as_mut() {
+                        use std::io::Write;
+                        let _ = f.flush();
+                    }
+                    continue;
+                }
+            };
             let w = weight(&ev) as usize;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -811,12 +823,12 @@ pub fn spawn_observer_with_store(
                 std::fs::create_dir_all(dir)?;
             }
             // 追加而非截断（2026-12-05 事故）：扩展/CLI 每次重启都清空原始证据流
-            Some(
+            Some(std::io::BufWriter::new(
                 std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(p)?,
-            )
+            ))
         }
         None => None,
     };
@@ -825,7 +837,19 @@ pub fn spawn_observer_with_store(
             std::collections::HashMap::new();
         let mut flow_metas: std::collections::HashMap<u64, (Option<u32>, Option<String>, String)> =
             std::collections::HashMap::new();
-        while let Some(ev) = rx.recv().await {
+        let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(200));
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let ev = tokio::select! {
+                ev = rx.recv() => match ev { Some(e) => e, None => break },
+                _ = flush_tick.tick() => {
+                    if let Some(f) = out.as_mut() {
+                        use std::io::Write;
+                        let _ = f.flush();
+                    }
+                    continue;
+                }
+            };
             let w = weight(&ev) as usize;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

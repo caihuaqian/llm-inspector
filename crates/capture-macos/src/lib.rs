@@ -69,7 +69,7 @@ impl LisRuntime {
         let sqlite = llm_inspector_trace_store::Store::open_with(data_dir, cfg)?;
         let jsonl = data_dir.join("traces.jsonl");
         let (rx, budget_sem, obs) = llm_inspector_transport::observe::ObsSink::new(
-            1024,
+            16 * 1024, // 通道容量：观察者落后时的余量（2026-12-05 丢chunk修复）
             llm_inspector_transport::observe::DEFAULT_BUDGET_BYTES,
         );
         let dialects = std::sync::Arc::new(llm_inspector_dialect_js::Registry::load_dir(
