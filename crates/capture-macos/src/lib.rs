@@ -138,17 +138,29 @@ impl LisRuntime {
             16 * 1024, // 通道容量：观察者落后时的余量（2026-12-05 丢chunk修复）
             llm_inspector_transport::observe::DEFAULT_BUDGET_BYTES,
         );
-        // 39 号二分（临时）：0.20 启动后 ~30s exit(0)——先禁用方言加载排除
-        // QuickJS 路径；确认后再恢复。
-        let dialects = std::sync::Arc::new(llm_inspector_dialect_js::Registry::load_dir(
-            std::path::Path::new("/nonexistent-dialects"),
-        ));
+        let registry = llm_inspector_dialect_js::Registry::load_dir(&data_dir.join("dialects"));
+        // 39 号 v4：apiVersion>=4 的方言各起一个引擎实例（单引擎线程多会话）
+        let v4_dialects: Vec<llm_inspector_transport::observe::V4Dialect> = registry
+            .v4_sources()
+            .into_iter()
+            .map(|(meta, source)| llm_inspector_transport::observe::V4Dialect {
+                meta,
+                engine: llm_inspector_dialect_js::v4::V4Engine::start(&source)
+                    .expect("v4 引擎启动失败"),
+            })
+            .collect();
+        tracing::info!(count = v4_dialects.len(), "v4 方言引擎就绪");
+        let dispatcher = if v4_dialects.is_empty() {
+            None
+        } else {
+            Some(llm_inspector_transport::observe::V4Dispatcher::new(v4_dialects))
+        };
         llm_inspector_transport::observe::spawn_observer_with_store(
             rx,
             budget_sem,
             Some(&jsonl),
             sqlite,
-            dialects,
+            dispatcher,
         )?;
 
         let ctx = Arc::new(PipelineCtx {

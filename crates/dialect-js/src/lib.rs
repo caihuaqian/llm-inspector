@@ -130,6 +130,15 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// v4 方言的 (meta, 源码) 清单——宿主据此各建一个引擎实例（39 号）。
+    pub fn v4_sources(&self) -> Vec<(DialectMeta, String)> {
+        self.files
+            .iter()
+            .filter(|f| f.meta.api_version >= 4)
+            .map(|f| (f.meta.clone(), f.source.clone()))
+            .collect()
+    }
+
     /// 装载目录下全部 .js；单文件失败跳过并告警（不拖垮其他方言）
     pub fn load_dir(dir: &Path) -> Self {
         let mut files = Vec::new();

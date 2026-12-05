@@ -122,15 +122,22 @@ async fn run_capture(filter: CaptureFilter, cfg: llm_inspector_trace_store::Stor
         1024,
         llm_inspector_transport::observe::DEFAULT_BUDGET_BYTES,
     );
-    let dialects = std::sync::Arc::new(llm_inspector_dialect_js::Registry::load_dir(
-        &base.join("dialects"),
-    ));
+    // 39 号 v4：方言引擎（每 v4 方言一个实例）
+    let registry = llm_inspector_dialect_js::Registry::load_dir(&base.join("dialects"));
+    let mut v4_dialects: Vec<llm_inspector_transport::observe::V4Dialect> = Vec::new();
+    for (meta, source) in registry.v4_sources() {
+        let engine =
+            llm_inspector_dialect_js::v4::V4Engine::start(&source).context("v4 引擎启动失败")?;
+        v4_dialects.push(llm_inspector_transport::observe::V4Dialect { meta, engine });
+    }
+    let dispatcher = (!v4_dialects.is_empty())
+        .then(|| llm_inspector_transport::observe::V4Dispatcher::new(v4_dialects));
     llm_inspector_transport::observe::spawn_observer_with_store(
         rx,
         budget_sem,
         Some(&jsonl),
         sqlite,
-        dialects,
+        dispatcher,
     )
     .context("启动观测消费线程失败")?;
 

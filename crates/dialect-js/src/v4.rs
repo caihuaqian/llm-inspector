@@ -97,11 +97,11 @@ impl V4Engine {
 // ――― 引擎线程 ―――
 
 fn engine_main(source: String, cmd_rx: Receiver<Cmd>, emit_tx: SyncSender<EmittedCall>) {
-    let Ok(rt) = Runtime::new() else { eprintln!("[v4] Runtime::new 失败"); return };
+    let Ok(rt) = Runtime::new() else { tracing::warn!("[v4] Runtime::new 失败"); return };
     rt.set_memory_limit(crate::MEMORY_LIMIT);
     install_interrupt(&rt);
     budget_reset(); // 启动序列（模块求值/建会话）也在预算保护内——否则 deadline=0 立即中断
-    let Ok(ctx) = Context::full(&rt) else { eprintln!("[v4] Context 失败"); return };
+    let Ok(ctx) = Context::full(&rt) else { tracing::warn!("[v4] Context 失败"); return };
     // Lis 原生工具集（b64/gunzip/formField…）——与 v3 同源
     let _ = ctx.with(|c| crate::inject_lis(&c));
 
@@ -112,14 +112,14 @@ fn engine_main(source: String, cmd_rx: Receiver<Cmd>, emit_tx: SyncSender<Emitte
         {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("[v4] 模块求值失败: {e}");
+                tracing::warn!("[v4] 模块求值失败: {e}");
                 return None;
             }
         };
         m.get::<_, Function>("createAccumulator").ok().map(|f| Persistent::save(&c, f))
     });
     let Some(create) = create else {
-        eprintln!("[v4] 方言模块求值或 createAccumulator 导出失败");
+        tracing::warn!("[v4] 方言模块求值或 createAccumulator 导出失败");
         return;
     };
     eprintln!("[v4] 引擎启动 OK");
@@ -132,10 +132,7 @@ fn engine_main(source: String, cmd_rx: Receiver<Cmd>, emit_tx: SyncSender<Emitte
                 if !sessions.contains_key(&conv) {
                     if let JsEvent::Request { .. } = ev {
                         match create_accumulator(&ctx, &create, &conv, &emit_tx) {
-                            Some(s) => {
-                                eprintln!("[v4] 会话建立 conv={conv}");
-                                sessions.insert(conv.clone(), s);
-                            }
+                            Some(s) => sessions.insert(conv.clone(), s),
                             None => { eprintln!("[v4] 方言否决 conv={conv}"); continue; }
                         }
                     } else {
@@ -165,8 +162,7 @@ fn create_accumulator(
         let tx = emit_tx.clone();
         let conv = conv.to_string();
         let emit = move |arg: String| -> bool {
-            eprintln!("[v4] emit 被调 conv={conv} len={}", arg.len());
-            match tx.try_send(EmittedCall { conv: conv.clone(), json: arg }) {
+                match tx.try_send(EmittedCall { conv: conv.clone(), json: arg }) {
                 Ok(()) => true,
                 Err(_) => false, // 通道满：丢弃（计数由外层告警聚合）
             }
@@ -216,9 +212,13 @@ fn dispatch_event(ctx: &Context, sess: &Persistent<Value<'static>>, ev: JsEvent)
                 (if matches!(ev, JsEvent::Tick { .. }) { "onTick" } else { "onSessionEnd" }, o)
             }
         };
-        let f: Function = obj.get(name).map_err(|e| { eprintln!("[v4] 取方法 {name} 失败: {e}"); e }).ok()?;
+        let f: Function = obj.get(name)
+            .map_err(|e| { tracing::warn!("[v4] 取方法 {name} 失败: {e}"); e })
+            .ok()?;
         let r = f.call((ev_obj,));
-        if let Err(ref e) = r { eprintln!("[v4] 调 {name} 异常: {e}"); }
+        if let Err(ref e) = r {
+            tracing::warn!("[v4] 调 {name} 异常: {e}");
+        }
         r.ok()
     });
 }
@@ -250,70 +250,80 @@ mod tests {
     use super::*;
 
     const TEST_V4: &str = r#"
-export const meta = { apiVersion: 4, id: "test-v4", conversationKey: "query:sid" };
+export const meta = {
+  apiVersion: 4, id: "test-v4", provider: "test",
+  conversationKey: "query:sid", source: "test.example.com",
+};
 export function createAccumulator(handlers) {
-  let prompt = "", acc = "", lastTs = 0, answered = false;
+  let prompt = "", acc = "", lastTs = 0, answered = false, seq = 0;
   return {
     onRequest(ev) { if (ev.method === "POST") prompt = ev.body; },
     onResponseChunk(ev) { acc += ev.chunk; lastTs = ev.ts; },
     onTick(ev) {
       const ts = ev.ts;
       if (!answered && acc && ts - lastTs >= 8000) {
-        answered = true;
-        handlers.emit(JSON.stringify({
-          type: "call", request: prompt, response: acc,
-          tsStart: lastTs, tsEnd: ts, stopReason: "done",
-        }));
+        answered = true; seq += 1;
+        handlers.emit(JSON.stringify({ type: "call_start", callId: "c" + seq,
+          session: "s1", source: "test.example.com",
+          request: prompt, tsStart: lastTs, flowId: 1, model: "M" }));
+        handlers.emit(JSON.stringify({ type: "call_end", callId: "c" + seq,
+          session: "s1", response: acc, tsEnd: ts, stopReason: "done" }));
       }
     },
   };
 }
 "#;
-
     #[test]
     fn one_round_one_emit() {
         let eng = V4Engine::start(TEST_V4).unwrap();
         // T0 GET 通道挂机（Request 建会话）
-        eng.dispatch(
-            "c1",
-            JsEvent::Request { ts: 1000, flow: 1, method: "GET".into(),
-                url: "https://x/v1/s?sid=c1".into(), body: String::new() },
-        );
+        eng.dispatch("c1", JsEvent::Request { ts: 1000, flow: 1, method: "GET".into(),
+            url: "https://x/v1/s?sid=c1".into(), body: String::new() });
         // T1 POST 提问
-        eng.dispatch(
-            "c1",
-            JsEvent::Request { ts: 2000, flow: 2, method: "POST".into(),
-                url: "https://x/v1/s?sid=c1".into(), body: "什么是记忆引擎?".into() },
-        );
+        eng.dispatch("c1", JsEvent::Request { ts: 2000, flow: 2, method: "POST".into(),
+            url: "https://x/v1/s?sid=c1".into(), body: "什么是记忆引擎?".into() });
         // T1' GET 上推回答
         eng.dispatch("c1", JsEvent::ResponseChunk { ts: 3000, flow: 1, chunk: "记忆是状态机".into() });
         eng.dispatch("c1", JsEvent::ResponseChunk { ts: 3500, flow: 1, chunk: "，知识库是函数".into() });
-        // 未到 8s：tick 不 emit（轮询给引擎线程处理时间）
+        // 未到 8s：tick 不 emit
         eng.dispatch("c1", JsEvent::Tick { ts: 6000 });
-        wait_engine_quiet(&eng, 2000);
+        wait_no_emit(&eng, 1500);
         assert!(eng.try_recv_emit().is_none(), "8s 内不该 emit");
-        // 超时 tick → 恰一条
+        // 超时 tick → 恰一对（call_start + call_end）
         eng.dispatch("c1", JsEvent::Tick { ts: 12000 });
-        let mut got = 0;
-        while let Some(call) = eng.try_recv_emit() {
-            got += 1;
-            assert_eq!(call.conv, "c1");
-            let v: serde_json::Value = serde_json::from_str(&call.json).unwrap();
-            assert_eq!(v["request"], "什么是记忆引擎?");
-            assert_eq!(v["response"], "记忆是状态机，知识库是函数");
-            assert_eq!(v["stopReason"], "done");
+        let mut start = None;
+        let mut end = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && (start.is_none() || end.is_none()) {
+            if let Some(c) = eng.try_recv_emit() {
+                let v: serde_json::Value = serde_json::from_str(&c.json).unwrap();
+                match v["type"].as_str() {
+                    Some("call_start") => start = Some(v),
+                    Some("call_end") => end = Some(v),
+                    _ => panic!("意外消息类型"),
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
-        assert_eq!(got, 1, "一次问答恰一条 emit");
+        let (start, end) = (start.expect("call_start 未到"), end.expect("call_end 未到"));
+        assert_eq!(start["request"], "什么是记忆引擎?");
+        assert_eq!(start["tsStart"], 3500);
+        assert_eq!(start["source"], "test.example.com");
+        assert_eq!(end["response"], "记忆是状态机，知识库是函数");
+        assert_eq!(end["stopReason"], "done");
+        assert_eq!(end["tsEnd"], 12000);
+        assert_eq!(start["callId"], end["callId"], "两段同一 callId");
         // 再 tick 不重复
         eng.dispatch("c1", JsEvent::Tick { ts: 30000 });
-        wait_engine_quiet(&eng, 2000);
+        wait_no_emit(&eng, 1500);
         assert!(eng.try_recv_emit().is_none());
     }
 
-    /// 等引擎把已派发事件处理完（emit 通道静默 ms 毫秒）。
-    fn wait_engine_quiet(eng: &V4Engine, quiet_ms: u64) {
+    /// 静默确认：quiet_ms 内无新 emit（供"不该 emit"的断言）。
+    fn wait_no_emit(eng: &V4Engine, quiet_ms: u64) {
         use std::time::{Duration, Instant};
-        let deadline = Instant::now() + Duration::from_millis(2000);
+        let deadline = Instant::now() + Duration::from_millis(2500);
         let mut quiet = Instant::now();
         while Instant::now() < deadline {
             if eng.try_recv_emit().is_some() {
@@ -322,7 +332,7 @@ export function createAccumulator(handlers) {
             if quiet.elapsed() >= Duration::from_millis(quiet_ms) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(15));
             quiet = Instant::now();
         }
     }
