@@ -460,6 +460,18 @@ export function createSession(req) {
 
 #[cfg(test)]
 mod web_gemini_e2e {
+    fn merge_json(mut a: serde_json::Value, b: serde_json::Value) -> serde_json::Value {
+        if let Some(obj) = b.as_object() {
+            if a.is_null() {
+                return b;
+            }
+            for (k, v) in obj {
+                a.as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+        }
+        a
+    }
+
     use super::*;
 
     /// 真·端到端：装载 ../dialects/web-gemini.js + 喂 ~/.llm-inspector/samples 实录。
@@ -530,7 +542,10 @@ mod web_gemini_e2e {
                 .create_session(&ReqCtx { url: url.clone(), method: "POST".into(), body })
                 .expect("建会话失败")
             else { continue };
-            let delta = sess.feed(&resp).expect("feed 失败").unwrap_or_default();
+            let mut delta = sess.feed(&resp).expect("feed 失败").unwrap_or_default();
+            if let Some(fin) = sess.finish().expect("finish 失败") {
+                delta = merge_json(delta, fin);
+            }
             if delta.get("userPrompt").and_then(|v| v.as_str()).map(|s| s.len()).unwrap_or(0) > 5 {
                 saw_prompt = true;
                 println!("userPrompt: {}", delta["userPrompt"].as_str().unwrap_or(""));
