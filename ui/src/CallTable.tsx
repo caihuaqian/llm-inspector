@@ -41,7 +41,7 @@ const columns: ColumnsType<CallRow> = [
   { title: '', key: 'detail', width: 32, render: () => <RightOutlined className="row-chevron" /> },
 ]
 
-export function CallTable({ calls, loading, onOpen, page, pageSize = 12, total, onPageChange }: {
+export function CallTable({ calls, loading, onOpen, page, pageSize = 20, total, onPageChange }: {
   calls: CallRow[]; loading: boolean; onOpen: (id: number) => void
   page: number; pageSize?: number; total: number; onPageChange: (p: number) => void
 }) {

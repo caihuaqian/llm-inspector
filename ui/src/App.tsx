@@ -3,11 +3,11 @@ import { Alert, Button, Input, Segmented, Select } from 'antd'
 import { AppstoreOutlined, BarChartOutlined, ReloadOutlined, SafetyCertificateOutlined, SearchOutlined } from '@ant-design/icons'
 import { fetchCalls, fetchDetail, fetchSummary, fetchBlob, subscribeCalls } from './api'
 
-/** 每批拉取条数（12/页 × 8 页） */
-const PAGE_BATCH = 96
+/** 每批拉取条数（20/页 × 5 页） */
+const PAGE_BATCH = 100
 
 /** 当前页数据切片（antd 异步分页模式：dataSource=单页，total=总数） */
-function pageSlice(rows: CallRow[], page: number, size = 12): CallRow[] {
+function pageSlice(rows: CallRow[], page: number, size = 20): CallRow[] {
   return rows.slice((page - 1) * size, page * size)
 }
 
@@ -109,7 +109,7 @@ export default function App() {
 
   /** 翻页驱动（44 号追加）：目标页超出已加载 → 补拉批次直到覆盖，再翻页 */
   const changePage = useCallback(async (p: number) => {
-    const PAGE = 12
+    const PAGE = 20
     const need = p * PAGE
     let guard = 0
     while (calls.length < need && hasMore && guard++ < 50) {
