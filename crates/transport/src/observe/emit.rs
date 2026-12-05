@@ -168,7 +168,7 @@ pub(crate) fn checkpoint_idle_trackers(
 /// idle-flush 的 Finished → StoreEvent::UnknownSample 转换（35 号）。
 /// 36 号空壳修复：Llm 形态（消费式结账的产物）不进快照路径——返回 None
 /// 跳过（旧版在此返回全空字段样本，产出 `-31--00000000.json` 空壳）。
-fn to_unknown_sample(
+pub(crate) fn to_unknown_sample(
     finished: Finished,
     flow_id: u64,
     now: u64,

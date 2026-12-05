@@ -102,7 +102,7 @@ pub enum StoreEvent {
 }
 
 /// Unknown 流量存储策略（33 号：一个机制两档预设 + 关闭位）
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownPolicy {
     /// A11 观测降噪：5 对/类/月进 unknown_samples 表
     Sample,
@@ -128,6 +128,7 @@ pub struct Store {
     handle: Option<JoinHandle<()>>,
     pub db_path: PathBuf,
     pub blobs_dir: PathBuf,
+    cfg_unknown_policy: UnknownPolicy,
 }
 
 impl Store {
@@ -171,6 +172,7 @@ impl Store {
             handle: Some(handle),
             db_path,
             blobs_dir,
+            cfg_unknown_policy: cfg.unknown_policy.clone().unwrap_or(UnknownPolicy::Sample),
         })
     }
 
@@ -179,6 +181,11 @@ impl Store {
         if let Some(tx) = &self.tx {
             let _ = tx.send(ev);
         }
+    }
+
+    /// 当前 Unknown 策略（full 模式判定用：全留档调试增强）。
+    pub fn unknown_policy(&self) -> UnknownPolicy {
+        self.cfg_unknown_policy
     }
 
     /// 优雅关闭（等待写线程排空）。

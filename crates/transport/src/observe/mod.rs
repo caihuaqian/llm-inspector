@@ -322,6 +322,7 @@ pub fn spawn_observer_with_store(
                 }
                 SinkEvent::Http(llm_inspector_trace_model::HttpObsEvent::RequestComplete { flow, req }) => {
                     if let Some(t) = trackers.remove(&(flow.0, *req)) {
+                        full_mode_snapshot(&t, flow.0, now, &flow_metas, &store);
                         llm_rec =
                             emit_llm_call(flow.0, t.finish_and_take(now, flow.0), &flow_metas, &store);
                     }
@@ -340,6 +341,7 @@ pub fn spawn_observer_with_store(
                                     v4.flow_close(conv, flow.0, now);
                                 }
                             }
+                            full_mode_snapshot(&t, k.0, now, &flow_metas, &store);
                             llm_rec =
                                 emit_llm_call(k.0, t.finish_and_take(now, k.0), &flow_metas, &store);
                         }
@@ -367,6 +369,28 @@ pub fn spawn_observer_with_store(
         tracing::error!("[DEATH-DIAG] 观察者 task 循环结束——观测已中断（trackers 全部滞留内存）");
     });
     Ok(())
+}
+
+/// full 模式全留档（用户裁定 2026-12-05 调试增强）：detect 命中的 LLM 流量
+/// 也落完整成对样本——samples/ 成为全流量快照层，判读不再跨 jsonl/calls/blobs。
+/// （Unknown 流量本来就走样本路径；方言 v4 流量 provider=Unknown 同样已覆盖。）
+fn full_mode_snapshot(
+    t: &FlowTracker,
+    flow: u64,
+    now: u64,
+    flow_metas: &std::collections::HashMap<u64, (Option<u32>, Option<String>, String)>,
+    store: &llm_inspector_trace_store::Store,
+) {
+    use llm_inspector_llm_protocol::Provider;
+    if store.unknown_policy() != llm_inspector_trace_store::UnknownPolicy::Full {
+        return;
+    }
+    if matches!(t.provider, Provider::Unknown) {
+        return; // Unknown 走 finish 内的样本路径，勿重复
+    }
+    if let Some(ev) = emit::to_unknown_sample(t.snapshot_unknown(now), flow, now, flow_metas) {
+        store.send(ev);
+    }
 }
 
 /// 每进程并发 flow 观测预算（入口层限流用）。
@@ -531,5 +555,60 @@ mod tests {
             .expect("归还配额后应放行")
             .unwrap();
         drop(rx);
+    }
+}
+
+#[cfg(test)]
+mod full_snapshot_tests {
+    use super::*;
+
+    /// 用户裁定（2026-12-05 调试增强）：full 模式下 detect 命中的流量
+    /// 也落完整样本——samples/ 成为全量留档层。
+    #[test]
+    fn full_mode_snapshots_detected_llm_traffic() {
+        use std::collections::HashMap;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = llm_inspector_trace_store::Store::open_with(
+            dir.path(),
+            llm_inspector_trace_store::StoreConfig {
+                unknown_policy: Some(llm_inspector_trace_store::UnknownPolicy::Full),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // detect 命中：Anthropic 官方端点
+        let t = FlowTracker::new(
+            "api.anthropic.com",
+            "https",
+            "/v1/messages",
+            "POST",
+            &[("content-type".into(), "application/json".into())],
+            1000,
+        );
+        let metas: HashMap<u64, (Option<u32>, Option<String>, String)> = HashMap::new();
+        full_mode_snapshot(&t, 1, 2000, &metas, &store);
+        store.close();
+        let n = std::fs::read_dir(dir.path().join("samples"))
+            .map(|rd| rd.filter_map(|e| e.ok()).count())
+            .unwrap_or(0);
+        assert_eq!(n, 1, "detect 命中的 LLM 流量在 full 模式下也落样本");
+
+        // 非 full 模式：不落（保持原行为）
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut store2 = llm_inspector_trace_store::Store::open(dir2.path()).unwrap();
+        let t2 = FlowTracker::new(
+            "api.anthropic.com",
+            "https",
+            "/v1/messages",
+            "POST",
+            &[],
+            1000,
+        );
+        full_mode_snapshot(&t2, 1, 2000, &metas, &store2);
+        store2.close();
+        let n2 = std::fs::read_dir(dir2.path().join("samples"))
+            .map(|rd| rd.filter_map(|e| e.ok()).count())
+            .unwrap_or(0);
+        assert_eq!(n2, 0, "sample 档不落（仅 full 模式全留档）");
     }
 }
