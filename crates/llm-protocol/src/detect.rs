@@ -71,7 +71,7 @@ pub fn detect_provider(host: &str, path: &str) -> Provider {
     // 冒号方法泛化（2026-12-05 agy 实测）：cloudcode 系走
     // /v1internal:generateContent——版本段各异，按方法名判定更稳
     // （generateContent 是 Gemini 语义动词，非 LLM 端点不会用）
-    if path.contains(":generateContent") {
+    if path.contains(":generateContent") || path.contains(":streamGenerateContent") {
         return Provider::LlmGeneric;
     }
 
