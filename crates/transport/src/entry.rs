@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
 
 use crate::forward::{UpstreamFactory, serve_observed};
+use crate::forward::ProxyLeg;
 use crate::observe::{FlowBudget, ObsSink, SinkEvent};
 use llm_inspector_trace_model::{
     Completeness, EndReason, FlowMeta, FlowRecord, IncompleteReason, ObsEvent,
@@ -47,11 +48,17 @@ pub async fn handle_captured(conn: CapturedConnection, ctx: Arc<PipelineCtx>) {
     let mut peek = PeekIo::new(conn.stream);
 
     let outcome: std::result::Result<EndReason, String> = async {
-        let first = peek.peek(8).await.map_err(|e| format!("peek 失败: {e}"))?;
-        if first.starts_with(b"CONNECT ") {
+        // 3 字节分诊（SOCKS5 greeting 最短 2 字节；HTTP 方法 ≥3）——peek(8) 会因
+        // SOCKS 的 3 字节打招呼永远凑不满而挂死（2026-12-05 实测）
+        let first = peek.peek(3).await.map_err(|e| format!("peek 失败: {e}"))?;
+        if first.starts_with(b"CON") {
             handle_connect_flow(peek, &conn.destination, &ctx, &budget, flow).await
         } else if first.starts_with(&[0x16, 0x03]) {
             handle_tls_flow(peek, &conn.destination, &ctx, &budget, flow).await
+        } else if is_socks5_greeting(&first) {
+            // 26-P0：本地 SOCKS 代理腿（浏览器常配）。我们在代理服务器位置
+            // 完成 SOCKS5 协商，解出目标后走既有 MITM 管线（与 CONNECT 腿同构）
+            handle_socks5_flow(peek, &conn.destination, &ctx, &budget, flow).await
         } else {
             handle_plain_flow(peek, &conn.destination, &ctx, &budget, flow).await
         }
@@ -145,7 +152,7 @@ where
         .await
         .map_err(|e| format!("回 CONNECT 200 失败: {e}"))?;
 
-    let via = resolve_via(original_dest);
+    let via = loopback_leg(original_dest).map(ProxyLeg::HttpProxy).unwrap_or(ProxyLeg::Direct);
     mitm_and_serve(peek, host, port, via, "https", ctx, budget, flow).await
 }
 
@@ -161,7 +168,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (host, port) = (dest.host(), dest.port());
-    match mitm_and_serve(peek, &host, port, None, "https", ctx, budget, flow).await {
+    match mitm_and_serve(peek, &host, port, ProxyLeg::Direct, "https", ctx, budget, flow).await {
         Err(e) if e.starts_with("TLS:") => {
             // MITM 失败（形如坏握手）。v1 如实记录错误结束；
             // 完整的"失败续传盲隧道"（含已缓冲字节回放）在 12 号实现（R05）。
@@ -188,7 +195,7 @@ where
         peek,
         "http",
         authority,
-        None,
+        ProxyLeg::Direct,
         flow,
         ctx.obs.clone(),
         Arc::clone(budget),
@@ -205,7 +212,7 @@ async fn mitm_and_serve<S>(
     peek: PeekIo<S>,
     host: &str,
     port: u16,
-    via: Option<SocketAddr>,
+    via: ProxyLeg,
     scheme: &str,
     ctx: &Arc<PipelineCtx>,
     budget: &Arc<FlowBudget>,
@@ -254,11 +261,102 @@ fn authority_str(host: &str, port: u16, scheme: &str) -> String {
     }
 }
 
-fn resolve_via(dest: &Destination) -> Option<SocketAddr> {
+fn loopback_leg(dest: &Destination) -> Option<SocketAddr> {
     match dest {
         Destination::Resolved(addr) if addr.ip().is_loopback() => Some(*addr),
         _ => None,
     }
+}
+
+/// SOCKS5 客户端打招呼识别：VER=5 + NMETHODS>=1 + 方法列表齐全。
+/// （TLS ClientHello 是 0x16 0x03 开头、HTTP 是 ASCII——0x05 开头可安全判 SOCKS5）
+fn is_socks5_greeting(buf: &[u8]) -> bool {
+    buf.len() >= 2 && buf[0] == 0x05 && buf[1] >= 1
+}
+
+/// SOCKS5 代理腿（26-P0）：本地代理（原 TCP 目标）在此完成协商，
+/// 解出真实目标（域名优先）后转 MITM。上游经原 SOCKS5 代理转发。
+async fn handle_socks5_flow<S>(
+    mut peek: PeekIo<S>,
+    original_dest: &Destination,
+    ctx: &Arc<PipelineCtx>,
+    budget: &Arc<FlowBudget>,
+    flow: llm_inspector_trace_model::FlowId,
+) -> std::result::Result<EndReason, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // ① greeting：VER NMETHODS METHODS...（peek 已含，逐字节补齐剩余）
+    let mut greeting = vec![0u8; 2];
+    peek.read_exact(&mut greeting).await.map_err(|e| format!("SOCKS5 读 greeting: {e}"))?;
+    let mut methods = vec![0u8; greeting[1] as usize];
+    peek.read_exact(&mut methods).await.map_err(|e| format!("SOCKS5 读方法列表: {e}"))?;
+    if !methods.contains(&0x00) {
+        // 不支持无认证 → NO ACCEPTABLE METHODS，如实拒绝
+        peek.write_all(&[0x05, 0xff]).await.ok();
+        return Err("SOCKS5 客户端要求认证（不支持）".into());
+    }
+    peek.write_all(&[0x05, 0x00]).await.map_err(|e| format!("SOCKS5 选法应答: {e}"))?;
+
+    // ② 请求：VER CMD RSV ATYP ADDR PORT
+    let mut head = [0u8; 4];
+    peek.read_exact(&mut head).await.map_err(|e| format!("SOCKS5 读请求头: {e}"))?;
+    if head[1] != 0x01 {
+        peek.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.ok();
+        return Err(format!("SOCKS5 仅支持 CONNECT（CMD={:#x}）", head[1]).into());
+    }
+    let (host, port) = read_socks5_target(&mut peek, head[3]).await?;
+    let (host, dest) = match host {
+        SocksHost::Domain(name) => (name.clone(), Destination::Hostname(name, port)),
+        SocksHost::Ip(ip) => (ip.to_string(), Destination::Resolved(SocketAddr::new(ip, port))),
+    };
+
+    // ③ 成功应答（BIND 地址无关紧要）
+    peek.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .map_err(|e| format!("SOCKS5 成功应答: {e}"))?;
+
+    tracing::debug!(%host, port, "SOCKS5 腿解出目标");
+    let via = loopback_leg(original_dest).map(ProxyLeg::Socks5).unwrap_or(ProxyLeg::Direct);
+    mitm_and_serve(peek, &host, port, via, "https", ctx, budget, flow).await
+}
+
+enum SocksHost {
+    Domain(String),
+    Ip(std::net::IpAddr),
+}
+
+async fn read_socks5_target<S: AsyncRead + Unpin>(
+    peek: &mut S,
+    atyp: u8,
+) -> std::result::Result<(SocksHost, u16), String> {
+    use tokio::io::AsyncReadExt;
+    let host = match atyp {
+        0x01 => {
+            let mut b = [0u8; 4];
+            peek.read_exact(&mut b).await.map_err(|e| format!("SOCKS5 读 IPv4: {e}"))?;
+            SocksHost::Ip(std::net::IpAddr::from(b))
+        }
+        0x04 => {
+            let mut b = [0u8; 16];
+            peek.read_exact(&mut b).await.map_err(|e| format!("SOCKS5 读 IPv6: {e}"))?;
+            SocksHost::Ip(std::net::IpAddr::from(b))
+        }
+        0x03 => {
+            let mut l = [0u8; 1];
+            peek.read_exact(&mut l).await.map_err(|e| format!("SOCKS5 读域名长度: {e}"))?;
+            let mut b = vec![0u8; l[0] as usize];
+            peek.read_exact(&mut b).await.map_err(|e| format!("SOCKS5 读域名: {e}"))?;
+            let name = String::from_utf8(b).map_err(|_| "SOCKS5 域名非 UTF-8".to_string())?;
+            SocksHost::Domain(name)
+        }
+        other => return Err(format!("SOCKS5 ATYP 未知（{other:#x}）")),
+    };
+    let mut p = [0u8; 2];
+    peek.read_exact(&mut p).await.map_err(|e| format!("SOCKS5 读端口: {e}"))?;
+    Ok((host, u16::from_be_bytes(p)))
 }
 
 /// 盲隧道：与原始目的地裸中继（R05）。

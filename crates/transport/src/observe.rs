@@ -538,7 +538,13 @@ pub fn spawn_observer(
             if let Some(dir) = p.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            Some(std::fs::File::create(p)?)
+            // 追加而非截断（2026-12-05 事故）：扩展/CLI 每次重启都清空原始证据流
+            Some(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)?,
+            )
         }
         None => None,
     };
@@ -667,7 +673,13 @@ pub fn spawn_observer_with_store(
             if let Some(dir) = p.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            Some(std::fs::File::create(p)?)
+            // 追加而非截断（2026-12-05 事故）：扩展/CLI 每次重启都清空原始证据流
+            Some(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)?,
+            )
         }
         None => None,
     };

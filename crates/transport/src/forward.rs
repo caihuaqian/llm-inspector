@@ -36,11 +36,29 @@ pub fn upstream_client() -> anyhow::Result<UpstreamClient> {
     Ok(c)
 }
 
-/// 上游客户端工厂：直连共享一个；`via`（环回代理腿）按地址缓存。
-/// via 不是 LIS 的代理决策——是**保存 flow 的原始路径选择**（19 号）。
+/// 入口腿还原出的上游路径（19 号：保存原始路径，非 LIS 的代理决策）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProxyLeg {
+    Direct,
+    /// 环回 HTTP 代理腿（CONNECT 环回）
+    HttpProxy(SocketAddr),
+    /// 环回 SOCKS5 代理腿（26-P0）
+    Socks5(SocketAddr),
+}
+
+impl ProxyLeg {
+    pub fn addr(&self) -> Option<SocketAddr> {
+        match self {
+            ProxyLeg::Direct => None,
+            ProxyLeg::HttpProxy(a) | ProxyLeg::Socks5(a) => Some(*a),
+        }
+    }
+}
+
+/// 上游客户端工厂：直连共享一个；代理腿按 (类型, 地址) 缓存。
 pub struct UpstreamFactory {
     direct: Arc<UpstreamClient>,
-    via_cache: Mutex<HashMap<SocketAddr, Arc<UpstreamClient>>>,
+    via_cache: Mutex<HashMap<(u8, SocketAddr), Arc<UpstreamClient>>>,
 }
 
 impl UpstreamFactory {
@@ -60,24 +78,35 @@ impl UpstreamFactory {
         }
     }
 
-    pub async fn client_for(&self, via: Option<SocketAddr>) -> Arc<UpstreamClient> {
-        let Some(addr) = via else {
-            return Arc::clone(&self.direct);
-        };
-        if let Some(c) = self.via_cache.lock().unwrap().get(&addr) {
+    pub async fn client_for(&self, via: ProxyLeg) -> Arc<UpstreamClient> {
+        match via {
+            ProxyLeg::Direct => return Arc::clone(&self.direct),
+            ProxyLeg::HttpProxy(addr) => self.client_for_egress(1, addr, Egress::ViaHttpProxy(addr)).await,
+            ProxyLeg::Socks5(addr) => self.client_for_egress(2, addr, Egress::ViaSocks5(addr)).await,
+        }
+    }
+
+    async fn client_for_egress(
+        &self,
+        kind: u8,
+        addr: SocketAddr,
+        egress: Egress,
+    ) -> Arc<UpstreamClient> {
+        let key = (kind, addr);
+        if let Some(c) = self.via_cache.lock().unwrap().get(&key) {
             return Arc::clone(c);
         }
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
         for cert in rustls_native_certs::load_native_certs().certs {
             let _ = roots.add(cert);
         }
-        let connector = connector_with(roots, Egress::ViaHttpProxy(addr));
+        let connector = connector_with(roots, egress);
         let client: Arc<UpstreamClient> =
             Arc::new(Client::builder(TokioExecutor::new()).build(connector));
         self.via_cache
             .lock()
             .unwrap()
-            .insert(addr, Arc::clone(&client));
+            .insert(key, Arc::clone(&client));
         client
     }
 }
@@ -88,7 +117,7 @@ pub async fn serve_observed<S>(
     stream: S,
     scheme: &str,
     authority: String,
-    via: Option<SocketAddr>,
+    via: ProxyLeg,
     flow: FlowId,
     obs: ObsSink,
     budget: Arc<FlowBudget>,
@@ -171,7 +200,7 @@ where
             parts.version = hyper::Version::HTTP_11;
             let req = Request::from_parts(parts, req_body);
             let req_info = format!("{} {}", req.method(), req.uri());
-            tracing::info!("FORWARD_UP: {} via={:?}", req_info, via);
+            tracing::info!("FORWARD_UP: {} via={:?}", req_info, via.addr());
 
             match client.request(req).await {
                 Ok(res) => {

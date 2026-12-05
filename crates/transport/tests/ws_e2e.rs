@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
 use llm_inspector_tls_mitm::upstream::{Egress, connector_with};
+use llm_inspector_transport::forward::ProxyLeg;
 use llm_inspector_tls_mitm::{CLIENT_ALPN, CaMaterial, DynamicCertAuthority, accept_tls};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
@@ -153,7 +154,7 @@ async fn ws_upgrade_bridges_and_records() {
                     intercepted.stream,
                     "https",
                     format!("localhost:{up_port}"),
-                    None,
+                    ProxyLeg::Direct,
                     llm_inspector_trace_model::FlowId(7),
                     obs,
                     fb,

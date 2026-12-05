@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Segmented, Empty } from 'antd'
+import { useEffect, useId, useMemo, useState } from 'react'
+import { Alert, Segmented, Empty, Spin } from 'antd'
+import { providerInfo } from './display'
 
 /**
  * 统计 dashboard：时间桶 × provider 聚合（/api/stats）。
- * 视觉规范按 dataviz 技能：薄柱 + 4px 顶端圆角 + 2px 段间隙、
- * 5 色 categorical（已过 validate_palette 六检，dark surface #0d1117）、
- * 悬浮 tooltip、单轴、≥2 系列有图例。无图表库——手写 SVG。
+ * 与浅色工作台共用配色，按协议固定颜色；保留现有 SVG 图表。
  */
 
 export interface StatsRow {
@@ -17,7 +16,7 @@ export interface StatsRow {
 }
 
 /** 颜色跟随实体（固定槽位，多出的折进 Other） */
-const SLOT = ['#3987e5', '#d95926', '#199e70', '#c98500', '#9085e9']
+const SLOT = ['#1d45a8', '#0398d5', '#277a60', '#b96b3c', '#7563ae']
 const PROVIDER_SLOT: Record<string, number> = {
   AnthropicMessages: 0,
   OpenAiChatCompletions: 1,
@@ -69,7 +68,8 @@ function StackedBars({
   valueFmt: (n: number) => string
 }) {
   const [hover, setHover] = useState<number | null>(null)
-  const W = 640, H = 190, PAD_L = 44, PAD_B = 22, PAD_T = 12
+  const chartId = useId()
+  const W = 560, H = 240, PAD_L = 52, PAD_B = 35, PAD_T = 16
   const plotW = W - PAD_L - 8, plotH = H - PAD_T - PAD_B
   const max = Math.max(1, ...buckets.map((b) => seriesOf(b).reduce((a, s) => a + s.value, 0)))
   const bw = Math.min(26, (plotW / Math.max(1, buckets.length)) - 4)
@@ -79,7 +79,7 @@ function StackedBars({
     const names = new Map<string, string>()
     for (const b of buckets) for (const s of seriesOf(b)) if (s.value > 0) names.set(s.name, s.color)
     return [...names.entries()]
-  }, [buckets])
+  }, [buckets, seriesOf])
 
   return (
     <div className="dash-chart">
@@ -91,13 +91,13 @@ function StackedBars({
           </span>
         ))}
       </div>
-      <svg width={W} height={H} style={{ maxWidth: '100%' }}>
+      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={title}>
         {ticks.map((t, i) => {
           const y = PAD_T + plotH - (t / max) * plotH
           return (
             <g key={i}>
-              <line x1={PAD_L} x2={W - 8} y1={y} y2={y} stroke="#21262d" strokeWidth={1} />
-              <text x={PAD_L - 6} y={y + 3} textAnchor="end" fontSize={10} fill="#8b949e" fontFamily="SF Mono, Menlo, monospace">
+              <line x1={PAD_L} x2={W - 8} y1={y} y2={y} stroke="#e7ecf4" strokeWidth={1} />
+              <text x={PAD_L - 8} y={y + 4} textAnchor="end" fontSize={14} fill="#53627b" fontFamily="SF Mono, Menlo, monospace">
                 {valueFmt(t)}
               </text>
             </g>
@@ -107,22 +107,27 @@ function StackedBars({
           const x = PAD_L + (i + 0.5) * (plotW / Math.max(1, buckets.length)) - bw / 2
           let y = PAD_T + plotH
           const segs = seriesOf(b).filter((s) => s.value > 0)
+          const stackHeight = segs.reduce((sum, segment) => sum + segment.value, 0) / max * plotH
+          const clipId = `${chartId}-bar-${i}`
           return (
             <g key={b.key} onMouseEnter={() => setHover(i)} onMouseLeave={() => setHover(null)}>
-              <rect x={x - 4} y={PAD_T} width={bw + 8} height={plotH} fill={hover === i ? 'rgba(88,166,255,0.05)' : 'transparent'} />
-              {segs.map((s, j) => {
-                const h = (s.value / max) * plotH
-                y -= h
-                const gap = j < segs.length - 1 ? 2 : 0 // 段间 2px 表面间隙
-                const r = j === segs.length - 1 ? 4 : 0 // 顶端 4px 圆角（数据端）
-                return (
-                  <rect key={s.name} x={x} y={y + (j > 0 ? gap : 0)} width={bw}
-                    height={Math.max(1, h - (j > 0 ? gap : 0))} fill={s.color}
-                    rx={r} ry={r} />
-                )
-              })}
+              <rect x={x - 4} y={PAD_T} width={bw + 8} height={plotH} fill={hover === i ? 'rgba(29,69,168,0.05)' : 'transparent'} />
+              <defs>
+                <clipPath id={clipId}>
+                  <rect x={x} y={PAD_T + plotH - stackHeight} width={bw} height={stackHeight}
+                    rx={Math.min(4, bw / 2, stackHeight / 2)} />
+                </clipPath>
+              </defs>
+              {/* 圆角只属于整柱外轮廓；内部色块保持直角、无缝衔接。 */}
+              <g clipPath={`url(#${clipId})`}>
+                {segs.map((s) => {
+                  const h = (s.value / max) * plotH
+                  y -= h
+                  return <rect key={s.name} x={x} y={y} width={bw} height={h} fill={s.color} />
+                })}
+              </g>
               {buckets.length <= 16 && (
-                <text x={x + bw / 2} y={H - 8} textAnchor="middle" fontSize={9} fill="#8b949e">
+                <text x={x + bw / 2} y={H - 8} textAnchor="middle" fontSize={13} fill="#53627b">
                   {b.label}
                 </text>
               )}
@@ -145,27 +150,38 @@ function StackedBars({
   )
 }
 
-export function Dashboard() {
+export function Dashboard({ refreshKey = 0 }: { refreshKey?: number }) {
   const [bucket, setBucket] = useState<'hour' | 'day' | 'week' | 'month'>('hour')
   const [rows, setRows] = useState<StatsRow[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(false)
 
   useEffect(() => {
-    fetch(`http://127.0.0.1:8642/api/stats?bucket=${bucket}`).then((r) => r.json()).then(setRows).catch(() => {})
-  }, [bucket])
+    const controller = new AbortController()
+    setLoading(true)
+    setError(false)
+    fetch(`http://127.0.0.1:8642/api/stats?bucket=${bucket}`, { signal: controller.signal })
+      .then((response) => { if (!response.ok) throw new Error('stats'); return response.json() })
+      .then(setRows)
+      .catch(() => { if (!controller.signal.aborted) setError(true) })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, [bucket, refreshKey])
 
   const buckets = useMemo(() => toBuckets(rows), [rows])
 
   return (
     <div className="dash">
       <div className="dash-bar">
+        <div><h2>调用与用量趋势</h2><p>按时间汇总，查看不同协议的使用情况</p></div>
         <Segmented value={bucket} onChange={(v) => setBucket(v as typeof bucket)}
           options={[
             { label: '小时', value: 'hour' }, { label: '天', value: 'day' },
             { label: '周', value: 'week' }, { label: '月', value: 'month' },
           ]} />
       </div>
-      {buckets.length === 0 ? (
-        <Empty description="无统计数据" />
+      {loading ? <div className="dash-empty center"><Spin /></div> : error ? <Alert type="warning" showIcon title="统计数据读取失败，请刷新重试。" /> : buckets.length === 0 ? (
+        <div className="dash-empty"><Empty description="这个时间粒度下暂无统计记录" /></div>
       ) : (
         <div className="dash-grid">
           <StackedBars
@@ -174,7 +190,7 @@ export function Dashboard() {
             valueFmt={(n) => String(Math.round(n))}
             seriesOf={(b) =>
               [...b.byProvider.entries()].map(([p, v]) => ({
-                name: p, value: v.calls, color: providerColor(p),
+                name: providerInfo(p).protocol, value: v.calls, color: providerColor(p),
               }))
             }
           />
@@ -183,8 +199,8 @@ export function Dashboard() {
             title="Tokens（输入 / 输出）"
             valueFmt={fmtTok}
             seriesOf={(b) => [
-              { name: '输入', value: b.inTok, color: '#3987e5' },
-              { name: '输出', value: b.outTok, color: '#d95926' },
+              { name: '输入', value: b.inTok, color: '#1d45a8' },
+              { name: '输出', value: b.outTok, color: '#0398d5' },
             ]}
           />
         </div>

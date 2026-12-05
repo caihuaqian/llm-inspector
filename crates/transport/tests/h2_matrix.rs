@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use llm_inspector_tls_mitm::upstream::{Egress, connector_with};
+use llm_inspector_transport::forward::ProxyLeg;
 use llm_inspector_tls_mitm::{CLIENT_ALPN, CaMaterial, DynamicCertAuthority, accept_tls};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
@@ -151,7 +152,7 @@ async fn run_combo(
                     intercepted.stream,
                     "https",
                     format!("localhost:{up_port}"),
-                    None,
+                    ProxyLeg::Direct,
                     llm_inspector_trace_model::FlowId(1),
                     obs,
                     fb,

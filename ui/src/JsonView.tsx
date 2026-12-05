@@ -83,7 +83,10 @@ function Node({ k, v, path, collapsed, toggle, query, matches }: NodeProps) {
 
   return (
     <div className="jnode">
-      <div className="jrow" data-m={anyHit || selfHit ? 1 : undefined} onClick={() => toggle(path)} style={{ cursor: 'pointer' }}>
+      <div className="jrow" role="button" tabIndex={0} aria-expanded={!!open}
+        aria-label={`${open ? '折叠' : '展开'} ${k ?? '根节点'}`}
+        data-m={anyHit || selfHit ? 1 : undefined} onClick={() => toggle(path)} style={{ cursor: 'pointer' }}
+        onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle(path) } }}>
         <span className="jtoggle">{open ? '▾' : '▸'}</span>
         {keyNode}
         {!open && (
@@ -216,6 +219,7 @@ export function JsonView({ text, name }: { text: string; name: string }) {
           size="small" allowClear
           prefix={<SearchOutlined />}
           placeholder={`搜索 ${name} 关键字…`}
+          aria-label={`搜索 ${name} 关键字`}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onPressEnter={() => setSearchTick((t) => t + 1)}
@@ -226,7 +230,7 @@ export function JsonView({ text, name }: { text: string; name: string }) {
         <Tooltip title="智能折叠（长数组收起、长文本截断）"><Button size="small" onClick={smartCollapse}>智能</Button></Tooltip>
         <Tooltip title="全部展开"><Button size="small" onClick={expandAll}>展开</Button></Tooltip>
         <Tooltip title="全部折叠"><Button size="small" onClick={collapseAll}>折叠</Button></Tooltip>
-        <Tooltip title="复制原始 JSON"><Button size="small" icon={<CopyOutlined />} onClick={() => navigator.clipboard?.writeText(text)} /></Tooltip>
+        <Tooltip title="复制原始 JSON"><Button aria-label="复制原始 JSON" size="small" icon={<CopyOutlined />} onClick={() => navigator.clipboard?.writeText(text)} /></Tooltip>
       </div>
       <div className="jtree">
         <Node k={null} v={data} path="" collapsed={effectiveCollapsed} toggle={toggle} query={query} matches={matches} />

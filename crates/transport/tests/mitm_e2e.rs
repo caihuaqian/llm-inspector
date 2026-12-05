@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use llm_inspector_tls_mitm::upstream::{Egress, connector_with};
+use llm_inspector_transport::forward::ProxyLeg;
 use llm_inspector_tls_mitm::{CaMaterial, CaStore, DynamicCertAuthority, accept_tls};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
@@ -149,7 +150,7 @@ async fn roundtrip(client_cfg: Arc<ClientConfig>, material: CaMaterial) -> Resul
             intercepted.stream,
             "https",
             format!("localhost:{}", upstream_addr.port()),
-            None,
+            ProxyLeg::Direct,
             llm_inspector_trace_model::FlowId(1),
             obs,
             budget,

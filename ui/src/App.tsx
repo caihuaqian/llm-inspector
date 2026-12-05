@@ -1,222 +1,160 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Table, Tag, Drawer, Statistic, Row, Col, Spin, Empty, Tabs, Checkbox, Segmented } from 'antd'
-import type { ColumnsType } from 'antd/es/table'
-import {
-  fetchCalls, fetchDetail, fetchSummary, fetchBlob, subscribeCalls,
-} from './api'
+import { Alert, Button, Input, Segmented, Select } from 'antd'
+import { AppstoreOutlined, BarChartOutlined, ReloadOutlined, SafetyCertificateOutlined, SearchOutlined } from '@ant-design/icons'
+import { fetchCalls, fetchDetail, fetchSummary, fetchBlob, subscribeCalls } from './api'
 import type { CallRow, CallDetail, ProviderSummary } from './types'
-import { JsonView } from './JsonView'
+import { CallTable } from './CallTable'
+import { CallDetailDrawer } from './CallDetailDrawer'
+import { ConnectionStatus, Metrics, Sidebar } from './WorkspaceChrome'
+import type { WorkspaceView } from './WorkspaceChrome'
+import { providerInfo } from './display'
 import { Dashboard } from './Dashboard'
 import './App.css'
-
-const PROVIDER_COLORS: Record<string, string> = {
-  AnthropicMessages: 'orange',
-  OpenAiResponses: 'green',
-  OpenAiChatCompletions: 'geekblue',
-  LlmGeneric: 'blue',
-  Gemini: 'cyan',
-  Unknown: 'default',
-}
-
-function ts(ms: number): string {
-  const d = new Date(ms)
-  const hh = String(d.getHours()).padStart(2, '0')
-  const mm = String(d.getMinutes()).padStart(2, '0')
-  const ss = String(d.getSeconds()).padStart(2, '0')
-  return `${hh}:${mm}:${ss}`
-}
-
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M'
-  if (n >= 1_000) return (n / 1_000).toFixed(1) + 'k'
-  return String(n)
-}
 
 export default function App() {
   const [calls, setCalls] = useState<CallRow[]>([])
   const [summary, setSummary] = useState<ProviderSummary[]>([])
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
+  const [refreshKey, setRefreshKey] = useState(0)
+  const [error, setError] = useState('')
   const [live, setLive] = useState(false)
-  const [detail, setDetail] = useState<CallDetail | null>(null)
-  const [reqJson, setReqJson] = useState<string>('')
-  const [respJson, setRespJson] = useState<string>('')
-  const [detailLoading, setDetailLoading] = useState(false)
-  const flashRefs = useRef<Set<number>>(new Set())
+  const [view, setView] = useState<WorkspaceView>('calls')
   const [onlyLlm, setOnlyLlm] = useState(true)
-  const [view, setView] = useState<'calls' | 'dash'>('calls')
+  const [query, setQuery] = useState('')
+  const [provider, setProvider] = useState('all')
+  const [detail, setDetail] = useState<CallDetail | null>(null)
+  const [detailOpen, setDetailOpen] = useState(false)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [detailError, setDetailError] = useState('')
+  const [reqJson, setReqJson] = useState('')
+  const [respJson, setRespJson] = useState('')
+  const detailRequest = useRef(0)
 
   const refresh = useCallback(async () => {
+    setRefreshing(true)
     try {
       const [c, s] = await Promise.all([fetchCalls(80), fetchSummary()])
-      setCalls(c); setSummary(s)
-    } catch (e) {
-      console.error(e)
+      setCalls(c)
+      setSummary(s)
+      setRefreshKey((key) => key + 1)
+      setError('')
+    } catch {
+      setError('暂时无法读取记录，请确认本地 Inspector 服务已启动后重试。')
     } finally {
       setLoading(false)
+      setRefreshing(false)
     }
   }, [])
 
   useEffect(() => {
-    refresh()
-    const cleanup = subscribeCalls(
-      (c) => {
-        flashRefs.current.add(c.id)
-        setCalls((prev) => [c, ...prev].slice(0, 200))
-        setSummary((prev) => {
-          const i = prev.findIndex((p) => p.provider === c.provider)
-          if (i === -1) return prev
-          const next = [...prev]
-          const p = { ...next[i] }
-          p.calls++; p.input_tokens += c.input_tokens; p.output_tokens += c.output_tokens
-          next[i] = p
-          return next
+    void refresh()
+    return subscribeCalls((call) => {
+      setCalls((prev) => [call, ...prev.filter((row) => row.id !== call.id)].slice(0, 200))
+      setSummary((prev) => {
+        const existing = prev.find((item) => item.provider === call.provider)
+        if (!existing) return [...prev, {
+          provider: call.provider, calls: 1, input_tokens: call.input_tokens,
+          output_tokens: call.output_tokens, cache_read: call.cache_read, avg_duration_ms: call.duration_ms,
+        }]
+        return prev.map((item) => item.provider !== call.provider ? item : {
+          ...item, calls: item.calls + 1,
+          input_tokens: item.input_tokens + call.input_tokens,
+          output_tokens: item.output_tokens + call.output_tokens,
+          cache_read: item.cache_read + call.cache_read,
+          avg_duration_ms: (item.avg_duration_ms * item.calls + call.duration_ms) / (item.calls + 1),
         })
-      },
-      setLive,
-    )
-    return cleanup
+      })
+    }, setLive)
   }, [refresh])
 
   const openDetail = useCallback(async (id: number) => {
-    setDetailLoading(true); setReqJson(''); setRespJson('')
+    const current = ++detailRequest.current
+    setDetailOpen(true)
+    setDetailLoading(true)
+    setDetail(null)
+    setDetailError('')
+    setReqJson('')
+    setRespJson('')
     try {
-      const d = await fetchDetail(id)
-      setDetail(d)
-      const [rq, rs] = await Promise.all([
-        d.request_blob_ref ? fetchBlob(d.request_blob_ref).catch(() => '(blob 获取失败)') : Promise.resolve(''),
-        d.response_blob_ref ? fetchBlob(d.response_blob_ref).catch(() => '(blob 获取失败)') : Promise.resolve(''),
+      const data = await fetchDetail(id)
+      const [request, response] = await Promise.all([
+        data.request_blob_ref ? fetchBlob(data.request_blob_ref).catch(() => '请求体读取失败，请稍后重试。') : '',
+        data.response_blob_ref ? fetchBlob(data.response_blob_ref).catch(() => '响应体读取失败，请稍后重试。') : '',
       ])
-      setReqJson(rq); setRespJson(rs)
-    } catch (e) {
-      console.error(e)
+      if (current !== detailRequest.current) return
+      setDetail(data)
+      setReqJson(request)
+      setRespJson(response)
+    } catch {
+      if (current === detailRequest.current) setDetailError('调用详情读取失败，请关闭后重试。')
     } finally {
-      setDetailLoading(false)
+      if (current === detailRequest.current) setDetailLoading(false)
     }
   }, [])
 
-  const totals = useMemo(() => {
-    const known = summary.filter((s) => s.provider !== 'Unknown')
-    return {
-      calls: known.reduce((a, s) => a + s.calls, 0),
-      inTok: known.reduce((a, s) => a + s.input_tokens, 0),
-      outTok: known.reduce((a, s) => a + s.output_tokens, 0),
-      cache: known.reduce((a, s) => a + s.cache_read, 0),
-    }
-  }, [summary])
+  const totals = useMemo(() => summary.filter((s) => s.provider !== 'Unknown').reduce(
+    (acc, item) => ({
+      calls: acc.calls + item.calls, inTok: acc.inTok + item.input_tokens,
+      outTok: acc.outTok + item.output_tokens, cache: acc.cache + item.cache_read,
+    }), { calls: 0, inTok: 0, outTok: 0, cache: 0 },
+  ), [summary])
 
-  const columns: ColumnsType<CallRow> = [
-    {
-      title: '时间', dataIndex: 'ts_ms', width: 78, render: (v) => <span className="mono dim">{ts(v)}</span>,
-    },
-    {
-      title: 'Provider', dataIndex: 'provider', width: 150,
-      render: (v) => <Tag color={PROVIDER_COLORS[v] ?? 'purple'}>{v}</Tag>,
-    },
-    { title: '模型', dataIndex: 'model', width: 150, ellipsis: true, render: (v) => <span className="mono">{v || '—'}</span> },
-    {
-      title: '进程', dataIndex: 'process_name', width: 120, ellipsis: true,
-      render: (v) => { const b = (v ?? '').split('/').pop(); return <span className="dim">{b || '—'}</span> },
-    },
-    { title: 'In', dataIndex: 'input_tokens', width: 70, align: 'right', render: (v) => <span className="mono">{v ? fmtTokens(v) : '—'}</span> },
-    { title: 'Out', dataIndex: 'output_tokens', width: 70, align: 'right', render: (v) => <span className="mono">{v ? fmtTokens(v) : '—'}</span> },
-    { title: 'Cache', dataIndex: 'cache_read', width: 70, align: 'right', render: (v) => <span className="mono dim">{v ? fmtTokens(v) : '—'}</span> },
-    { title: '耗时', dataIndex: 'duration_ms', width: 70, align: 'right', render: (v) => <span className="mono dim">{v ? (v / 1000).toFixed(1) + 's' : '—'}</span> },
-    {
-      title: 'Stop', dataIndex: 'stop_reason', width: 100, ellipsis: true,
-      render: (v) => v && v !== 'unknown' ? <span className="dim">{v}</span> : <span className="dim">—</span>,
-    },
-  ]
+  const visibleCalls = useMemo(() => {
+    const needle = query.trim().toLowerCase()
+    return calls.filter((call) => {
+      if (onlyLlm && call.provider === 'Unknown') return false
+      if (provider !== 'all' && call.provider !== provider) return false
+      const info = providerInfo(call.provider)
+      return !needle || [call.model, call.process_name, call.provider, info.name, info.protocol, call.pid]
+        .some((value) => String(value ?? '').toLowerCase().includes(needle))
+    })
+  }, [calls, onlyLlm, query, provider])
+
+  const providerOptions = useMemo(() => [
+    { value: 'all', label: '全部协议' },
+    ...[...new Set(calls.map((call) => call.provider))].sort().map((value) => ({
+      value, label: `${providerInfo(value).name} · ${providerInfo(value).protocol}`,
+    })),
+  ], [calls])
 
   return (
     <div className="app">
-      <header className="topbar">
-        <div className="brand">
-          <span className="logo">◆</span> LLM Inspector
-        </div>
-        <div className="topbar-right">
-          <Segmented value={view} onChange={(v) => setView(v as typeof view)}
-            options={[{ label: '调用', value: 'calls' }, { label: '统计', value: 'dash' }]} />
-          {view === 'calls' && (
-            <Checkbox
-              checked={onlyLlm}
-              onChange={(e) => setOnlyLlm(e.target.checked)}
-            >仅 LLM 调用</Checkbox>
-          )}
-          <div className={'live ' + (live ? 'on' : '')}>
-            <span className="dot" /> {live ? 'LIVE' : 'OFFLINE'}
-          </div>
-        </div>
-      </header>
-
-      <div className="stats">
-        <Row gutter={12}>
-          <Col span={6}><div className="stat"><Statistic title="LLM 调用" value={totals.calls} /></div></Col>
-          <Col span={6}><div className="stat"><Statistic title="输入 tokens" value={fmtTokens(totals.inTok)} /></div></Col>
-          <Col span={6}><div className="stat"><Statistic title="输出 tokens" value={fmtTokens(totals.outTok)} /></div></Col>
-          <Col span={6}><div className="stat"><Statistic title="缓存命中" value={fmtTokens(totals.cache)} /></div></Col>
-        </Row>
-      </div>
-
-      <main className="list">
-        {view === 'dash' ? <Dashboard /> : loading ? (
-          <div className="center"><Spin /></div>
-        ) : calls.length === 0 ? (
-          <Empty description="暂无记录——启动 capture 后发起一次 LLM 调用" />
-        ) : (
-          <Table
-            size="small"
-            rowKey="id"
-            dataSource={onlyLlm ? calls.filter((c) => c.provider !== 'Unknown') : calls}
-            columns={columns}
-            pagination={{ pageSize: 20, showSizeChanger: false, simple: true }}
-            onRow={(r) => ({ onClick: () => openDetail(r.id), style: { cursor: 'pointer' } })}
-            rowClassName={(r) => (flashRefs.current.has(r.id) ? 'row-flash' : '')}
-          />
-        )}
-      </main>
-
-      <Drawer
-        title={detail ? `#${detail.id} · ${detail.model || detail.provider}` : '调用详情'}
-        width="min(720px, 90vw)"
-        open={!!detail || detailLoading}
-        onClose={() => setDetail(null)}
-      >
-        {detailLoading || !detail ? <div className="center"><Spin /></div> : (
-          <>
-            <div className="detail-meta">
-              <Tag color={PROVIDER_COLORS[detail.provider] ?? 'purple'}>{detail.provider}</Tag>
-              {detail.destination && <span className="mono dim">{detail.destination}</span>}
-              <span className="dim">pid {detail.pid ?? '—'}</span>
-              <span className="dim">{ts(detail.ts_ms)}</span>
-              <span className="dim">{(detail.duration_ms / 1000).toFixed(1)}s</span>
-            </div>
-            <Row gutter={12} className="detail-stats">
-              <Col span={6}><Statistic title="In" value={fmtTokens(detail.input_tokens)} /></Col>
-              <Col span={6}><Statistic title="Out" value={fmtTokens(detail.output_tokens)} /></Col>
-              <Col span={6}><Statistic title="Cache 读" value={fmtTokens(detail.cache_read)} /></Col>
-              <Col span={6}><Statistic title="Cache 写" value={fmtTokens(detail.cache_write)} /></Col>
-            </Row>
-            {detail.content_preview && (
-              <div className="preview">
-                <div className="preview-label">内容预览</div>
-                <div className="preview-text">{detail.content_preview}</div>
+      <Sidebar view={view} onChange={setView} />
+      <div className="workspace">
+        <header className="workspace-topbar">
+          <div className="breadcrumb"><span>工作空间</span><span className="breadcrumb-divider">/</span><strong>{view === 'calls' ? '调用记录' : '用量统计'}</strong></div>
+          <div className="topbar-status"><span className="local-only"><SafetyCertificateOutlined />仅本机</span><ConnectionStatus live={live} /></div>
+        </header>
+        <main className="workspace-content">
+          <section className="page-heading">
+            <div><div className="eyebrow">LLM OBSERVABILITY</div><h1>{view === 'calls' ? '调用记录' : '用量统计'}</h1>
+              <p>{view === 'calls' ? '查看每一次模型调用，读懂请求、响应与用量。' : '从调用趋势到 token 用量，了解模型的使用情况。'}</p></div>
+            <Button className="refresh-button" icon={<ReloadOutlined />} loading={refreshing} onClick={() => void refresh()}>刷新数据</Button>
+          </section>
+          {error && <Alert className="service-alert" type="warning" showIcon title={error} />}
+          <Metrics totals={totals} />
+          {view === 'dash' ? <Dashboard refreshKey={refreshKey} /> : <section className="calls-panel" aria-label="调用列表">
+            <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>最近调用</h2><span className="count-badge">{visibleCalls.length}</span></div>
+              <span className="panel-hint">点击记录查看详情</span></div>
+            <div className="list-toolbar">
+              <Input className="call-search" aria-label="搜索调用" prefix={<SearchOutlined />} placeholder="搜索模型、进程或协议…" allowClear value={query} onChange={(event) => setQuery(event.target.value)} />
+              <div className="list-filters">
+                <Select aria-label="按协议筛选" value={provider} onChange={setProvider} options={providerOptions} popupMatchSelectWidth={280} />
+                <Segmented aria-label="记录范围" value={onlyLlm ? 'llm' : 'all'} onChange={(value) => setOnlyLlm(value === 'llm')}
+                  options={[{ label: 'LLM 调用', value: 'llm' }, { label: '全部记录', value: 'all' }]} />
               </div>
-            )}
-            <Tabs
-              items={[
-                {
-                  key: 'req', label: `Request${reqJson ? ` (${fmtTokens(reqJson.length)}B)` : ''}`,
-                  children: reqJson ? <JsonView text={reqJson} name="Request" /> : <Empty description="无请求体" image={Empty.PRESENTED_IMAGE_SIMPLE} />,
-                },
-                {
-                  key: 'resp', label: 'Response',
-                  children: respJson ? <JsonView text={respJson} name="Response" /> : <Empty description="无响应体" image={Empty.PRESENTED_IMAGE_SIMPLE} />,
-                },
-              ]}
-            />
-          </>
-        )}
-      </Drawer>
+            </div>
+            <CallTable calls={visibleCalls} loading={loading} onOpen={(id) => void openDetail(id)} />
+            {!loading && calls.length === 0 && !error && <p className="capture-hint">启动 capture 后发起一次模型调用，记录会自动出现在这里。</p>}
+            <div className="panel-footer"><span><span className={live ? 'footer-dot connected' : 'footer-dot'} />{live ? '新调用自动更新' : '等待实时连接'}</span>
+              <span>时间为本地时间 · 用量单位为 tokens</span></div>
+          </section>}
+          <footer className="workspace-footer"><span>LLM Inspector</span><span><BarChartOutlined />观察调用，理解上下文。</span></footer>
+        </main>
+      </div>
+      <CallDetailDrawer open={detailOpen} detail={detail} loading={detailLoading} error={detailError} request={reqJson} response={respJson}
+        onClose={() => { detailRequest.current++; setDetailOpen(false) }} />
     </div>
   )
 }

@@ -23,12 +23,13 @@ use tower_service::Service;
 
 /// 出网模式。
 ///
-/// `ViaHttpProxy` **仅**保留给 e2e 测试注入受控出网路径（[`connector_with`]），
-/// 不存在任何生产代码路径会主动构造它。
+/// `ViaHttpProxy`/`ViaSocks5` **仅**保留给入口腿还原的出网路径（[`connector_with`]），
+/// 不存在任何生产代码路径会主动构造它们（透明捕获保存原始路径，19 号）。
 #[derive(Clone, Debug)]
 pub enum Egress {
     Direct,
     ViaHttpProxy(std::net::SocketAddr),
+    ViaSocks5(std::net::SocketAddr),
 }
 
 /// 内层连接器：按 Egress 给出一条到目标的 TCP（隧道模式下完成 CONNECT 握手）。
@@ -99,7 +100,70 @@ async fn connect(
             }
             Ok(s)
         }
+        Egress::ViaSocks5(proxy) => {
+            let mut s = TcpStream::connect(proxy).await?;
+            socks5_handshake(&mut s, &host, port).await?;
+            Ok(s)
+        }
     }
+}
+
+/// SOCKS5 客户端握手（RFC 1928，无认证）：
+/// greeting → 选法 → CONNECT(域名优先 ATYP=03) → 应答。之后为裸 TCP。
+async fn socks5_handshake(
+    s: &mut TcpStream,
+    host: &str,
+    port: u16,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // ① 打招呼：支持无认证
+    s.write_all(&[0x05, 0x01, 0x00]).await?;
+    let mut rep = [0u8; 2];
+    s.read_exact(&mut rep).await?;
+    if rep[0] != 0x05 || rep[1] != 0x00 {
+        return Err(format!("SOCKS5 代理不接受无认证（method={:#x}）", rep[1]).into());
+    }
+    // ② CONNECT 请求：域名能用 ATYP=03 就用（IP 字面量走 01/04）
+    let mut req = vec![0x05, 0x01, 0x00];
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        req.push(0x01);
+        req.extend_from_slice(&v4.octets());
+    } else if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        req.push(0x04);
+        req.extend_from_slice(&v6.octets());
+    } else {
+        let name = host.as_bytes();
+        if name.len() > 255 {
+            return Err("SOCKS5 目标域名超长".into());
+        }
+        req.push(0x03);
+        req.push(name.len() as u8);
+        req.extend_from_slice(name);
+    }
+    req.extend_from_slice(&port.to_be_bytes());
+    s.write_all(&req).await?;
+    // ③ 应答：VER REP RSV ATYP + ADDR(最大 16+2) + PORT
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head).await?;
+    if head[0] != 0x05 {
+        return Err("非 SOCKS5 应答".into());
+    }
+    if head[1] != 0x00 {
+        return Err(format!("SOCKS5 CONNECT 被拒（REP={:#x}）", head[1]).into());
+    }
+    let skip = match head[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut l = [0u8; 1];
+            s.read_exact(&mut l).await?;
+            l[0] as usize + 2
+        }
+        other => return Err(format!("SOCKS5 应答 ATYP 未知（{other:#x}）").into()),
+    };
+    let mut rest = vec![0u8; skip];
+    s.read_exact(&mut rest).await?;
+    Ok(())
 }
 
 /// 构建上游连接器（系统根 + `[h2, http/1.1]` ALPN + **永远直连**）。
