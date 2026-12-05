@@ -159,7 +159,11 @@ async fn handle(req: Request<Incoming>) -> std::result::Result<BoxedResp, std::c
             }
         }
         ("GET", "/api/summary") => {
-            let rows = q.summary_by_provider().unwrap_or_default();
+            // 44 号追加：可选 from_ms/to_ms（缺省 = 全部累计）
+            let get = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k));
+            let from = get("from_ms=").and_then(|v| v.parse::<i64>().ok());
+            let to = get("to_ms=").and_then(|v| v.parse::<i64>().ok());
+            let rows = q.summary_range(from, to).unwrap_or_default();
             (StatusCode::OK, serde_json::to_string(&rows).unwrap_or_default())
         }
         ("GET", "/") => (

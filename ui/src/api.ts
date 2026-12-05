@@ -16,8 +16,9 @@ export async function fetchDetail(id: number): Promise<CallDetail> {
   return r.json()
 }
 
-export async function fetchSummary(): Promise<ProviderSummary[]> {
-  const r = await fetch(`${API}/api/summary`)
+export async function fetchSummary(fromMs?: number, toMs?: number): Promise<ProviderSummary[]> {
+  const qs = fromMs !== undefined && toMs !== undefined ? `?from_ms=${fromMs}&to_ms=${toMs}` : ''
+  const r = await fetch(`${API}/api/summary${qs}`)
   if (!r.ok) throw new Error(`summary: ${r.status}`)
   return r.json()
 }

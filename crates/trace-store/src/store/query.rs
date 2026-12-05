@@ -108,12 +108,22 @@ impl Query {
 
     /// 聚合：按 provider 汇总（次数 / tokens / 时长）。
     pub fn summary_by_provider(&self) -> Result<Vec<ProviderSummary>> {
+        Self::summary_range(self, None, None)
+    }
+
+    /// 范围版 summary（44 号追加：调用记录页卡片加时间窗）。
+    pub fn summary_range(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+    ) -> Result<Vec<ProviderSummary>> {
         let mut stmt = self.conn.prepare(
             "SELECT provider, COUNT(*), SUM(input_tokens), SUM(output_tokens),
                     SUM(cache_read), AVG(duration_ms)
-             FROM calls GROUP BY provider ORDER BY COUNT(*) DESC",
+             FROM calls WHERE (?1 IS NULL OR ts_ms >= ?1) AND (?2 IS NULL OR ts_ms < ?2)
+             GROUP BY provider ORDER BY COUNT(*) DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map(rusqlite::params![from_ms, to_ms], |r| {
             Ok(ProviderSummary {
                 provider: r.get(0)?,
                 calls: r.get(1)?,

@@ -2,6 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, Input, Segmented, Select } from 'antd'
 import { AppstoreOutlined, BarChartOutlined, ReloadOutlined, SafetyCertificateOutlined, SearchOutlined } from '@ant-design/icons'
 import { fetchCalls, fetchDetail, fetchSummary, fetchBlob, subscribeCalls } from './api'
+
+/** 44 号追加：窗口 → [from, to)（北京时间本月起算；all = undefined） */
+function summaryRange(mode: 'month' | '3m' | '6m' | 'year' | 'all'): [number | undefined, number | undefined] {
+  if (mode === 'all') return [undefined, undefined]
+  const now = Date.now()
+  const dayMs = 86_400_000
+  const days = mode === 'month' ? 30 : mode === '3m' ? 90 : mode === '6m' ? 182 : 365
+  return [now - days * dayMs, undefined] // 开区间起点；终点不设（到最新）
+}
 import type { CallRow, CallDetail, ProviderSummary } from './types'
 import { CallTable } from './CallTable'
 import { CallDetailDrawer } from './CallDetailDrawer'
@@ -17,6 +26,8 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [refreshKey, setRefreshKey] = useState(0)
+  // 44 号追加：调用记录页四卡片时间窗（默认本月；北京时间日历）
+  const [rangeMode, setRangeMode] = useState<'month' | '3m' | '6m' | 'year' | 'all'>('month')
   const [loadingMore, setLoadingMore] = useState(false)
   const [hasMore, setHasMore] = useState(true)
   const [error, setError] = useState('')
@@ -52,7 +63,7 @@ export default function App() {
   const refresh = useCallback(async () => {
     setRefreshing(true)
     try {
-      const [c, s] = await Promise.all([fetchCalls(80), fetchSummary()])
+      const [c, s] = await Promise.all([fetchCalls(80), fetchSummary(...summaryRange(rangeMode))])
       setCalls(c)
       setHasMore(c.length >= 80) // 满页即可能还有更早的
       setSummary(s)
@@ -166,7 +177,18 @@ export default function App() {
             <Button className="refresh-button" icon={<ReloadOutlined />} loading={refreshing} onClick={() => void refresh()}>刷新数据</Button>
           </section>
           {error && <Alert className="service-alert" type="warning" showIcon title={error} />}
-          {view === 'calls' && <Metrics totals={totals} />}
+          {view === 'calls' && <>
+            <div className="dash-controls" style={{ marginBottom: 14 }}>
+              <Segmented value={rangeMode} onChange={(v) => setRangeMode(v as typeof rangeMode)}
+                options={[
+                  { label: '本月', value: 'month' }, { label: '近3月', value: '3m' },
+                  { label: '近6月', value: '6m' }, { label: '近1年', value: 'year' },
+                  { label: '全部', value: 'all' },
+                ]} />
+              <span className="dash-range">时间窗内的调用量</span>
+            </div>
+            <Metrics totals={totals} />
+          </>}
           {view === 'dash' ? <Dashboard refreshKey={refreshKey} /> : <section className="calls-panel" aria-label="调用列表">
             <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>最近调用</h2><span className="count-badge">{visibleCalls.length}</span></div>
               <span className="panel-hint">点击记录查看详情</span></div>
