@@ -149,7 +149,7 @@ export default function App() {
             <Button className="refresh-button" icon={<ReloadOutlined />} loading={refreshing} onClick={() => void refresh()}>刷新数据</Button>
           </section>
           {error && <Alert className="service-alert" type="warning" showIcon title={error} />}
-          <Metrics totals={totals} />
+          {view === 'calls' && <Metrics totals={totals} />}
           {view === 'dash' ? <Dashboard refreshKey={refreshKey} /> : <section className="calls-panel" aria-label="调用列表">
             <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>最近调用</h2><span className="count-badge">{visibleCalls.length}</span></div>
               <span className="panel-hint">点击记录查看详情</span></div>

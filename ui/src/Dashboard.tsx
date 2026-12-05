@@ -49,7 +49,10 @@ function toBuckets(rows: StatsRow[]): Bucket[] {
   for (const r of rows) {
     let b = map.get(r.bucket)
     if (!b) {
-      const label = r.bucket.length > 10 ? r.bucket.slice(5) : r.bucket
+      // 44 号：当日逐小时只显 HH:00（bucket "YYYY-MM-DD HH:00"）；day 显 MM-DD
+      const label = r.bucket.includes(' ')
+        ? r.bucket.slice(11)
+        : r.bucket.length > 10 ? r.bucket.slice(5) : r.bucket
       b = { key: r.bucket, label, byProvider: new Map(), calls: 0, inTok: 0, outTok: 0, cacheTok: 0 }
       map.set(r.bucket, b)
     }
