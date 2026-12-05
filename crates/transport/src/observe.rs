@@ -455,13 +455,18 @@ impl FlowTracker {
                         .get("stopReason")
                         .and_then(|v| v.as_str())
                         .unwrap_or("done");
+                    let model = delta
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let preview = if !text.is_empty() { &text } else { &user_prompt };
                     let record = JsonlRecord {
                         ts_ms: now_ms,
                         flow,
                         ev: JsonlEvent::LlmCall {
                             provider: d.meta.id.clone(),
-                            model: String::new(),
+                            model,
                             input_tokens: 0,
                             output_tokens: 0,
                             cache_read: 0,
