@@ -41,14 +41,16 @@ const columns: ColumnsType<CallRow> = [
   { title: '', key: 'detail', width: 32, render: () => <RightOutlined className="row-chevron" /> },
 ]
 
-export function CallTable({ calls, loading, onOpen }: {
+export function CallTable({ calls, loading, onOpen, page, pageSize = 12, total, onPageChange }: {
   calls: CallRow[]; loading: boolean; onOpen: (id: number) => void
+  page: number; pageSize?: number; total: number; onPageChange: (p: number) => void
 }) {
   return <Table<CallRow>
     className="calls-table" rowKey="id" dataSource={calls} columns={columns} loading={loading}
     scroll={{ x: 1060 }}
-    pagination={{ pageSize: 12, showSizeChanger: false, hideOnSinglePage: true,
-      showTotal: (total, range) => `第 ${range[0]}–${range[1]} 条，共 ${total} 条` }}
+    pagination={{ current: page, pageSize, total, showSizeChanger: false, hideOnSinglePage: true,
+      onChange: onPageChange,
+      showTotal: (t, range) => `第 ${range[0]}–${range[1]} 条，共 ${t} 条` }}
     locale={{ emptyText: <div className="table-empty"><CodeOutlined /><strong>没有匹配的调用</strong><span>试试其他关键词，或调整协议筛选条件。</span></div> }}
     onRow={(row) => ({
       onClick: () => onOpen(row.id), tabIndex: 0, 'aria-label': `查看 ${row.model || row.provider} 调用详情`,

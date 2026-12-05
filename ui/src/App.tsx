@@ -3,6 +3,9 @@ import { Alert, Button, Input, Segmented, Select } from 'antd'
 import { AppstoreOutlined, BarChartOutlined, ReloadOutlined, SafetyCertificateOutlined, SearchOutlined } from '@ant-design/icons'
 import { fetchCalls, fetchDetail, fetchSummary, fetchBlob, subscribeCalls } from './api'
 
+/** 每批拉取条数（12/页 × 8 页） */
+const PAGE_BATCH = 96
+
 const RANGE_LABEL: Record<string, string> = {
   month: '近一个月', '3m': '近三个月', '6m': '近六个月', year: '近一年', all: '全部',
 }
@@ -32,6 +35,7 @@ export default function App() {
   const [refreshKey, setRefreshKey] = useState(0)
   // 44 号追加：调用记录页四卡片时间窗（默认本月；北京时间日历）
   const [rangeMode, setRangeMode] = useState<'month' | '3m' | '6m' | 'year' | 'all'>('month')
+  const [page, setPage] = useState(1)
   const [loadingMore, setLoadingMore] = useState(false)
   const [hasMore, setHasMore] = useState(true)
   const [error, setError] = useState('')
@@ -81,20 +85,38 @@ export default function App() {
     }
   }, [])
 
-  const loadMore = useCallback(async () => {
-    if (loadingMore || calls.length === 0) return
+  const loadMore = useCallback(async (): Promise<boolean> => {
+    if (loadingMore || calls.length === 0) return false
     setLoadingMore(true)
+    let got = false
     try {
       const before = calls[calls.length - 1].id
-      const older = await fetchCalls(80, before)
+      const older = await fetchCalls(PAGE_BATCH, before)
       setCalls((prev) => {
         const seen = new Set(prev.map((r) => r.id))
         return [...prev, ...older.filter((r) => !seen.has(r.id))]
       })
-      setHasMore(older.length >= 80)
+      setHasMore(older.length >= PAGE_BATCH)
+      got = older.length > 0
     } catch { /* 网络闪断：保留现状，可重点 */ } finally { setLoadingMore(false) }
+    return got
   }, [calls, loadingMore])
 
+  /** 翻页驱动（44 号追加）：目标页超出已加载 → 补拉批次直到覆盖，再翻页 */
+  const changePage = useCallback(async (p: number) => {
+    const PAGE = 12
+    const need = p * PAGE
+    let guard = 0
+    while (calls.length < need && hasMore && guard++ < 50) {
+      const ok = await loadMore()
+      if (!ok) break
+    }
+    setPage(p)
+  }, [calls.length, hasMore, loadMore])
+
+  const changePageSync = useCallback((p: number) => { void changePage(p) }, [changePage])
+
+  useEffect(() => { setPage(1) }, [rangeMode, refreshKey])
   useEffect(() => {
     void refresh()
     return subscribeCalls((call) => {
@@ -158,6 +180,7 @@ export default function App() {
         .some((value) => String(value ?? '').toLowerCase().includes(needle))
     })
   }, [calls, onlyLlm, query, provider])
+  const filtered = query.trim() !== '' || provider !== 'all' || !onlyLlm
 
   const providerOptions = useMemo(() => [
     { value: 'all', label: '全部协议' },
@@ -194,7 +217,7 @@ export default function App() {
             <Metrics totals={totals} />
           </>}
           {view === 'dash' ? <Dashboard refreshKey={refreshKey} /> : <section className="calls-panel" aria-label="调用列表">
-            <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>{RANGE_LABEL[rangeMode]} 调用</h2><span className="count-badge">{totals.calls}</span><span className="panel-hint" style={{ marginLeft: 8 }}>已加载 {calls.length} / 共 {totals.calls} 次</span></div>
+            <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>{RANGE_LABEL[rangeMode]} 调用</h2><span className="count-badge">{totals.calls}</span></div>
               <span className="panel-hint">点击记录查看详情</span></div>
             <div className="list-toolbar">
               <Input className="call-search" aria-label="搜索调用" prefix={<SearchOutlined />} placeholder="搜索模型、进程或协议…" allowClear value={query} onChange={(event) => setQuery(event.target.value)} />
@@ -204,7 +227,8 @@ export default function App() {
                   options={[{ label: 'LLM 调用', value: 'llm' }, { label: '全部记录', value: 'all' }]} />
               </div>
             </div>
-            <CallTable calls={visibleCalls} loading={loading} onOpen={(id) => void openDetail(id)} />
+            <CallTable calls={visibleCalls} loading={loading} onOpen={(id) => void openDetail(id)}
+                page={page} total={filtered ? visibleCalls.length : totals.calls} onPageChange={changePageSync} />
             {!loading && calls.length === 0 && !error && <p className="capture-hint">启动 capture 后发起一次模型调用，记录会自动出现在这里。</p>}
             <div className="panel-footer"><span><span className={live ? 'footer-dot connected' : 'footer-dot'} />{live ? '新调用自动更新' : '等待实时连接'}</span>
               <span>
