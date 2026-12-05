@@ -3,6 +3,10 @@ import { Alert, Button, Input, Segmented, Select } from 'antd'
 import { AppstoreOutlined, BarChartOutlined, ReloadOutlined, SafetyCertificateOutlined, SearchOutlined } from '@ant-design/icons'
 import { fetchCalls, fetchDetail, fetchSummary, fetchBlob, subscribeCalls } from './api'
 
+const RANGE_LABEL: Record<string, string> = {
+  month: '近一个月', '3m': '近三个月', '6m': '近六个月', year: '近一年', all: '全部',
+}
+
 /** 44 号追加：窗口 → [from, to)（北京时间本月起算；all = undefined） */
 function summaryRange(mode: 'month' | '3m' | '6m' | 'year' | 'all'): [number | undefined, number | undefined] {
   if (mode === 'all') return [undefined, undefined]
@@ -190,7 +194,7 @@ export default function App() {
             <Metrics totals={totals} />
           </>}
           {view === 'dash' ? <Dashboard refreshKey={refreshKey} /> : <section className="calls-panel" aria-label="调用列表">
-            <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>最近调用</h2><span className="count-badge">{visibleCalls.length}</span></div>
+            <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>{RANGE_LABEL[rangeMode]} 调用</h2><span className="count-badge">{totals.calls}</span><span className="panel-hint" style={{ marginLeft: 8 }}>已加载 {calls.length} / 共 {totals.calls} 次</span></div>
               <span className="panel-hint">点击记录查看详情</span></div>
             <div className="list-toolbar">
               <Input className="call-search" aria-label="搜索调用" prefix={<SearchOutlined />} placeholder="搜索模型、进程或协议…" allowClear value={query} onChange={(event) => setQuery(event.target.value)} />
