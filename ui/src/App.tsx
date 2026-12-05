@@ -231,12 +231,6 @@ export default function App() {
                 page={page} total={filtered ? visibleCalls.length : totals.calls} onPageChange={changePageSync} />
             {!loading && calls.length === 0 && !error && <p className="capture-hint">启动 capture 后发起一次模型调用，记录会自动出现在这里。</p>}
             <div className="panel-footer"><span><span className={live ? 'footer-dot connected' : 'footer-dot'} />{live ? '新调用自动更新' : '等待实时连接'}</span>
-              <span>
-                {calls.length > 0 && <span className="mono secondary" style={{ marginRight: 14 }}>已加载 {calls.length} 条</span>}
-                {hasMore && calls.length > 0
-                  ? <Button size="small" loading={loadingMore} onClick={() => void loadMore()}>加载更早的调用</Button>
-                  : calls.length > 0 && <span className="secondary">已到最早记录</span>}
-              </span>
               <span>时间为本地时间 · 用量单位为 tokens</span></div>
           </section>}
           <footer className="workspace-footer"><span>LLM Inspector</span><span><BarChartOutlined />观察调用，理解上下文。</span></footer>
