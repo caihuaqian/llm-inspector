@@ -132,8 +132,10 @@ fn engine_main(source: String, cmd_rx: Receiver<Cmd>, emit_tx: SyncSender<Emitte
                 if !sessions.contains_key(&conv) {
                     if let JsEvent::Request { .. } = ev {
                         match create_accumulator(&ctx, &create, &conv, &emit_tx) {
-                            Some(s) => sessions.insert(conv.clone(), s),
-                            None => { eprintln!("[v4] 方言否决 conv={conv}"); continue; }
+                            Some(s) => {
+                                sessions.insert(conv.clone(), s);
+                            }
+                            None => continue, // 方言否决（如心跳）——不建会话
                         }
                     } else {
                         continue; // 无会话的非 Request 事件：丢弃
