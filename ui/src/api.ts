@@ -3,8 +3,9 @@ import type { CallRow, CallDetail, ProviderSummary, RangeStats } from './types'
 /** 读面后端（inspector serve）。绝对地址：vite dev 与 Tauri 产物同源适用。 */
 const API = 'http://127.0.0.1:8642'
 
-export async function fetchCalls(limit = 50): Promise<CallRow[]> {
-  const r = await fetch(`${API}/api/calls?limit=${limit}`)
+export async function fetchCalls(limit = 50, before?: number): Promise<CallRow[]> {
+  const b = before !== undefined ? `&before=${before}` : ''
+  const r = await fetch(`${API}/api/calls?limit=${limit}${b}`)
   if (!r.ok) throw new Error(`calls: ${r.status}`)
   return r.json()
 }

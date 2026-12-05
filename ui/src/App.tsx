@@ -17,6 +17,8 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [refreshKey, setRefreshKey] = useState(0)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [hasMore, setHasMore] = useState(true)
   const [error, setError] = useState('')
   const [live, setLive] = useState(false)
   // 44 号 §五.五：#calls/#stats 直达 + 切换同步 + 前进/后退导航
@@ -52,6 +54,7 @@ export default function App() {
     try {
       const [c, s] = await Promise.all([fetchCalls(80), fetchSummary()])
       setCalls(c)
+      setHasMore(c.length >= 80) // 满页即可能还有更早的
       setSummary(s)
       setRefreshKey((key) => key + 1)
       setError('')
@@ -62,6 +65,20 @@ export default function App() {
       setRefreshing(false)
     }
   }, [])
+
+  const loadMore = useCallback(async () => {
+    if (loadingMore || calls.length === 0) return
+    setLoadingMore(true)
+    try {
+      const before = calls[calls.length - 1].id
+      const older = await fetchCalls(80, before)
+      setCalls((prev) => {
+        const seen = new Set(prev.map((r) => r.id))
+        return [...prev, ...older.filter((r) => !seen.has(r.id))]
+      })
+      setHasMore(older.length >= 80)
+    } catch { /* 网络闪断：保留现状，可重点 */ } finally { setLoadingMore(false) }
+  }, [calls, loadingMore])
 
   useEffect(() => {
     void refresh()
@@ -164,6 +181,12 @@ export default function App() {
             <CallTable calls={visibleCalls} loading={loading} onOpen={(id) => void openDetail(id)} />
             {!loading && calls.length === 0 && !error && <p className="capture-hint">启动 capture 后发起一次模型调用，记录会自动出现在这里。</p>}
             <div className="panel-footer"><span><span className={live ? 'footer-dot connected' : 'footer-dot'} />{live ? '新调用自动更新' : '等待实时连接'}</span>
+              <span>
+                {calls.length > 0 && <span className="mono secondary" style={{ marginRight: 14 }}>已加载 {calls.length} 条</span>}
+                {hasMore && calls.length > 0
+                  ? <Button size="small" loading={loadingMore} onClick={() => void loadMore()}>加载更早的调用</Button>
+                  : calls.length > 0 && <span className="secondary">已到最早记录</span>}
+              </span>
               <span>时间为本地时间 · 用量单位为 tokens</span></div>
           </section>}
           <footer className="workspace-footer"><span>LLM Inspector</span><span><BarChartOutlined />观察调用，理解上下文。</span></footer>
