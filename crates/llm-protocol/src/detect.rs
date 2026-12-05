@@ -68,6 +68,12 @@ pub fn detect_provider(host: &str, path: &str) -> Provider {
     if path.starts_with("/v1beta/models") || path.starts_with("/v1alpha/models") {
         return Provider::LlmGeneric; // Gemini——v1 不实现累积器，层 4 事件裁决
     }
+    // 冒号方法泛化（2026-12-05 agy 实测）：cloudcode 系走
+    // /v1internal:generateContent——版本段各异，按方法名判定更稳
+    // （generateContent 是 Gemini 语义动词，非 LLM 端点不会用）
+    if path.contains(":generateContent") {
+        return Provider::LlmGeneric;
+    }
 
     Provider::Unknown
 }
@@ -220,6 +226,30 @@ mod tests {
         assert_ne!(
             unknown_sample_key(0, "b.com", "/abc"),
             unknown_sample_key(45 * 86_400_000, "b.com", "/abc")
+        );
+    }
+}
+
+#[cfg(test)]
+mod cloudcode_tests {
+    use super::*;
+
+    /// 2026-12-05 agy 实测：cloudcode 端点 /v1internal:* 此前判 Unknown
+    /// （samples 有样本但 calls 不入库）。
+    #[test]
+    fn cloudcode_colon_endpoints_detected() {
+        assert_eq!(
+            detect_provider("daily-cloudcode-pa.googleapis.com", "/v1internal:generateContent"),
+            Provider::LlmGeneric
+        );
+        assert_eq!(
+            detect_provider("daily-cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent?alt=sse"),
+            Provider::LlmGeneric
+        );
+        // 非生成端点仍是 Unknown（fetchConfig 等外围）
+        assert_eq!(
+            detect_provider("aicode.googleapis.com", "/v1alpha:fetchConfig"),
+            Provider::Unknown
         );
     }
 }

@@ -81,7 +81,14 @@ pub fn heartbeat(data_dir: &std::path::Path) {
     let log = data_dir.join("extension.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
         let rss = get_rss_kb();
-        let _ = writeln!(f, "[HEARTBEAT] ts={} rss={}KB", now_secs(), rss);
+        // 补盲（36 号）：心跳带 flow claim 计数——NE 给不给流一眼可见
+        let (mut acc, mut rej) = (0i32, 0i32);
+        unsafe { lis_flow_claim_stats(&mut acc, &mut rej) };
+        let _ = writeln!(
+            f,
+            "[HEARTBEAT] ts={} rss={}KB flows(acc/rej)={}/{}",
+            now_secs(), rss, acc, rej
+        );
     }
 }
 
