@@ -150,6 +150,9 @@ impl Registry {
 
 /// 一次方言会话：JS 侧 createSession 返回对象的持有者（Persistent 跨 with 存活）。
 /// feed/finish 返回 delta 的 JSON 字符串（归约在调用方）。
+///
+/// Send 声明：QuickJS runtime 要求单线程使用（无并发），不绑定线程身份——
+/// 观察者循环是单 tokio 任务独占持有，跨 await 迁移工作线程无碍。
 pub struct DialectSession {
     // 字段顺序 = drop 顺序：session 必须先于 ctx/_rt 释放
     //（rquickjs 警告：Persistent 活得比 Runtime 长 → FreeRuntime 断言崩溃）
@@ -290,6 +293,19 @@ fn inject_lis<'js>(c: &rquickjs::Ctx<'js>) -> Result<()> {
             s.as_bytes().iter().map(|&b| char::from_u32(b as u32).unwrap()).collect()
         })?,
     )?;
+    // 完整 gzip 缓冲一次性解压（载荷层：proto/SSE 字段内嵌的 gzip 块；
+    // 传输层的流式 content-encoding 由宿主增量处理，JS 不可见）
+    lis.set(
+        "gunzip",
+        Function::new(c.clone(), |s: String| -> String {
+            use std::io::Read;
+            let bytes: Vec<u8> = s.chars().map(|ch| ch as u32 as u8).collect();
+            let mut d = flate2::read::MultiGzDecoder::new(&bytes[..]);
+            let mut out = Vec::new();
+            let _ = d.read_to_end(&mut out);
+            out.iter().map(|&b| char::from_u32(b as u32).unwrap()).collect()
+        })?,
+    )?;
     // urlencoded 表单单字段提取（QuickJS 无 URLSearchParams；零 JS 对象构造，
     // 规避闭包返回值的生命周期绑定）
     lis.set(
@@ -336,6 +352,10 @@ fn percent_decode(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+
+// safety：DialectSession 单任务独占（见结构体注释）——无并发访问，
+// 仅允许任务迁移线程；QuickJS runtime 满足此约束。
+unsafe impl Send for DialectSession {}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()

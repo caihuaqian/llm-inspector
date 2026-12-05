@@ -208,6 +208,12 @@ struct FlowTracker {
     response_headers: Vec<(String, String)>,
     /// 命中的 JS 方言（32 号；provider 字段用方言 id 覆盖）
     dialect: Option<Arc<llm_inspector_dialect_js::DialectFile>>,
+    /// v3 流式方言会话（通道类：chunk 到即喂，突发边界即结账）
+    dialect_session: Option<llm_inspector_dialect_js::DialectSession>,
+    /// 通道响应增量 gunzip（传输层 content-encoding，JS 不可见）
+    dialect_gz: Option<flate2::write::MultiGzDecoder<Vec<u8>>>,
+    /// 突发累积（无 stopReason 时的 FlowEnd 兜底）
+    dialect_pending: serde_json::Value,
 }
 
 /// tracker 的 finish 结果：LLM 调用 → 记录；非 LLM → A11 月度采样素材。
@@ -410,6 +416,9 @@ impl FlowTracker {
             response_status: None,
             response_headers: Vec::new(),
             dialect,
+            dialect_session: None,
+            dialect_gz: None,
+            dialect_pending: serde_json::Value::Null,
         }
     }
 
@@ -1011,15 +1020,92 @@ pub fn spawn_observer_with_store(
                     if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
                         if t.response_started {
                             t.response_raw.extend_from_slice(bytes);
+                            // v3 流式方言：增量解压 → feed → stopReason 即结账（会话续命）
+                            if t.dialect_session.is_some() {
+                                let plain: Vec<u8> = if let Some(gz) = t.dialect_gz.as_mut() {
+                                    use std::io::Write;
+                                    let before = gz.get_ref().len();
+                                    if gz.write_all(bytes).is_err() {
+                                        Vec::new()
+                                    } else {
+                                        gz.get_ref()[before..].to_vec()
+                                    }
+                                } else {
+                                    bytes.to_vec()
+                                };
+                                if !plain.is_empty() {
+                                    let chunk_str = String::from_utf8_lossy(&plain).into_owned();
+                                    let delta_opt = t
+                                        .dialect_session
+                                        .as_mut()
+                                        .unwrap()
+                                        .feed(&chunk_str)
+                                        .ok()
+                                        .flatten();
+                                    if let Some(delta) = delta_opt {
+                                        let burst = delta
+                                            .get("stopReason")
+                                            .and_then(|v| v.as_str())
+                                            .is_some();
+                                        if burst {
+                                            let merged = merge_delta(t.dialect_pending.take(), delta);
+                                            let conv = merged
+                                                .get("conversationId")
+                                                .and_then(|v| v.as_str())
+                                                .map(|c| format!("web:{c}"));
+                                            let model = merged
+                                                .get("model")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let text = merged
+                                                .get("deltaText")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let prompt = merged
+                                                .get("userPrompt")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let preview = if !text.is_empty() { &text } else { &prompt };
+                                            let (pid, pname, dest) = flow_metas
+                                                .get(&flow.0)
+                                                .cloned()
+                                                .unwrap_or((None, None, String::new()));
+                                            store.send(llm_inspector_trace_store::StoreEvent::LlmCall {
+                                                flow: flow.0,
+                                                ts_ms: now,
+                                                pid,
+                                                process_name: pname,
+                                                destination: dest,
+                                                provider: t
+                                                    .dialect
+                                                    .as_ref()
+                                                    .map(|d| d.meta.id.clone())
+                                                    .unwrap_or_default(),
+                                                model,
+                                                input_tokens: 0,
+                                                output_tokens: 0,
+                                                cache_read: 0,
+                                                cache_write: 0,
+                                                cache_read_in_input: false,
+                                                stop_reason: "done".into(),
+                                                parser_errors: 0,
+                                                content_preview: Some(preview.chars().take(200).collect()),
+                                                duration_ms: now.saturating_sub(t.start_ms),
+                                                conversation_key: conv,
+                                                request_json: None,
+                                                response_json: None,
+                                            });
+                                            // 会话续命：突发后清 pending，session 保留
+                                        } else {
+                                            t.dialect_pending = merge_delta(t.dialect_pending.take(), delta);
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    }
-                }
-                SinkEvent::Http(HttpObsEvent::ResponseStart { flow, req, status, headers, .. }) => {
-                    if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
-                        t.response_started = true;
-                        t.response_status = Some(*status);
-                        t.response_headers = headers.clone();
-                        t.response_encoding_kind = ContentEncoding::set_from_headers(headers).kind;
                     }
                 }
                 SinkEvent::Http(HttpObsEvent::RequestComplete { flow, req }) => {
