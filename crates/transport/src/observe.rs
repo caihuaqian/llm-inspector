@@ -1064,6 +1064,12 @@ pub fn spawn_observer_with_store(
                                 };
                                 if !plain.is_empty() {
                                     let chunk_str = String::from_utf8_lossy(&plain).into_owned();
+                                    tracing::debug!(
+                                        flow = flow.0,
+                                        plain_len = plain.len(),
+                                        head = %chunk_str.chars().take(24).collect::<String>(),
+                                        "v3 feed"
+                                    );
                                     let delta_opt = t
                                         .dialect_session
                                         .as_mut()

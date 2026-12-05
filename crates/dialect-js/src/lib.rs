@@ -154,18 +154,52 @@ impl Registry {
     }
 }
 
-/// 一次方言会话：JS 侧 createSession 返回对象的持有者（Persistent 跨 with 存活）。
-/// feed/finish 返回 delta 的 JSON 字符串（归约在调用方）。
-///
-/// Send 声明：QuickJS runtime 要求单线程使用（无并发），不绑定线程身份——
-/// 观察者循环是单 tokio 任务独占持有，跨 await 迁移工作线程无碍。
+/// 会话命令（发往专属 JS 线程）
+enum SessionCmd {
+    Feed { chunk: String, reply: std::sync::mpsc::Sender<Result<Option<String>>> },
+    Finish { reply: std::sync::mpsc::Sender<Result<Option<String>>> },
+    Stop,
+}
+
+/// 在 JS 线程上调用 session 方法，返回 delta 的 JSON 字符串
+fn call_json(
+    ctx: &Context,
+    session: &Persistent<Value<'static>>,
+    name: &str,
+    chunk: &str,
+) -> Result<Option<String>> {
+    ctx.with(|c| {
+        let sess = session.clone();
+        let obj: rquickjs::Object = sess
+            .restore(&c)?
+            .into_object()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let f: Function = obj
+            .get(name)
+            .with_context(|| format!("方言会话缺 {name} 方法"))?;
+        let out: Option<Value> = if name == "feed" {
+            f.call((chunk.to_string(),))?
+        } else {
+            f.call(())?
+        };
+        match out {
+            None => Ok(None),
+            Some(v) if v.is_null() || v.is_undefined() => Ok(None),
+            Some(v) => {
+                let json_mod = c.globals().get::<_, rquickjs::Object>("JSON")?;
+                let stringify: Function = json_mod.get("stringify")?;
+                let s: String = stringify.call((v,))?;
+                Ok(Some(s))
+            }
+        }
+    })
+}
+
+/// 一次方言会话：JS 侧 createSession 的句柄。
+/// **专属线程模型**：QuickJS Context 固定线程（rquickjs update_stack_top 的
+/// 栈一致性要求），feed/finish 经命令通道进出，tokio 侧永不直接碰 JS。
 pub struct DialectSession {
-    // 字段顺序 = drop 顺序：session 必须先于 ctx/_rt 释放
-    //（rquickjs 警告：Persistent 活得比 Runtime 长 → FreeRuntime 断言崩溃）
-    session: Persistent<Value<'static>>,
-    deadline: Arc<AtomicI64>,
-    ctx: Context,
-    _rt: Runtime,
+    cmd: std::sync::mpsc::Sender<SessionCmd>,
 }
 
 /// 请求上下文（32 号 v2 接口：不传 Cookie/Auth）
@@ -176,87 +210,120 @@ pub struct ReqCtx {
 }
 
 impl DialectFile {
-    /// 建会话：createSession(req) 返回 null = 细筛不中（非 LLM 调用）
+    /// 建会话：JS 在专属线程上执行（QuickJS Context 必须固定线程——
+    /// rquickjs update_stack_top 假设同线程栈，tokio worker 迁移会死锁）。
+    /// createSession(req) 返回 null = 细筛不中。
     pub fn create_session(&self, req: &ReqCtx) -> Result<Option<DialectSession>> {
-        let rt = Runtime::new()?;
-        rt.set_memory_limit(MEMORY_LIMIT);
-        let deadline = Arc::new(AtomicI64::new(0));
-        {
-            let deadline = Arc::clone(&deadline);
-            rt.set_interrupt_handler(Some(Box::new(move || {
-                let dl = deadline.load(Ordering::Relaxed);
-                dl != 0 && now_ms() > dl
-            })));
+        let source = self.source.clone();
+        let (url, method, body) = (req.url.clone(), req.method.clone(), req.body.clone());
+        let (tx, rx) = std::sync::mpsc::channel::<Result<bool>>();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<SessionCmd>();
+        std::thread::Builder::new()
+            .name("dialect-js".into())
+            .stack_size(4 * 1024 * 1024)
+            .spawn(move || {
+                let rt = match Runtime::new() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx.send(Err(anyhow::anyhow!("JS runtime: {e}")));
+                        return;
+                    }
+                };
+                rt.set_memory_limit(MEMORY_LIMIT);
+                let ctx = match Context::full(&rt) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err(anyhow::anyhow!("JS ctx: {e}")));
+                        return;
+                    }
+                };
+                ctx.with(|c| inject_lis(&c)).ok();
+                let created: Option<Persistent<Value<'static>>> = ctx.with(|c| {
+                    let m = match Module::declare(c.clone(), "dialect", source.as_bytes())
+                        .and_then(|m| m.eval().map(|(m, _)| m))
+                    {
+                        Ok(m) => m,
+                        Err(e) => {
+                            tracing::warn!(%e, "方言模块求值失败");
+                            return None;
+                        }
+                    };
+                    let create: Function = match m.get("createSession") {
+                        Ok(f) => f,
+                        Err(_) => return None,
+                    };
+                    let req_obj = rquickjs::Object::new(c.clone()).ok()?;
+                    let _ = req_obj.set("url", url.as_str());
+                    let _ = req_obj.set("method", method.as_str());
+                    let _ = req_obj.set("body", body.as_str());
+                    let session: Option<Value> = create.call((req_obj,)).ok()?;
+                    match session {
+                        Some(v) if !v.is_null() && !v.is_undefined() => {
+                            Some(Persistent::save(&c, v))
+                        }
+                        _ => None,
+                    }
+                });
+                let _ = tx.send(Ok(created.is_some()));
+                let Some(session) = created else { return };
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        SessionCmd::Feed { chunk, reply } => {
+                            let _ = reply.send(call_json(&ctx, &session, "feed", &chunk));
+                        }
+                        SessionCmd::Finish { reply } => {
+                            let _ = reply.send(call_json(&ctx, &session, "finish", ""));
+                        }
+                        SessionCmd::Stop => break,
+                    }
+                }
+            })
+            .context("方言 JS 线程启动失败")?;
+        let ok = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .context("建会话超时")??;
+        if !ok {
+            return Ok(None); // 细筛否决
         }
-        let ctx = Context::full(&rt)?;
-        ctx.with(|c| inject_lis(&c)).ok();
-        let created = ctx.with(|c| -> Result<Option<Persistent<Value<'static>>>> {
-            let m = Module::declare(c.clone(), "dialect", self.source.as_bytes())?;
-            let (m, _p) = m.eval()?;
-            let create: Function = m.get("createSession")?;
-            let req_obj = rquickjs::Object::new(c.clone())?;
-            req_obj.set("url", req.url.as_str())?;
-            req_obj.set("method", req.method.as_str())?;
-            req_obj.set("body", req.body.as_str())?;
-            let session: Option<Value> = create.call((req_obj,))?;
-            match session {
-                None => Ok(None), // 细筛否决
-                Some(v) if v.is_null() || v.is_undefined() => Ok(None),
-                Some(v) => Ok(Some(Persistent::save(&c, v))),
-            }
-        })?;
-        Ok(created.map(|session| DialectSession {
-            session,
-            deadline,
-            ctx,
-            _rt: rt,
-        }))
+        Ok(Some(DialectSession { cmd: cmd_tx }))
     }
 }
 
 impl DialectSession {
-    /// 喂一帧（宿主已按 meta.framing 切好）；返回 delta 或 None
-    pub fn feed(&mut self, frame: &str) -> Result<Option<serde_json::Value>> {
-        self.call_method("feed", (frame,))
+    /// 喂一帧；返回 delta JSON 或 None（超时 1s 硬上限，绝不挂观察者）
+    pub fn feed(&mut self, chunk: &str) -> Result<Option<serde_json::Value>> {
+        self.call_json_cmd(|reply| SessionCmd::Feed {
+            chunk: chunk.to_string(),
+            reply,
+        })
     }
 
-    /// 流结束 flush；无 finish 方法则 None
+    /// 流结束 flush
     pub fn finish(&mut self) -> Result<Option<serde_json::Value>> {
-        self.call_method("finish", ())
+        self.call_json_cmd(|reply| SessionCmd::Finish { reply })
     }
 
-    fn call_method<A>(&mut self, name: &str, args: A) -> Result<Option<serde_json::Value>>
+    fn call_json_cmd<F>(&mut self, mk: F) -> Result<Option<serde_json::Value>>
     where
-        A: for<'js> rquickjs::function::IntoArgs<'js>,
+        F: FnOnce(std::sync::mpsc::Sender<Result<Option<String>>>) -> SessionCmd,
     {
-        self.deadline
-            .store(now_ms() + CALL_TIMEOUT_MS, Ordering::Relaxed);
-        let session = self.session.clone();
-        let r = self.ctx.with(|c| -> Result<Option<String>> {
-            let obj: rquickjs::Object = session.restore(&c)?.into_object().unwrap();
-            let f: Function = obj
-                .get(name)
-                .with_context(|| format!("方言会话缺 {name} 方法"))?;
-            let out: Option<Value> = f.call(args)?;
-            match out {
-                None => Ok(None),
-                Some(v) if v.is_null() || v.is_undefined() => Ok(None),
-                Some(v) => {
-                    let json_mod = c.globals().get::<_, rquickjs::Object>("JSON")?;
-                    let stringify: Function = json_mod.get("stringify")?;
-                    let s: String = stringify.call((v,))?;
-                    Ok(Some(s))
-                }
-            }
-        });
-        self.deadline.store(0, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cmd.send(mk(tx)).ok().context("JS 线程已退出")?;
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .context("方言调用超时（1s）")??;
         match r {
-            Err(e) => Err(e).with_context(|| "方言调用失败（超时/异常）"),
-            Ok(None) => Ok(None),
-            Ok(Some(s)) => serde_json::from_str(&s)
+            None => Ok(None),
+            Some(s) => serde_json::from_str(&s)
                 .map(Some)
                 .context("方言 delta JSON 解析失败"),
         }
+    }
+}
+
+impl Drop for DialectSession {
+    fn drop(&mut self) {
+        let _ = self.cmd.send(SessionCmd::Stop);
     }
 }
 
@@ -358,10 +425,6 @@ fn percent_decode(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
-
-// safety：DialectSession 单任务独占（见结构体注释）——无并发访问，
-// 仅允许任务迁移线程；QuickJS runtime 满足此约束。
-unsafe impl Send for DialectSession {}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
