@@ -43,21 +43,24 @@ export function ConnectionStatus({ live }: { live: boolean }) {
   </span>
 }
 
-function Metric({ title, value, note, icon, accent }: {
-  title: string; value: number; note: string; icon: ReactNode; accent?: boolean
+function Metric({ title, value, note, icon, accent, unit }: {
+  title: string; value: number; note: string; icon: ReactNode; accent?: boolean; unit?: string
 }) {
+  const u = unit ?? (title === 'LLM 调用' ? '次' : 'tokens')
   return <article className={`metric ${accent ? 'metric-accent' : ''}`}>
     <div className="metric-heading"><span>{title}</span><span className="metric-icon">{icon}</span></div>
-    <div className="metric-value" title={value.toLocaleString()}>{fmtTokens(value)}<span>{title === 'LLM 调用' ? '次' : 'tokens'}</span></div>
+    <div className="metric-value" title={value.toLocaleString()}>{unit === '%' ? value.toFixed(1) : fmtTokens(value)}<span>{u}</span></div>
     <div className="metric-note">{note}</div>
   </article>
 }
 
 export function Metrics({ totals }: { totals: { calls: number; inTok: number; outTok: number; cache: number } }) {
-  return <section className="metrics" aria-label="累计 LLM 用量">
-    <Metric title="LLM 调用" value={totals.calls} note="累计识别的模型调用" icon={<ThunderboltOutlined />} accent />
-    <Metric title="输入用量" value={totals.inTok} note="发送给模型的上下文" icon={<UploadOutlined />} />
+  const totalIn = totals.inTok + totals.cache
+  const hit = totalIn > 0 ? (totals.cache / totalIn) * 100 : 0
+  return <section className="metrics" aria-label="所选范围 LLM 用量">
+    <Metric title="LLM 调用" value={totals.calls} note="所选范围内的调用次数" icon={<ThunderboltOutlined />} accent />
+    <Metric title="输入用量" value={totalIn} note="含缓存读取与新读（上下文总量）" icon={<UploadOutlined />} />
     <Metric title="输出用量" value={totals.outTok} note="模型生成的内容" icon={<DownloadOutlined />} />
-    <Metric title="缓存读取" value={totals.cache} note="从缓存中读取的 tokens" icon={<InboxOutlined />} />
+    <Metric title="缓存命中" value={hit} unit="%" note={`缓存读取 ${fmtTokens(totals.cache)} / 输入总量 ${fmtTokens(totalIn)}`} icon={<InboxOutlined />} />
   </section>
 }

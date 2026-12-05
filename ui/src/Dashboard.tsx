@@ -257,11 +257,19 @@ export function Dashboard({ refreshKey = 0 }: { refreshKey?: number }) {
         </span>
       </div>
       <div className="dash-cards">
-        {([['LLM 调用', t?.calls ?? 0], ['输入用量', t?.input_tokens ?? 0],
-           ['输出用量', t?.output_tokens ?? 0], ['缓存读取', t?.cache_read ?? 0]] as const)
-          .map(([label, v]) => (
-            <div key={label} className="dash-card"><span>{label}</span><strong className="mono">{fmtTok(Number(v))}</strong></div>
-          ))}
+        {(() => {
+          const inTok = t?.input_tokens ?? 0, cache = t?.cache_read ?? 0
+          const hit = inTok + cache > 0 ? (cache / (inTok + cache)) * 100 : 0
+          const cards: Array<[string, string, string?]> = [
+            ['LLM 调用', fmtTok(t?.calls ?? 0)],
+            ['输入用量', fmtTok(inTok + cache), '含缓存读取与非缓存输入'],
+            ['输出用量', fmtTok(t?.output_tokens ?? 0)],
+            ['缓存命中', `${hit.toFixed(1)}%`, `缓存读取 ${fmtTok(cache)} / 输入总量 ${fmtTok(inTok + cache)}`],
+          ]
+          return cards.map(([label, v, note]) => (
+            <div key={label} className="dash-card"><span>{label}</span><strong className="mono">{v}</strong>{note ? <em className="dash-card-note">{note}</em> : null}</div>
+          ))
+        })()}
       </div>
       {loading ? <div className="dash-empty center"><Spin /></div>
         : error ? <Alert type="warning" showIcon title="统计数据读取失败，请刷新重试。" />
