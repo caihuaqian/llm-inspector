@@ -83,6 +83,12 @@ impl GeminiAccumulator {
             if Self::is_gemini_chunk(resp) {
                 return Some(resp);
             }
+            // 尾帧容忍（2026-12-05 agy 实测）：cloudcode 流末有
+            // {"response":{},"traceId":…,"metadata":{safetySignals}} 收尾帧——
+            // 合法协议尾部，视为空 chunk（不计 parser_errors）
+            if resp.as_object().is_some_and(|o| o.is_empty()) {
+                return Some(resp);
+            }
         }
         None
     }
@@ -137,10 +143,13 @@ impl GeminiAccumulator {
                     }
                 }
             }
-        } else {
-            // 非 content 字段直接覆盖
-            if let Some(cand_obj) = candidate.as_object() {
-                for (k, v) in cand_obj {
+        }
+        // candidate 层的其他字段（finishReason/index/safetyRatings…）一律覆盖
+        // （2026-12-05 agy 实测修：content 分支曾把 finishReason 扔掉——
+        //   末帧 {content, finishReason:"STOP"} 走 content 分支导致 stop 丢失）
+        if let Some(cand_obj) = candidate.as_object() {
+            for (k, v) in cand_obj {
+                if k != "content" {
                     target.insert(k.clone(), v.clone());
                 }
             }
@@ -300,5 +309,34 @@ mod tests {
     fn gemini_non_gemini_data_ignored() {
         let resp = run_sse("data: {\"choices\":[1]}\n\n");
         assert_eq!(resp.parser_errors, 1); // 非 Gemini chunk → 计错误
+    }
+}
+
+#[cfg(test)]
+mod agy_cloudcode_tests {
+    use super::*;
+
+    /// 2026-12-05 agy 实测帧序列（嵌套 response 包装 + 尾帧元数据 +
+    /// finishReason 与 content 同帧）——修复前：finishReason 丢失 + 尾帧计错。
+    #[test]
+    fn cloudcode_nested_frames_full_lifecycle() {
+        let mut acc = GeminiAccumulator::new();
+        let frames = [
+            r#"data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": "你好"}]},"index": 0}],"usageMetadata": {"promptTokenCount": 10}}}"#,
+            r#"data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": "世界"}]},"index": 0,"finishReason": "STOP"}],"usageMetadata": {"candidatesTokenCount": 2}}}"#,
+            r#"data: {"response": {},"traceId": "abc","metadata": {"safetySignals": {}}}"#,
+        ];
+        for f in frames {
+            let e = crate::sse::SseEvent {
+                event: String::new(),
+                data: serde_json::from_str(&f[6..]).unwrap_or(serde_json::Value::String(f[6..].to_string())),
+            };
+            acc.feed(&e);
+        }
+        let r = acc.finish();
+        assert_eq!(r.parser_errors, 0, "尾帧（空 response+traceId）不计错");
+        let stop = r.snapshot["candidates"][0]["finishReason"].as_str();
+        assert_eq!(stop, Some("STOP"), "finishReason 不再被 content 分支丢弃");
+        assert!(r.snapshot["_text"].as_str().unwrap_or("").contains("你好"));
     }
 }
