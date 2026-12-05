@@ -43,6 +43,8 @@ fn weight(ev: &SinkEvent) -> u32 {
 /// 观测事件汇：字节有界、满时等待（A02）。
 #[derive(Clone)]
 pub struct ObsSink {
+    /// 通道满被丢的事件数（背压可观测——静默丢弃是数据完整性事故）
+    pub dropped: Arc<std::sync::atomic::AtomicU64>,
     tx: mpsc::Sender<SinkEvent>,
     budget: Arc<Semaphore>,
 }
@@ -56,7 +58,11 @@ impl ObsSink {
     ) -> (mpsc::Receiver<SinkEvent>, Arc<Semaphore>, Self) {
         let (tx, rx) = mpsc::channel(capacity_events.max(1));
         let budget = Arc::new(Semaphore::new(budget_bytes));
-        (rx, Arc::clone(&budget), ObsSink { tx, budget })
+        (
+            rx,
+            Arc::clone(&budget),
+            ObsSink { tx, budget, dropped: Arc::default() },
+        )
     }
 
     /// 发射（等待配额——A02 满时背压；消费端归还配额）。
@@ -77,9 +83,20 @@ impl ObsSink {
     /// （比乱序好——宁可丢片由完整性标记兜底，A04/R02）。
     /// 字节配额在调用侧（FlowBudget）已扣，此处不再等待。
     pub fn emit_spawn(&self, ev: SinkEvent) {
+        use std::sync::atomic::Ordering;
         use tokio::sync::mpsc::error::TrySendError;
-        let _ = self.tx.try_send(ev); // 满/关闭：丢弃（可追溯由 FlowEnd 标记）
-        let _ = TrySendError::Full(());
+        match self.tx.try_send(ev) {
+            Ok(()) => {}
+            // 满即丢 + 计数告警（静默丢弃是数据完整性事故——16k 容量被
+            // 打穿必须被看见，2026-12-05 空快照教训）
+            Err(TrySendError::Full(_)) => {
+                let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n % 1000 == 0 {
+                    tracing::warn!(total_dropped = n, "观测通道满，事件被丢弃");
+                }
+            }
+            Err(TrySendError::Closed(_)) => {}
+        }
     }
 }
 
