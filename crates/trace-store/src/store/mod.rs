@@ -321,6 +321,7 @@ impl Writer {
         match ev {
             StoreEvent::SessionEnd { session_key, ts_end } => {
                 // conv 回收：该会话的悬空 Pending 行如实结案（stopReason=interrupted）
+                tracing::info!(session = %session_key, "v4 SessionEnd：悬空 Pending 标 interrupted");
                 self.conn.execute(
                     "UPDATE calls SET stop_reason='interrupted', completeness='Complete',
                         duration_ms=?1 - ts_ms
@@ -357,6 +358,8 @@ impl Writer {
                     rusqlite::params![flow, source, ts_start as i64, provider, model, session_key, req_ref],
                 )?;
                 let rowid = self.conn.last_insert_rowid();
+                tracing::info!(session = %session_key, call = %call_id, rowid,
+                    "v4 CallStart 落库（Pending）");
                 self.call_rows.insert((session_key, call_id), rowid);
                 Ok(())
             }
@@ -386,6 +389,8 @@ impl Writer {
                 };
                 let preview: String = response.chars().take(200).collect();
                 let resp_ref = self.write_blob(response.as_bytes());
+                tracing::info!(session = %session_key, call = %call_id, rowid,
+                    "v4 CallEnd 结案（Complete）");
                 self.conn.execute(
                     "UPDATE calls SET response_blob_ref=?1, duration_ms=?2 - ts_ms, stop_reason=?3,
                         parser_errors=?4, input_tokens=?5, output_tokens=?6, content_preview=?7,

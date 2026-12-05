@@ -27,6 +27,23 @@ func c_lis_attach_flow(
 @_silgen_name("lis_stop")
 func c_lis_stop(_ rt: UnsafeMutableRawPointer?)
 
+// 36 号补盲：flow claim 可见性——accepted/rejected 全局计数（Rust 心跳读取）
+final class FlowClaimCounter {
+    private static let lock = NSLock()
+    private static var _accepted = 0
+    private static var _rejected = 0
+    static func accept() { lock.lock(); _accepted += 1; lock.unlock() }
+    static func reject() { lock.lock(); _rejected += 1; lock.unlock() }
+    static func snapshot() -> (Int, Int) { lock.lock(); defer { lock.unlock() }; return (_accepted, _rejected) }
+}
+
+@_cdecl("lis_flow_claim_stats")
+func c_lis_flow_claim_stats(accepted: UnsafeMutablePointer<Int32>, rejected: UnsafeMutablePointer<Int32>) {
+    let (a, r) = FlowClaimCounter.snapshot()
+    accepted.pointee = Int32(a)
+    rejected.pointee = Int32(r)
+}
+
 enum ProviderError: Error {
     case rustStartFailed
     case noRemoteEndpoint
@@ -122,24 +139,30 @@ class TransparentProxyProvider: NETransparentProxyProvider {
 
     override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {
         guard let spec = self.spec, self.runtime != nil else {
+            FlowClaimCounter.reject()
             log.debug("no spec/runtime, passthrough")
             return false
         }
         guard let processInfo = ProcessInfoCache.getInfo(fromAuditToken: flow.metaData.sourceAppAuditToken) else {
+            FlowClaimCounter.reject()
             return false // 归属未知 → 放行（R05：不伪造）
         }
         guard spec.shouldIntercept(processInfo) else {
+            FlowClaimCounter.reject()
             return false // 非目标进程 → 系统直连
         }
         guard let tcpFlow = flow as? NEAppProxyTCPFlow else {
+            FlowClaimCounter.reject()
             log.debug("non-TCP flow passthrough（R05：UDP 不支持，如实放行）")
             return false
         }
         guard let remote = tcpFlow.remoteEndpoint as? NWHostEndpoint else {
+            FlowClaimCounter.reject()
             log.debug("no host endpoint, passthrough")
             return false
         }
 
+        FlowClaimCounter.accept()
         flowCounter.add(1)
         log.info("[DEATH-DIAG] intercept flow#\(self.flowCounter.load(ordering: .relaxed)) pid=\(processInfo.pid) dst=\(remote.hostname, privacy: .public):\(remote.port, privacy: .public)")
 

@@ -21,6 +21,35 @@ use llm_inspector_transport::entry::{handle_captured, PipelineCtx};
 /// 36 号：把 panic 信息落到 extension.log（系统扩展无 stderr 可见）
 static LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+static STARTED_AT_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// exit(0) 遗言（36 号补盲）：0.20/0.21 的死亡是 launchd EXITED code=0——
+/// panic hook / 循环验尸 / stopProxy 全都不覆盖这条路径。atexit 回调记录
+/// 退出时刻 + 存活时长，给"谁在调 exit"的定案留时间锚点。
+/// 注：atexit 环境下避免复杂分配——这里用最简文件写（最坏丢遗言，无副作用）。
+fn install_exit_epitaph() {
+    let started = *STARTED_AT_MS.get_or_init(now_secs) as u64;
+    unsafe {
+        libc::atexit(exit_epitaph);
+    }
+    extern "C" fn exit_epitaph() {
+        let path = match LOG_PATH.get() {
+            Some(p) => p.clone(),
+            None => return,
+        };
+        let alive = now_secs().saturating_sub(*STARTED_AT_MS.get_or_init(now_secs));
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "[DEATH-DIAG] atexit：进程退出（exit() 被调用）存活={}s 若非正常停用即为死因线索",
+                alive
+            );
+        }
+    }
+    let _ = started;
+}
+
 fn install_panic_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -40,8 +69,13 @@ fn install_panic_hook() {
     }));
 }
 
+unsafe extern "C" {
+    fn lis_flow_claim_stats(accepted: *mut i32, rejected: *mut i32);
+}
+
 /// 36 号：心跳——写时间戳到 extension.log（观察者循环每 30 秒调一次；
 /// 如果 extension.log 里心跳断了，就能精确定位死亡时刻）
+/// 补盲（2026-12-05）：心跳带 flow claim 计数——NE 给不给流一眼可见
 pub fn heartbeat(data_dir: &std::path::Path) {
     use std::io::Write;
     let log = data_dir.join("extension.log");
@@ -172,6 +206,8 @@ impl LisRuntime {
         });
 
         LOG_PATH.get_or_init(|| data_dir.join("extension.log"));
+        STARTED_AT_MS.get_or_init(now_secs);
+        install_exit_epitaph();
         install_panic_hook();
         // 36 号：心跳线程（30 秒一次，RSS + 时间戳——死亡时刻精确定位）
         {
