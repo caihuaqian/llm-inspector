@@ -109,15 +109,54 @@ async fn handle(req: Request<Incoming>) -> std::result::Result<BoxedResp, std::c
             }
         }
         ("GET", "/api/stats") => {
-            let bucket = query.split('&').find_map(|kv| kv.strip_prefix("bucket=")).unwrap_or("day");
-            let range_ms: i64 = match bucket {
-                "hour" => 48 * 3600_000,
-                "day" => 30 * 86_400_000,
-                "week" => 12 * 7 * 86_400_000,
-                _ => 365 * 86_400_000,
+            // 44 号：bucket 与范围解耦。[from_ms, to_ms) 半开；
+            // 缺省范围按 bucket：hour=今天、day=本月、week/month=本年（北京时间日历）
+            let get = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k));
+            let bucket = get("bucket=").unwrap_or("day").to_string();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let default_range = stats_default_range(&bucket, now_ms);
+            let (default_from, default_to) = match default_range {
+                Some(v) => v,
+                None => {
+                    return Ok(text_response(
+                        StatusCode::BAD_REQUEST,
+                        format!("bucket 非法：{bucket}（hour/day/week/month）\n"),
+                    ))
+                }
             };
-            let rows = q.stats(bucket, range_ms).unwrap_or_default();
-            (StatusCode::OK, serde_json::to_string(&rows).unwrap_or_default())
+            let parse_ms = |v: &str| -> Result<i64, String> {
+                v.parse::<i64>().map_err(|_| format!("非数字：{v}"))
+            };
+            let from_ms = match get("from_ms=").map(|v| parse_ms(v)) {
+                Some(Ok(v)) => v,
+                Some(Err(e)) => {
+                    return Ok(text_response(StatusCode::BAD_REQUEST, format!("from_ms {e}\n")))
+                }
+                None => default_from,
+            };
+            let to_ms = match get("to_ms=").map(|v| parse_ms(v)) {
+                Some(Ok(v)) => v,
+                Some(Err(e)) => {
+                    return Ok(text_response(StatusCode::BAD_REQUEST, format!("to_ms {e}\n")))
+                }
+                None => default_to,
+            };
+            if from_ms >= to_ms {
+                return Ok(text_response(
+                    StatusCode::BAD_REQUEST,
+                    "from_ms 必须小于 to_ms（[from, to) 半开区间）\n".to_string(),
+                ));
+            }
+            match q.stats_range(&bucket, from_ms, to_ms) {
+                Ok(rs) => (StatusCode::OK, serde_json::to_string(&rs).unwrap_or_default()),
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_string(&format!("{{\"error\":\"{e}\"}}")).unwrap_or_default(),
+                ),
+            }
         }
         ("GET", "/api/summary") => {
             let rows = q.summary_by_provider().unwrap_or_default();
@@ -216,4 +255,44 @@ fn sse_response(
     rb
         .body(StreamBody::new(stream).boxed())
         .expect("静态响应不会失败")
+}
+
+/// 44 号：bucket 的默认范围（北京时间日历：hour=今天、day=本月、week/month=本年）。
+/// 返回 None = bucket 非法。civil 数学无 chrono（北京时间 UTC+8 无夏令时）。
+fn stats_default_range(bucket: &str, now_ms: i64) -> Option<(i64, i64)> {
+    fn civil_from_days(z: i64) -> (i64, u32, u32) {
+        let z = z + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        (if m <= 2 { y + 1 } else { y }, m, d)
+    }
+    fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+        let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+    const OFF: i64 = 8 * 3600 * 1000;
+    let local = now_ms + OFF;
+    let days = local.div_euclid(86_400_000);
+    let (y, m, _d) = civil_from_days(days);
+    let day_start = |yy: i64, mm: u32, dd: u32| days_from_civil(yy, mm, dd) * 86_400_000 - OFF;
+    match bucket {
+        "hour" => Some((day_start(y, m, _d), day_start(y, m, _d) + 86_400_000)), // 今天
+        "day" => {
+            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            Some((day_start(y, m, 1), day_start(ny, nm, 1))) // 本月
+        }
+        "week" | "month" => Some((day_start(y, 1, 1), day_start(y + 1, 1, 1))), // 本年
+        _ => None,
+    }
 }
