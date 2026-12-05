@@ -34,6 +34,8 @@ pub enum StoreEvent {
         parser_errors: u32,
         content_preview: Option<String>,
         duration_ms: u64,
+        /// 会话关联键（网页版 conversationId / Responses 链 / 前缀哈希）
+        conversation_key: Option<String>,
         /// 序列化的请求 JSON（原样落盘——20 号裁定）
         request_json: Option<String>,
         /// 序列化的响应快照 JSON
@@ -299,6 +301,7 @@ impl Writer {
                 parser_errors,
                 content_preview,
                 duration_ms,
+                conversation_key,
                 request_json,
                 response_json,
             } => {
@@ -311,9 +314,9 @@ impl Writer {
                 self.conn.execute(
                     "INSERT INTO calls (flow_id, ts_ms, pid, process_name, destination, provider, model,
                         input_tokens, output_tokens, cache_read, cache_write, cache_read_in_input,
-                        stop_reason, parser_errors, content_preview, duration_ms, completeness,
+                        stop_reason, parser_errors, content_preview, duration_ms, conversation_key, completeness,
                         request_blob_ref, response_blob_ref)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                     rusqlite::params![
                         flow,
                         ts_ms as i64,
@@ -331,6 +334,7 @@ impl Writer {
                         parser_errors,
                         content_preview,
                         duration_ms as i64,
+                        conversation_key,
                         // A04：写成功即 Complete（本行 INSERT 成功执行到此处）
                         "Complete",
                         request_ref.unwrap_or_default(),
@@ -806,6 +810,7 @@ mod tests {
             parser_errors: 0,
             content_preview: Some("hello".into()),
             duration_ms: 1234,
+            conversation_key: None,
             request_json: Some(r#"{"model":"gpt-6.1"}"#.into()),
             response_json: Some(r#"{"output":[]}"#.into()),
         });

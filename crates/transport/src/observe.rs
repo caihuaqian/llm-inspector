@@ -165,6 +165,8 @@ enum JsonlEvent<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         content_preview: Option<String>,
         duration_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conversation_key: Option<String>,
     },
 }
 
@@ -461,6 +463,11 @@ impl FlowTracker {
                         .unwrap_or("")
                         .to_string();
                     let preview = if !text.is_empty() { &text } else { &user_prompt };
+                    let conv_key = delta
+                        .get("conversationId")
+                        .and_then(|v| v.as_str())
+                        .filter(|c| !c.is_empty())
+                        .map(|c| format!("web:{c}"));
                     let record = JsonlRecord {
                         ts_ms: now_ms,
                         flow,
@@ -476,6 +483,7 @@ impl FlowTracker {
                             parser_errors: 0,
                             content_preview: Some(preview.chars().take(200).collect()),
                             duration_ms: now_ms.saturating_sub(self.start_ms),
+                            conversation_key: conv_key,
                         },
                     };
                     let snapshot = serde_json::json!({
@@ -619,6 +627,7 @@ impl FlowTracker {
             .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
             .unwrap_or_default();
         let stop_str = stop.as_str().unwrap_or("").to_string();
+        let conv_key = conversation_key(request_json.as_deref());
         Finished::Llm(Box::new((
             JsonlRecord {
                 ts_ms: now_ms,
@@ -637,6 +646,7 @@ impl FlowTracker {
                         .as_str()
                         .map(|c| c.chars().take(200).collect::<String>()),
                     duration_ms,
+                    conversation_key: conv_key,
                 },
             },
             request_json,
@@ -661,6 +671,51 @@ fn merge_delta(mut a: serde_json::Value, b: serde_json::Value) -> serde_json::Va
         }
     }
     a
+}
+
+/// 会话关联键（33+ 号）：
+/// - Responses：previous_response_id 链（有则直接用）
+/// - 其余：sha256(首条用户消息文本)[:16]——同会话各轮共享消息前缀
+fn conversation_key(request_json: Option<&str>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let v: serde_json::Value = serde_json::from_str(request_json?).ok()?;
+    if let Some(prev) = v.get("previous_response_id").and_then(|p| p.as_str()) {
+        return Some(format!("resp:{prev}"));
+    }
+    let first_user_text = |msgs: &serde_json::Value| -> Option<String> {
+        let arr = msgs.as_array()?;
+        let mut first = arr.first()?.clone();
+        // Responses 形态：input[].content[] 或 role:message
+        if let Some(content) = first.get("content").and_then(|c| c.as_array()) {
+            if content.len() == 1 {
+                if let Some(inner) = content[0].get("input_text").or_else(|| content[0].get("text")) {
+                    first = serde_json::Value::String(
+                        inner.as_str().unwrap_or_default().to_string(),
+                    );
+                }
+            }
+        }
+        first.get("text")
+            .or_else(|| first.get("input_text"))
+            .or_else(|| first.get("parts"))
+            .and_then(|t| {
+                t.as_str().map(String::from).or_else(|| {
+                    // parts: [{text}]
+                    t.as_array().and_then(|a| a.first()).and_then(|p| p.get("text")).and_then(|x| x.as_str()).map(String::from)
+                })
+            })
+    };
+    let text = first_user_text(v.get("messages").or(v.get("input")).or(v.get("contents")).or(v.get("parts")).unwrap_or(&serde_json::Value::Null))?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let cap: String = text.chars().take(1024).collect();
+    Some(format!("h:{:016x}", {
+        let mut h = Sha256::new();
+        h.update(cap.as_bytes());
+        let d = h.finalize();
+        u64::from_be_bytes(d[..8].try_into().unwrap())
+    }))
 }
 
 /// 提取内容预览（Anthropic content 数组 / Responses output 数组）。
@@ -1033,6 +1088,7 @@ fn emit_llm_call(
                 parser_errors,
                 content_preview,
                 duration_ms,
+                conversation_key,
             } = &rec.ev
             {
                 let (pid, pname, dest) = flow_metas
@@ -1056,6 +1112,7 @@ fn emit_llm_call(
                     parser_errors: *parser_errors,
                     content_preview: content_preview.clone(),
                     duration_ms: *duration_ms,
+                    conversation_key: conversation_key.clone(),
                     request_json,
                     response_json: resp_json,
                 });
