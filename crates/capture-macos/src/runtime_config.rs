@@ -114,6 +114,7 @@ pub fn spawn_watcher(
             let mut last_version = u64::MAX; // 首轮必应用
             let mut last_tokens: std::collections::HashMap<String, u64> = Default::default();
             let mut last_sources: std::collections::HashMap<String, u64> = Default::default();
+            let mut last_dir_mtime_key = 0u128;
             let dir = data_dir.clone();
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
@@ -125,6 +126,7 @@ pub fn spawn_watcher(
                     &mut last_version,
                     &mut last_tokens,
                     &mut last_sources,
+                    &mut last_dir_mtime_key,
                 );
             }
         })
@@ -140,6 +142,7 @@ fn watch_tick(
     last_version: &mut u64,
     last_tokens: &mut std::collections::HashMap<String, u64>,
     last_sources: &mut std::collections::HashMap<String, u64>,
+    last_dir_mtime_key: &mut u128,
 ) {
     let cfg = match load(&config_path(data_dir)) {
         Ok(Some(c)) => c,
@@ -149,7 +152,27 @@ fn watch_tick(
             return;
         }
     };
-    // 插件源码/令牌变化检测（目录扫描每轮做——2s 轮询可接受）
+    // 三闸判变：版本号 / 插件令牌 / dialects 目录 mtime——全静默才免扫描
+    // （load_dir 每轮做会刷「方言已装载」日志并读全部 JS，2s 一次不可接受）
+    let dir_key = data_dir
+        .join("dialects")
+        .metadata()
+        .and_then(|m| m.modified())
+        .map(|t| t
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0))
+        .unwrap_or(0);
+    let tokens_now: std::collections::HashMap<String, u64> =
+        cfg.plugins.iter().map(|p| (p.id.clone(), p.reload_token)).collect();
+    if cfg.version == *last_version
+        && tokens_now == *last_tokens
+        && dir_key == *last_dir_mtime_key
+    {
+        return;
+    }
+    *last_dir_mtime_key = dir_key;
+    // 插件源码/令牌变化检测（过闸后才扫目录）
     let registry = llm_inspector_dialect_js::Registry::load_dir(&data_dir.join("dialects"));
     let sources: Vec<(llm_inspector_dialect_js::DialectMeta, String)> = registry.v4_sources();
     let mut sources_changed = false;
@@ -389,7 +412,8 @@ mod tests {
         let mut lv = u64::MAX;
         let mut lt = Default::default();
         let mut ls = Default::default();
-        watch_tick(dir.path(), &shared, &store, &None, &mut lv, &mut lt, &mut ls);
+        let mut lm = 0u128;
+        watch_tick(dir.path(), &shared, &store, &None, &mut lv, &mut lt, &mut ls, &mut lm);
         assert_eq!(shared.filters.read().unwrap().version, 1);
         assert_eq!(shared.filters.read().unwrap().filters, vec!["agy", "!slack"]);
         let applied: Applied =
@@ -400,7 +424,7 @@ mod tests {
         // 坏 JSON：维持现状（版本不动）
         atomic_write(&config_path(dir.path()), "{broken").unwrap();
         let before = shared.filters.read().unwrap().version;
-        watch_tick(dir.path(), &shared, &store, &None, &mut lv, &mut lt, &mut ls);
+        watch_tick(dir.path(), &shared, &store, &None, &mut lv, &mut lt, &mut ls, &mut lm);
         assert_eq!(shared.filters.read().unwrap().version, before, "坏配置不应用");
     }
 }
