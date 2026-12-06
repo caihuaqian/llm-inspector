@@ -10,7 +10,7 @@ use llm_inspector_trace_model::Usage;
 
 pub(crate) struct FlowTracker {
     pub(crate) provider: llm_inspector_llm_protocol::Provider,
-    pub(crate) request_body: Vec<u8>,
+    pub(crate) request_body: crate::observe::spool::SpoolBody,
     /// 层 3 body 指纹待查（路径 Unknown 时置 true，body 到手后持续重试）
     pub(crate) pending_body_check: bool,
     /// 请求体的 content-encoding（"zstd"/"gzip"/"br"/identity）
@@ -21,7 +21,7 @@ pub(crate) struct FlowTracker {
     pub(crate) response_encoding_kind: Encoding,
     /// 响应原始字节（压缩则累积此处，FlowEnd 一次性解压——照抄 claude-tap
     /// `_decode_request_body_for_trace` 的一次性解压模式，消除 O(N²)）
-    pub(crate) response_raw: Vec<u8>,
+    pub(crate) response_raw: crate::observe::spool::SpoolBody,
     /// 请求元信息（Unknown 采样分类 + LlmCall 元数据用）
     pub(crate) host: String,
     pub(crate) path: String,
@@ -224,13 +224,13 @@ impl FlowTracker {
         FlowTracker {
             provider,
             pending_body_check,
-            request_body: Vec::new(),
+            request_body: crate::observe::spool::SpoolBody::new(),
             request_encoding_kind: req_enc.kind,
             sse: p::SseParser::new(),
             acc,
             response_started: false,
             response_encoding_kind: Encoding::Identity,
-            response_raw: Vec::new(),
+            response_raw: crate::observe::spool::SpoolBody::new(),
             host: host.to_string(),
             path: path.to_string(),
             scheme: scheme.to_string(),
@@ -250,7 +250,7 @@ impl FlowTracker {
     /// 提取序列化的请求/响应 JSON（供 Store 存 blob）。
     /// 请求：从缓冲直接解析；响应：finish_and_take 顺便带出。
     fn take_raw_json(&mut self) -> (Option<String>, Option<String>) {
-        let req = serde_json::from_slice::<serde_json::Value>(&self.request_body)
+        let req = serde_json::from_slice::<serde_json::Value>(&self.request_body.read_all())
             .ok()
             .map(|v| v.to_string());
         (req, None)
@@ -267,10 +267,12 @@ impl FlowTracker {
             b.truncate(SAMPLE_CAP);
             b
         };
-        let req_decoded = decompress_once(&self.request_body, self.request_encoding_kind);
-        let req_decoded = (req_decoded != self.request_body).then_some(cap(req_decoded));
-        let resp_decoded = decompress_once(&self.response_raw, self.response_encoding_kind);
-        let resp_decoded = (resp_decoded != self.response_raw).then_some(cap(resp_decoded));
+        let req_raw = self.request_body.read_all();
+        let resp_raw = self.response_raw.read_all();
+        let req_decoded = decompress_once(&req_raw, self.request_encoding_kind);
+        let req_decoded = (req_decoded != req_raw).then_some(cap(req_decoded));
+        let resp_decoded = decompress_once(&resp_raw, self.response_encoding_kind);
+        let resp_decoded = (resp_decoded != resp_raw).then_some(cap(resp_decoded));
         let path_only = self.path.split('?').next().unwrap_or("").to_string();
         Finished::Unknown {
             host: self.host.clone(),
@@ -280,11 +282,11 @@ impl FlowTracker {
             content_type: self.content_type.clone(),
             ts_ms: now_ms,
             req_headers: self.req_headers.clone(),
-            req_body: cap(self.request_body.clone()),
+            req_body: cap(req_raw),
             req_decoded,
             resp_status: self.response_status,
             resp_headers: self.response_headers.clone(),
-            resp_body: cap(self.response_raw.clone()),
+            resp_body: cap(resp_raw),
             resp_decoded,
         }
     }
@@ -296,13 +298,13 @@ impl FlowTracker {
         }
         // 照抄 claude-tap `_decode_request_body_for_trace`：一次性解压
         // 请求体：content-encoding 解码（zstd/gzip/br → 明文）
-        let request_decoded = decompress_once(&self.request_body, self.request_encoding_kind);
+        let request_decoded = decompress_once(&self.request_body.read_all(), self.request_encoding_kind);
         let request_json = serde_json::from_slice::<serde_json::Value>(&request_decoded)
             .ok()
             .map(|v| v.to_string());
 
         // 响应体：一次性解压 + 一次性喂给 SSE parser（不再逐 chunk 解压）
-        let response_decoded = decompress_once(&self.response_raw, self.response_encoding_kind);
+        let response_decoded = decompress_once(&self.response_raw.read_all(), self.response_encoding_kind);
         for ev in self.sse.feed(&response_decoded) {
             match &mut self.acc {
                 AccKind::Anthropic(a) => a.feed(&ev),
@@ -381,9 +383,17 @@ impl FlowTracker {
         };
         let _ = now_ms;
         let duration_ms = now_ms.saturating_sub(self.start_ms);
-        let model = serde_json::from_slice::<serde_json::Value>(&self.request_body)
+        // model 提取：请求体优先；响应 snapshot（message_start.model）兜底——
+        // 45 号验收7（学 claude-tap 双侧；大请求截断/网关省字段时兜底生效）
+        let model = serde_json::from_slice::<serde_json::Value>(&self.request_body.read_all())
             .ok()
             .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+            .or_else(|| {
+                response_json
+                    .as_deref()
+                    .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                    .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+            })
             .unwrap_or_default();
         let stop_str = stop.as_str().unwrap_or("").to_string();
         let conv_key = conversation_key(request_json.as_deref());

@@ -12,6 +12,7 @@
 mod emit;
 mod events;
 mod tracker;
+pub mod spool;
 pub mod v4;
 
 pub use events::{SinkEvent, sanitize_headers};
@@ -168,7 +169,15 @@ pub fn spawn_observer_with_store(
             };
             let now = now_ms();
             let mut llm_rec: Option<JsonlRecord<'static>> = None;
-            match &ev {
+            // 原始事件行（JSONL）——先于 match 记录（match 可能 move 字段）
+            let rec = to_record(now, &ev);
+            if let (Some(f), Some(rec)) = (out.as_mut(), rec) {
+                use std::io::Write;
+                if let Ok(line) = serde_json::to_string(&rec) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+            match ev {
                 SinkEvent::Flow(ObsEvent::FlowStart { flow }) => {
                     flow_metas.insert(
                         flow.flow.0,
@@ -195,17 +204,17 @@ pub fn spawn_observer_with_store(
                         })
                         .unwrap_or_default();
                     // keep-alive 归属修复（32 号）：按 (flow, req) 记账
-                    let key = (flow.0, *req);
+                    let key = (flow.0, req);
                     // destination 修正：FlowStart 记的是 TCP 目标（环回代理腿），
                     // 真实 host 以请求头为准
                     if !host.is_empty() {
                         flow_metas.entry(flow.0).and_modify(|e| e.2 = host.clone());
                     }
-                    let mut trk = FlowTracker::new(&host, scheme, path, method, headers, now);
+                    let mut trk = FlowTracker::new(&host, &scheme, &path, &method, &headers, now);
                     // v4 路由（39 号）：meta 匹配 → (引擎索引, conversationKey)
                     if let Some(v4) = v4.as_ref() {
-                        let url = format!("{scheme}://{host}{path}");
-                        if let Some(idx) = v4.matches(&host, path, method) {
+                        let url = format!("{scheme}://{host}{}", path.as_str());
+                        if let Some(idx) = v4.matches(&host, &path, &method) {
                             let conv = v4.route_key(idx, flow.0, &url);
                             trk.v4 = Some((idx, conv));
                         }
@@ -213,16 +222,14 @@ pub fn spawn_observer_with_store(
                     trackers.insert(key, trk);
                 }
                 SinkEvent::Http(llm_inspector_trace_model::HttpObsEvent::RequestChunk { flow, req, bytes, .. }) => {
-                    if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
+                    if let Some(t) = trackers.get_mut(&(flow.0, req)) {
                         t.last_activity_ms = now;
-                        if t.request_body.len() < 4 * 1024 * 1024 {
-                            t.request_body.extend_from_slice(bytes);
-                        }
+                        t.request_body.extend_from_slice(&bytes); // 46 号：SpoolBody 自管溢写（无 4MB 截断）
                         // 层 3：路径 Unknown → body 指纹兜底（QA-04 层⑤）
                         // 大请求体分多 chunk，首个 chunk JSON 不完整 → 解析失败不关 pending
                         if t.pending_body_check && t.request_body.len() > 10 {
                             if let Some(p) =
-                                llm_inspector_llm_protocol::detect_by_body(&t.request_body)
+                                llm_inspector_llm_protocol::detect_by_body(t.request_body.head())
                             {
                                 t.pending_body_check = false; // 命了才关
                                 t.provider = p.clone();
@@ -236,12 +243,12 @@ pub fn spawn_observer_with_store(
                     }
                 }
                 SinkEvent::Http(llm_inspector_trace_model::HttpObsEvent::ResponseStart { flow, req, status, headers, .. }) => {
-                    if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
+                    if let Some(t) = trackers.get_mut(&(flow.0, req)) {
                         t.last_activity_ms = now;
                         t.response_started = true;
-                        t.response_status = Some(*status);
+                        t.response_status = Some(status);
                         t.response_headers = headers.clone();
-                        t.response_encoding_kind = ContentEncoding::set_from_headers(headers).kind;
+                        t.response_encoding_kind = ContentEncoding::set_from_headers(&headers).kind;
                         // v4 方言（39 号）：gzip 解压器就位 + 请求体已齐 → onRequest
                         if t.v4.is_some()
                             && t.response_encoding_kind == Encoding::Gzip
@@ -252,7 +259,7 @@ pub fn spawn_observer_with_store(
                         if let Some((idx, _)) = t.v4.as_ref() {
                             if let Some(v4) = v4.as_mut() {
                                 let req_str =
-                                    String::from_utf8_lossy(&t.request_body).into_owned();
+                                    String::from_utf8_lossy(&t.request_body.read_all()).into_owned();
                                 let url = format!("{}://{}{}", t.scheme, t.host, t.path);
                                 v4.on_request(*idx, flow.0, &url, &t.method, &req_str, now);
                             }
@@ -260,18 +267,18 @@ pub fn spawn_observer_with_store(
                     }
                 }
                 SinkEvent::Http(llm_inspector_trace_model::HttpObsEvent::ResponseChunk { flow, req, bytes, .. }) => {
-                    if let Some(t) = trackers.get_mut(&(flow.0, *req)) {
+                    if let Some(t) = trackers.get_mut(&(flow.0, req)) {
                         if t.response_started {
                             t.last_activity_ms = now;
                             // 照抄 claude-tap：只累积原始字节（O(1)/chunk），
                             // FlowEnd 一次性解压（finish_and_take 里处理）
-                            t.response_raw.extend_from_slice(bytes);
+                            t.response_raw.extend_from_slice(&bytes);
                             // v4 方言：增量解压 → onResponseChunk（会话在引擎侧）
                             if t.v4.is_some() {
                                 let plain: Vec<u8> = if let Some(gz) = t.dialect_gz.as_mut() {
                                     use std::io::Write;
                                     let before = gz.get_ref().len();
-                                    if gz.write_all(bytes).is_err() {
+                                    if gz.write_all(&bytes).is_err() {
                                         Vec::new()
                                     } else {
                                         gz.get_ref()[before..].to_vec()
@@ -301,10 +308,18 @@ pub fn spawn_observer_with_store(
                     }
                 }
                 SinkEvent::Http(llm_inspector_trace_model::HttpObsEvent::RequestComplete { flow, req }) => {
-                    if let Some(t) = trackers.remove(&(flow.0, *req)) {
+                    if let Some(t) = trackers.remove(&(flow.0, req)) {
                         full_mode_snapshot(&t, flow.0, now, &flow_metas, &store);
-                        llm_rec =
-                            emit_llm_call(flow.0, t.finish_and_take(now, flow.0), &flow_metas, &store);
+                        // 46 号评审#6：finish 读回+解压+解析是同步重 IO——
+                        // spawn_blocking 避免卡 Tokio worker（与转发共享 runtime）
+                        let metas = flow_metas.clone();
+                        let store2 = store.clone();
+                        llm_rec = tokio::task::spawn_blocking(move || {
+                            emit_llm_call(flow.0, t.finish_and_take(now, flow.0), &metas, &store2)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
                     }
                 }
                 SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
@@ -322,20 +337,18 @@ pub fn spawn_observer_with_store(
                                 }
                             }
                             full_mode_snapshot(&t, k.0, now, &flow_metas, &store);
-                            llm_rec =
-                                emit_llm_call(k.0, t.finish_and_take(now, k.0), &flow_metas, &store);
+                            let metas = flow_metas.clone();
+                            let store2 = store.clone();
+                            llm_rec = tokio::task::spawn_blocking(move || {
+                                emit_llm_call(k.0, t.finish_and_take(now, k.0), &metas, &store2)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
                         }
                     }
                 }
                 _ => {} // WsFrame / 流级 Chunk：仅 jsonl 记录（35 号 TODO 未实施）
-            }
-            // 原始事件行（JSONL）
-            let rec = to_record(now, &ev);
-            if let (Some(f), Some(rec)) = (out.as_mut(), rec) {
-                use std::io::Write;
-                if let Ok(line) = serde_json::to_string(&rec) {
-                    let _ = writeln!(f, "{line}");
-                }
             }
             if let (Some(f), Some(rec)) = (out.as_mut(), llm_rec) {
                 use std::io::Write;

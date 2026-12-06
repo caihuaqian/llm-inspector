@@ -131,6 +131,20 @@ pub struct Store {
     cfg_unknown_policy: UnknownPolicy,
 }
 
+/// 46 号：观察者结账移 spawn_blocking 需要跨 move 持有 Store。
+/// 克隆只复制发送端（handle 留原件独有——close 语义归原件，克隆 drop 不 join）。
+impl Clone for Store {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            handle: None,
+            db_path: self.db_path.clone(),
+            blobs_dir: self.blobs_dir.clone(),
+            cfg_unknown_policy: self.cfg_unknown_policy,
+        }
+    }
+}
+
 impl Store {
     /// 默认配置打开（A11 采样；兼容旧调用方）。
     pub fn open(base: &Path) -> Result<Self> {

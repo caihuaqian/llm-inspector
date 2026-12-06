@@ -208,6 +208,10 @@ impl LisRuntime {
             ws_connector: None,
         });
 
+        // 46 号：观测体溢写目录（显式指定 + 写探针——评审#2，避开 sysext $TMPDIR）
+        if let Err(e) = llm_inspector_transport::observe::spool::set_spool_dir(data_dir.join("tmp")) {
+            tracing::warn!(error = %e, "溢写目录探针失败（回退 $TMPDIR）");
+        }
         LOG_PATH.get_or_init(|| data_dir.join("extension.log"));
         STARTED_AT_MS.get_or_init(now_secs);
         // SIGPIPE 必须忽略（2026-12-05 lldb 定案）：Rust staticlib 链进 Swift 壳
