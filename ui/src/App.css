@@ -164,3 +164,56 @@
 @media (max-width: 760px) { .sidebar { width: 70px; padding: 23px 10px 16px; } .brand { margin: 0 0 32px; justify-content: center; } .brand > span, .nav-section-label, .nav-item > span:not(.anticon), .workspace-note, .workspace-id { display: none; } .brand-icon { width: 42px; height: 42px; flex-basis: 42px; } .nav-item { justify-content: center; padding: 14px; } .workspace { margin-left: 70px; width: calc(100% - 70px); } .workspace-topbar { height: 62px; padding-inline: 20px; } .workspace-content { padding: 23px 20px; } .local-only { display: none; } .page-heading h1 { font-size: 25px; } .page-heading p { max-width: 230px; font-size: 13px; } .eyebrow { font-size: 9px; } .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 22px; } .metric-note { font-size: 11px; } .panel-heading { padding: 18px 17px 0; } .panel-hint { display: none; } .list-toolbar { padding: 17px; } .call-search { width: 100%; flex-basis: 100%; } .list-filters { width: 100%; justify-content: space-between; gap: 8px; } .list-filters .ant-select { width: 135px; } .list-filters .ant-segmented { font-size: 11px; } .panel-footer { padding: 13px 17px; } .panel-footer > span:last-child { display: none; } .workspace-footer > span:last-child { display: none; } .dash-bar { padding: 18px; flex-wrap: wrap; } .dash-chart { padding: 20px; } }
 @media (max-width: 450px) { .workspace-topbar { padding-inline: 14px; } .workspace-content { padding: 22px 14px; } .breadcrumb { font-size: 12px; gap: 10px; } .connection-status { font-size: 11px; padding: 5px 8px; } .page-heading { flex-wrap: wrap; gap: 15px; } .refresh-button.ant-btn { height: 32px; font-size: 12px; } .metric { padding: 13px; } .metric-heading { font-size: 12px; } .metric-icon { width: 23px; height: 23px; font-size: 13px; } .metric-value { font-size: 25px; gap: 5px; } .metric-value > span { font-size: 10px; } .metric-note { font-size: 10px; } .list-filters { flex-wrap: wrap; } .list-filters .ant-select { flex: 1; min-width: 120px; } .call-drawer .ant-drawer-body { padding: 20px; } .detail-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 0; } .detail-stats > div:nth-child(2) { border: 0; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; } }
+
+/* ――― 47 号 A：详情「内容」页签 ――― */
+.cc-root { display: flex; flex-direction: column; gap: 14px; }
+.cc-search { display: flex; align-items: center; gap: 10px; }
+.cc-search .ant-input-affix-wrapper { max-width: 320px; }
+.cc-search-note { font-size: 12px; color: var(--text-dim); }
+.cc-section { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.cc-section-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; background: rgba(29, 69, 168, 0.04); }
+.cc-section-toggle { display: inline-flex; align-items: center; gap: 8px; border: 0; background: none; font-size: 14px; font-weight: 600; color: var(--text); cursor: pointer; padding: 0; }
+.cc-chevron { display: inline-block; transition: transform .15s; color: var(--text-dim); font-size: 12px; }
+.cc-chevron.open { transform: rotate(90deg); }
+.cc-count { font-size: 12px; color: var(--text-dim); background: var(--border); border-radius: 8px; padding: 0 8px; }
+.cc-hint { padding: 10px 12px; font-size: 13px; color: var(--text-dim); margin: 0; }
+.cc-msg { display: flex; gap: 10px; padding: 10px 12px; border-top: 1px solid var(--border); }
+.cc-msg-head { flex: 0 0 auto; padding-top: 2px; }
+.cc-msg .ant-tag { margin-inline-end: 0; }
+.role-user { color: #1d45a8; background: rgba(29, 69, 168, .08); }
+.role-assistant, .role-model { color: #277a60; background: rgba(39, 122, 96, .08); }
+.role-system, .role-developer { color: #b96b3c; background: rgba(185, 107, 60, .08); }
+.cc-block { flex: 1; min-width: 0; }
+.cc-block.think .cc-pre { color: #7563ae; background: rgba(117, 99, 174, .05); }
+.cc-block.call, .cc-block.result { border-left: 2px solid var(--border); padding-left: 10px; }
+.cc-block-tag { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.cc-meta { font-size: 12px; color: var(--text-dim); }
+.cc-text { position: relative; }
+.cc-pre { margin: 0; font-size: 13px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; font-family: inherit; }
+.cc-block .cc-pre { font-family: SF Mono, Menlo, monospace; font-size: 12.5px; background: rgba(0, 0, 0, .02); border-radius: 8px; padding: 8px 10px; }
+.cc-tool { padding: 10px 12px; border-top: 1px solid var(--border); }
+.cc-tool-name { font-weight: 600; font-size: 13px; }
+.cc-tool-desc { font-size: 13px; color: var(--text-dim); margin: 4px 0; }
+.cc-tool details { font-size: 12.5px; }
+.cc-tool summary { cursor: pointer; color: var(--text-dim); }
+
+/* ――― 47 号 B：模型汇总 + 图例开关 ――― */
+.dash-models { margin-top: 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+.dash-models .panel-heading { margin-bottom: 8px; }
+.dash-models .panel-title { display: flex; align-items: baseline; gap: 10px; }
+button.dash-legend-item { border: 0; background: none; cursor: pointer; padding: 2px 4px; border-radius: 6px; }
+button.dash-legend-item.muted { opacity: .35; text-decoration: line-through; }
+.drill-banner { margin-bottom: 12px; }
+
+/* ――― 48 号：运行设置 ――― */
+.settings { display: flex; flex-direction: column; gap: 14px; max-width: 780px; }
+.settings-head { display: flex; align-items: baseline; gap: 12px; }
+.settings-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.settings-row { display: flex; align-items: center; gap: 12px; }
+.settings-label { font-size: 13px; color: var(--text-dim); flex: 0 0 auto; }
+.settings-actions { display: flex; align-items: center; gap: 10px; padding: 4px 0 12px; }
+.rule-list { display: flex; flex-direction: column; gap: 6px; }
+.rule-row { display: flex; align-items: center; gap: 10px; }
+.rule-value { font-size: 13px; background: rgba(29, 69, 168, .05); border-radius: 6px; padding: 2px 8px; }
+.rule-add { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rule-input { max-width: 260px; }

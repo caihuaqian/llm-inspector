@@ -1,11 +1,11 @@
 import type { ReactNode } from 'react'
 import {
-  AppstoreOutlined, BarChartOutlined, DatabaseOutlined, DesktopOutlined,
+  AppstoreOutlined, BarChartOutlined, DatabaseOutlined, DesktopOutlined, SettingOutlined,
   InboxOutlined, ThunderboltOutlined, UploadOutlined, DownloadOutlined,
 } from '@ant-design/icons'
 import { fmtTokens } from './display'
 
-export type WorkspaceView = 'calls' | 'dash'
+export type WorkspaceView = 'calls' | 'dash' | 'settings'
 
 export function Sidebar({ view, onChange }: {
   view: WorkspaceView; onChange: (view: WorkspaceView) => void
@@ -27,6 +27,11 @@ export function Sidebar({ view, onChange }: {
           aria-label="用量统计"
           aria-current={view === 'dash' ? 'page' : undefined} onClick={() => onChange('dash')}>
           <BarChartOutlined /><span>用量统计</span>
+        </button>
+        <button className={view === 'settings' ? 'nav-item active' : 'nav-item'}
+          aria-label="运行设置"
+          aria-current={view === 'settings' ? 'page' : undefined} onClick={() => onChange('settings')}>
+          <SettingOutlined /><span>运行设置</span>
         </button>
       </nav>
       <div className="sidebar-bottom">

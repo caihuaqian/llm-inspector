@@ -29,5 +29,5 @@ pub fn source_from_process(path: &str) -> String {
     path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(path).to_string()
 }
 pub use schema::init_db;
-pub use store::{StoreConfig, UnknownPolicy};
-pub use store::{CallDetail, CallRow, Query, Store, StoreEvent};
+pub use store::{SamplesCfg, StoreConfig, UnknownPolicy};
+pub use store::{CallDetail, CallFilter, CallRow, ModelSummary, Query, Store, StoreEvent};

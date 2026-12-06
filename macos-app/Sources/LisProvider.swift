@@ -27,6 +27,16 @@ func c_lis_attach_flow(
 @_silgen_name("lis_stop")
 func c_lis_stop(_ rt: UnsafeMutableRawPointer?)
 
+// 48 号：过滤规则热读取（Rust watcher 更新，本 provider 每流比对版本号）
+@_silgen_name("lis_filters_version")
+func c_lis_filters_version() -> UInt64
+
+@_silgen_name("lis_current_filters_json")
+func c_lis_current_filters_json() -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("lis_free_cstring")
+func c_lis_free_cstring(_ s: UnsafeMutablePointer<CChar>?)
+
 // 36 号补盲：flow claim 可见性——accepted/rejected 全局计数（Rust 心跳读取）
 final class FlowClaimCounter {
     private static let lock = NSLock()
@@ -69,6 +79,26 @@ class TransparentProxyProvider: NETransparentProxyProvider {
     }
     private var runtime: UnsafeMutableRawPointer?
     private var spec: InterceptConf?
+    /// 48 号：当前 spec 对应的 Rust 过滤版本（变了才重拉 JSON——每流零解析开销）
+    private var specVersion: UInt64 = UInt64.max
+    private let specLock = NSLock()
+
+    /// 热更新后的过滤规则（Rust watcher 写、本方法读；失败沿用旧规则）。
+    private func currentSpec() -> InterceptConf? {
+        specLock.lock()
+        defer { specLock.unlock() }
+        let v = c_lis_filters_version()
+        if let cached = spec, v == specVersion { return cached }
+        guard let json = c_lis_current_filters_json() else { return spec }
+        defer { c_lis_free_cstring(json) }
+        let filters = String(cString: json)
+            .data(using: .utf8)
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String] } ?? []
+        specVersion = v
+        spec = InterceptConf(actions: filters)
+        log.info("48 号：过滤规则已热更新 v\(v, privacy: .public) rules=\(filters, privacy: .public)")
+        return spec
+    }
 
     override func startProxy(options: [String: Any]? = nil) async throws {
         log.info("starting LLM Inspector provider...")
@@ -78,7 +108,9 @@ class TransparentProxyProvider: NETransparentProxyProvider {
         let filterActions = config?["filter"] as? [String] ?? []
         let dataDir = config?["data_dir"] as? String
             ?? NSHomeDirectory().appending("/.llm-inspector")
+        // 48 号：boot 用 CLI 下发规则；运行中由 Rust watcher 热更新（currentSpec）
         self.spec = InterceptConf(actions: filterActions)
+        self.specVersion = UInt64.max // 强制首流时重拉一次（watcher 可能已应用新配置）
 
         // 存储策略（33 号）：0=sample 1=full 2=off
         let policyNum: Int32
@@ -138,7 +170,8 @@ class TransparentProxyProvider: NETransparentProxyProvider {
     }
 
     override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {
-        guard let spec = self.spec, self.runtime != nil else {
+        // 48 号：规则经 Rust watcher 热更新（对之后的新连接生效；旧连接不受影响）
+        guard let spec = currentSpec(), self.runtime != nil else {
             FlowClaimCounter.reject()
             log.debug("no spec/runtime, passthrough")
             return false

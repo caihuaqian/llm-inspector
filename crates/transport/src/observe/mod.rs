@@ -130,7 +130,7 @@ pub fn spawn_observer_with_store(
     mut rx: mpsc::Receiver<SinkEvent>,
     jsonl_path: Option<&std::path::Path>,
     store: llm_inspector_trace_store::Store,
-    mut v4: Option<V4Dispatcher>,
+    v4: Option<v4::SharedV4>,
 ) -> anyhow::Result<()> {
     let mut out = match jsonl_path {
         Some(p) => Some(open_jsonl(p)?),
@@ -161,8 +161,10 @@ pub fn spawn_observer_with_store(
                     // 35 号 idle-flush：通道腿空闲≥3s → checkpoint 样本落盘
                     checkpoint_idle_trackers(&mut trackers, &store, &flow_metas);
                     // 39 号 v4：onTick 节流 + conv 超时回收 + emit 消费（两段写）
-                    if let Some(v4) = v4.as_mut() {
-                        v4.on_tick(now_ms(), &store);
+                    if let Some(v4) = &v4 {
+                        if let Ok(mut g) = v4.write() {
+                            g.on_tick(now_ms(), &store);
+                        }
                     }
                     continue;
                 }
@@ -212,10 +214,10 @@ pub fn spawn_observer_with_store(
                     }
                     let mut trk = FlowTracker::new(&host, &scheme, &path, &method, &headers, now);
                     // v4 路由（39 号）：meta 匹配 → (引擎索引, conversationKey)
-                    if let Some(v4) = v4.as_ref() {
+                    if let Some(v4g) = v4.as_ref().and_then(|g| g.read().ok()) {
                         let url = format!("{scheme}://{host}{}", path.as_str());
-                        if let Some(idx) = v4.matches(&host, &path, &method) {
-                            let conv = v4.route_key(idx, flow.0, &url);
+                        if let Some(idx) = v4g.matches(&host, &path, &method) {
+                            let conv = v4g.route_key(idx, flow.0, &url);
                             trk.v4 = Some((idx, conv));
                         }
                     }
@@ -257,11 +259,13 @@ pub fn spawn_observer_with_store(
                             t.dialect_gz = Some(flate2::write::MultiGzDecoder::new(Vec::new()));
                         }
                         if let Some((idx, _)) = t.v4.as_ref() {
-                            if let Some(v4) = v4.as_mut() {
-                                let req_str =
-                                    String::from_utf8_lossy(&t.request_body.read_all()).into_owned();
-                                let url = format!("{}://{}{}", t.scheme, t.host, t.path);
-                                v4.on_request(*idx, flow.0, &url, &t.method, &req_str, now);
+                            if let Some(shared) = &v4 {
+                                    if let Ok(mut g) = shared.write() {
+                                        let req_str =
+                                            String::from_utf8_lossy(&t.request_body.read_all()).into_owned();
+                                        let url = format!("{}://{}{}", t.scheme, t.host, t.path);
+                                        g.on_request(*idx, flow.0, &url, &t.method, &req_str, now);
+                                    }
                             }
                         }
                     }
@@ -290,16 +294,18 @@ pub fn spawn_observer_with_store(
                                     let chunk_str =
                                         String::from_utf8_lossy(&plain).into_owned();
                                     if let Some((idx, conv)) = t.v4.clone() {
-                                        if let Some(v4) = v4.as_mut() {
-                                            v4.dispatch(
-                                                idx,
-                                                &conv,
-                                                llm_inspector_dialect_js::v4::JsEvent::ResponseChunk {
-                                                    ts: now,
-                                                    flow: flow.0,
-                                                    chunk: chunk_str,
-                                                },
-                                            );
+                                        if let Some(shared) = &v4 {
+                                            if let Ok(mut g) = shared.write() {
+                                                g.dispatch(
+                                                    idx,
+                                                    &conv,
+                                                    llm_inspector_dialect_js::v4::JsEvent::ResponseChunk {
+                                                        ts: now,
+                                                        flow: flow.0,
+                                                        chunk: chunk_str,
+                                                    },
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -332,8 +338,10 @@ pub fn spawn_observer_with_store(
                     for k in keys {
                         if let Some(t) = trackers.remove(&k) {
                             if let Some((idx, conv)) = t.v4.as_ref() {
-                                if let Some(v4) = v4.as_mut() {
-                                    v4.flow_close(conv, flow.0, now);
+                                if let Some(shared) = &v4 {
+                                    if let Ok(mut g) = shared.write() {
+                                        g.flow_close(conv, flow.0, now);
+                                    }
                                 }
                             }
                             full_mode_snapshot(&t, k.0, now, &flow_metas, &store);

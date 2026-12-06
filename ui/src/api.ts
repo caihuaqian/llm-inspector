@@ -1,13 +1,35 @@
-import type { CallRow, CallDetail, ProviderSummary, RangeStats } from './types'
+import type { CallRow, CallDetail, ProviderSummary, RangeStats, ModelSummaryResp, RuntimeConfigResp, RuntimeConfig } from './types'
 
 /** 读面后端（inspector serve）。绝对地址：vite dev 与 Tauri 产物同源适用。 */
 const API = 'http://127.0.0.1:8642'
 
-export async function fetchCalls(limit = 50, before?: number): Promise<CallRow[]> {
-  const b = before !== undefined ? `&before=${before}` : ''
-  const r = await fetch(`${API}/api/calls?limit=${limit}${b}`)
+/** 47 号：服务端筛选（模型下钻不做客户端假筛选）。 */
+export interface CallQuery {
+  before?: number
+  model?: string
+  from_ms?: number
+  to_ms?: number
+}
+
+export async function fetchCalls(limit = 50, q: CallQuery = {}): Promise<CallRow[]> {
+  const params = new URLSearchParams({ limit: String(limit) })
+  if (q.before !== undefined) params.set('before', String(q.before))
+  if (q.model) params.set('model', q.model)
+  if (q.from_ms !== undefined) params.set('from_ms', String(q.from_ms))
+  if (q.to_ms !== undefined) params.set('to_ms', String(q.to_ms))
+  const r = await fetch(`${API}/api/calls?${params}`)
   if (!r.ok) throw new Error(`calls: ${r.status}`)
   return r.json()
+}
+
+export async function fetchCallsCount(q: CallQuery = {}): Promise<number> {
+  const params = new URLSearchParams()
+  if (q.model) params.set('model', q.model)
+  if (q.from_ms !== undefined) params.set('from_ms', String(q.from_ms))
+  if (q.to_ms !== undefined) params.set('to_ms', String(q.to_ms))
+  const r = await fetch(`${API}/api/calls-count?${params}`)
+  if (!r.ok) throw new Error(`calls-count: ${r.status}`)
+  return (await r.json()).count
 }
 
 export async function fetchDetail(id: number): Promise<CallDetail> {
@@ -41,9 +63,43 @@ export function subscribeCalls(onCall: (c: CallRow) => void, onState?: (up: bool
   return () => es.close()
 }
 
-/** 44 号：范围统计（bucket × [fromMs, toMs) 半开，北京时间）。 */
-export async function fetchStats(bucket: string, fromMs: number, toMs: number, signal?: AbortSignal): Promise<RangeStats> {
-  const r = await fetch(`${API}/api/stats?bucket=${bucket}&from_ms=${fromMs}&to_ms=${toMs}`, { signal })
+/** 44 号：范围统计（bucket × [fromMs, toMs) 半开，北京时间）。
+ * 47 号：dim = provider | model（序列维度）。 */
+export async function fetchStats(bucket: string, fromMs: number, toMs: number, dim: 'provider' | 'model' = 'provider', signal?: AbortSignal): Promise<RangeStats> {
+  const r = await fetch(`${API}/api/stats?bucket=${bucket}&from_ms=${fromMs}&to_ms=${toMs}&dim=${dim}`, { signal })
   if (!r.ok) throw new Error(`stats: ${r.status}`)
   return r.json()
+}
+
+/** 47 号 B：模型汇总表 + 命中率口径（同范围）。 */
+export async function fetchModelSummary(fromMs: number, toMs: number, signal?: AbortSignal): Promise<ModelSummaryResp> {
+  const r = await fetch(`${API}/api/model-summary?from_ms=${fromMs}&to_ms=${toMs}`, { signal })
+  if (!r.ok) throw new Error(`model-summary: ${r.status}`)
+  return r.json()
+}
+
+/** 48 号：运行配置（读回 = 已保存 + 实际生效两份）。 */
+export async function fetchRuntimeConfig(): Promise<RuntimeConfigResp> {
+  const r = await fetch(`${API}/api/runtime-config`)
+  if (!r.ok) throw new Error(`runtime-config: ${r.status}`)
+  return r.json()
+}
+
+export async function putRuntimeConfig(cfg: RuntimeConfig): Promise<{ ok: boolean; error?: string }> {
+  const r = await fetch(`${API}/api/runtime-config`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(cfg),
+  })
+  if (r.ok) return { ok: true }
+  const detail = await r.text().catch(() => '')
+  return { ok: false, error: detail || `HTTP ${r.status}` }
+}
+
+/** 48 号：请求重载某插件（文件通道，实际执行在扩展进程的 watcher）。 */
+export async function reloadPlugin(id: string): Promise<{ ok: boolean; error?: string }> {
+  const r = await fetch(`${API}/api/plugins/${encodeURIComponent(id)}/reload`, { method: 'POST' })
+  if (r.ok) return { ok: true }
+  const detail = await r.text().catch(() => '')
+  return { ok: false, error: detail || `HTTP ${r.status}` }
 }

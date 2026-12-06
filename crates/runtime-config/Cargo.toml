@@ -1,0 +1,16 @@
+[package]
+name = "llm-inspector-runtime-config"
+description = "48 号：运行配置 schema（serve 写 / 扩展 watcher 读——两进程共用的单一事实源）"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "llm_inspector_runtime_config"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

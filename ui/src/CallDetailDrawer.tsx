@@ -2,6 +2,7 @@ import { Alert, Drawer, Empty, Spin, Tabs } from 'antd'
 import { ClockCircleOutlined, CodeOutlined, GlobalOutlined } from '@ant-design/icons'
 import type { CallDetail } from './types'
 import { JsonView } from './JsonView'
+import { CallContentView } from './CallContentView'
 import { ProviderBadge } from './CallTable'
 import { durationLabel, fmtTokens, processLabel, providerInfo, timeLabel } from './display'
 
@@ -9,6 +10,10 @@ export function CallDetailDrawer({ open, detail, loading, error, request, respon
   open: boolean; detail: CallDetail | null; loading: boolean; error: string;
   request: string; response: string; onClose: () => void
 }) {
+  // 47 号：默认「内容」页签——先读内容、再看 JSON；用法量沿用抽屉上方现有口径
+  const contentTab = detail
+    ? { key: 'content', label: '内容', children: <CallContentView detail={detail} request={request} response={response} /> }
+    : null
   const body = (text: string, name: string) => text
     ? <JsonView key={`${detail?.id}-${name}`} text={text} name={name} />
     : <Empty description={`未保存${name === 'Request' ? '请求' : '响应'}体`} image={Empty.PRESENTED_IMAGE_SIMPLE} />
@@ -33,6 +38,7 @@ export function CallDetailDrawer({ open, detail, loading, error, request, respon
       {detail.parser_errors > 0 && <Alert className="detail-alert" type="warning" showIcon title={`此调用有 ${detail.parser_errors} 个解析错误，原始数据仍可查看。`} />}
       {detail.content_preview && <section className="preview"><h3>响应预览</h3><div className="preview-text">{detail.content_preview}</div></section>}
       <Tabs className="detail-tabs" items={[
+        ...(contentTab ? [contentTab] : []),
         { key: 'req', label: '请求 · Request', children: body(request, 'Request') },
         { key: 'resp', label: '响应 · Response', children: body(response, 'Response') },
       ]} />

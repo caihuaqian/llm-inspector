@@ -11,6 +11,8 @@
 //! - 过滤决策（进程匹配）留在 Swift 侧 `InterceptConf`（经
 //!   providerConfiguration 下发，与扩展生命周期一致）
 
+pub mod runtime_config;
+
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -69,8 +71,28 @@ fn install_panic_hook() {
     }));
 }
 
-unsafe extern "C" {
-    fn lis_flow_claim_stats(accepted: *mut i32, rejected: *mut i32);
+/// Swift 侧计数器（LisProvider.swift 的 @_cdecl）——测试进程无此符号，
+/// dlsym 动态解析（RTLD_DEFAULT 本进程符号表；拿不到 = 未装 Swift 壳，归零）。
+fn flow_claim_stats() -> (i32, i32) {
+    use std::sync::OnceLock;
+    static ADDR: OnceLock<usize> = OnceLock::new();
+    let addr = *ADDR.get_or_init(|| {
+        unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"lis_flow_claim_stats\0".as_ptr() as *const libc::c_char,
+            ) as usize
+        }
+    });
+    if addr == 0 {
+        return (0, 0);
+    }
+    unsafe {
+        let f: unsafe extern "C" fn(*mut i32, *mut i32) = std::mem::transmute(addr);
+        let (mut acc, mut rej) = (0i32, 0i32);
+        f(&mut acc, &mut rej);
+        (acc, rej)
+    }
 }
 
 /// 36 号：心跳——写时间戳到 extension.log（观察者循环每 30 秒调一次；
@@ -82,8 +104,7 @@ pub fn heartbeat(data_dir: &std::path::Path) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
         let rss = get_rss_kb();
         // 补盲（36 号）：心跳带 flow claim 计数——NE 给不给流一眼可见
-        let (mut acc, mut rej) = (0i32, 0i32);
-        unsafe { lis_flow_claim_stats(&mut acc, &mut rej) };
+        let (acc, rej) = flow_claim_stats();
         let _ = writeln!(
             f,
             "[HEARTBEAT] ts={} rss={}KB flows(acc/rej)={}/{}",
@@ -125,6 +146,15 @@ fn get_rss_kb() -> u64 {
     0
 }
 
+/// 48 号：启动参数（providerConfiguration 汇聚；文件缺失时作为初始运行配置）。
+#[derive(Debug, Clone, Default)]
+pub struct BootParams {
+    pub filters: Vec<String>,
+    pub unknown: String,
+    pub redact: bool,
+    pub record_host: Option<String>,
+}
+
 pub struct LisRuntime {
     rt: tokio::runtime::Runtime,
     ctx: Arc<PipelineCtx>,
@@ -138,9 +168,18 @@ impl LisRuntime {
     }
 
     /// 带存储策略（33 号：unknown full/off + redact + record_host）。
+    /// `boot`：48 号启动参数（文件缺失时的初始运行配置）。
     pub fn start_with(
         data_dir: &std::path::Path,
         cfg: llm_inspector_trace_store::StoreConfig,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_boot(data_dir, cfg, BootParams::default())
+    }
+
+    pub fn start_with_boot(
+        data_dir: &std::path::Path,
+        cfg: llm_inspector_trace_store::StoreConfig,
+        boot: BootParams,
     ) -> anyhow::Result<Self> {
         // 先建 runtime（observer 的 tokio::spawn 需要 reactor 上下文）
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -179,27 +218,52 @@ impl LisRuntime {
         let (rx, obs) = llm_inspector_transport::observe::ObsSink::new(8 * 1024);
         let registry = llm_inspector_dialect_js::Registry::load_dir(&data_dir.join("dialects"));
         // 39 号 v4：apiVersion>=4 的方言各起一个引擎实例（单引擎线程多会话）
+        // 48 号：dispatcher 装进共享 RwLock——watcher 热重载、观察者持用
         let v4_dialects: Vec<llm_inspector_transport::observe::V4Dialect> = registry
             .v4_sources()
             .into_iter()
-            .map(|(meta, source)| llm_inspector_transport::observe::V4Dialect {
-                meta,
-                engine: llm_inspector_dialect_js::v4::V4Engine::start(&source)
-                    .expect("v4 引擎启动失败"),
+            .map(|(meta, source)| {
+                llm_inspector_transport::observe::V4Dialect::start(meta, &source)
+                    .expect("v4 引擎启动失败")
             })
             .collect();
         tracing::info!(count = v4_dialects.len(), "v4 方言引擎就绪");
         let dispatcher = if v4_dialects.is_empty() {
             None
         } else {
-            Some(llm_inspector_transport::observe::V4Dispatcher::new(v4_dialects))
+            Some(std::sync::Arc::new(std::sync::RwLock::new(
+                llm_inspector_transport::observe::V4Dispatcher::new(v4_dialects),
+            )))
         };
         llm_inspector_transport::observe::spawn_observer_with_store(
             rx,
             Some(&jsonl),
-            sqlite,
-            dispatcher,
+            sqlite.clone(),
+            dispatcher.clone(),
         )?;
+
+        // 48 号：运行时配置（监听/策略/插件）——首启落盘收敛 + 2s watcher 热应用
+        let shared_filters = std::sync::Arc::new(runtime_config::SharedState::new(
+            boot.filters.clone(),
+        ));
+        runtime_config::install_shared_filters(std::sync::Arc::clone(&shared_filters));
+        let boot_cfg = runtime_config::RuntimeConfig {
+            version: 1,
+            filters: boot.filters.clone(),
+            unknown: boot.unknown.clone(),
+            redact: boot.redact,
+            record_host: boot.record_host.clone().unwrap_or_default(),
+            plugins: vec![],
+        };
+        match runtime_config::ensure_initial(data_dir, &boot_cfg) {
+            Ok(_) => runtime_config::spawn_watcher(
+                data_dir.to_path_buf(),
+                shared_filters,
+                sqlite,
+                dispatcher,
+            ),
+            Err(e) => tracing::warn!(error = %e, "48 号：运行时配置初始化失败（热更新不可用，其余不受影响）"),
+        }
 
         let ctx = Arc::new(PipelineCtx {
             authority,
@@ -328,15 +392,36 @@ pub unsafe extern "C" fn lis_start_ex(
     let cfg = llm_inspector_trace_store::StoreConfig {
         unknown_policy: Some(policy),
         redact: redact != 0,
+        record_host: record_host.clone(),
+    };
+    let policy_str = match policy {
+        llm_inspector_trace_store::UnknownPolicy::Full => "full",
+        llm_inspector_trace_store::UnknownPolicy::Off => "off",
+        llm_inspector_trace_store::UnknownPolicy::Sample => "sample",
+    };
+    let boot = BootParams {
+        filters: boot_filters(&dir),
+        unknown: policy_str.to_string(),
+        redact: redact != 0,
         record_host,
     };
-    match LisRuntime::start_with(std::path::Path::new(dir), cfg) {
+    match LisRuntime::start_with_boot(std::path::Path::new(dir), cfg, boot) {
         Ok(rt) => Box::into_raw(Box::new(rt)),
         Err(e) => {
             eprintln!("lis_start 失败: {e:#}");
             std::ptr::null_mut()
         }
     }
+}
+
+/// 启动过滤规则（Swift 把 CLI/保存配置 converge 到 <data_dir>/filters.json；
+/// 缺失 = 空——监听决策全部交给 runtime-config.json 的 watcher）。
+fn boot_filters(data_dir: &str) -> Vec<String> {
+    let path = std::path::Path::new(data_dir).join("filters.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
 }
 
 /// 接管一条 TCP flow。返回 flow id（>0 成功；0 失败）。

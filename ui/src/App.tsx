@@ -1,10 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, Input, Segmented, Select } from 'antd'
 import { AppstoreOutlined, BarChartOutlined, ReloadOutlined, SafetyCertificateOutlined, SearchOutlined } from '@ant-design/icons'
-import { fetchCalls, fetchDetail, fetchSummary, fetchBlob, subscribeCalls } from './api'
+import { fetchCalls, fetchCallsCount, fetchDetail, fetchSummary, fetchBlob, subscribeCalls } from './api'
 
 /** 每批拉取条数（20/页 × 5 页） */
 const PAGE_BATCH = 100
+
+/** 47 号：hash → 视图（#stats/#settings 归一化） */
+function hashView(hash: string): 'calls' | 'dash' | 'settings' {
+  if (hash.startsWith('#stats')) return 'dash'
+  if (hash.startsWith('#settings')) return 'settings'
+  return 'calls'
+}
+
+/** 47 号：#calls?model=&from_ms=&to_ms= → 模型下钻筛选（来自统计页「查看调用」） */
+function hashDrill(hash: string): { model: string; from: number; to: number } | null {
+  if (!hash.startsWith('#calls?')) return null
+  const q = new URLSearchParams(hash.slice('#calls?'.length))
+  const model = q.get('model')
+  const from = Number(q.get('from_ms'))
+  const to = Number(q.get('to_ms'))
+  if (!model || !Number.isFinite(from) || !Number.isFinite(to)) return null
+  return { model, from, to }
+}
 
 /** 当前页数据切片（antd 异步分页模式：dataSource=单页，total=总数） */
 function pageSlice(rows: CallRow[], page: number, size = 20): CallRow[] {
@@ -30,6 +48,7 @@ import { ConnectionStatus, Metrics, Sidebar } from './WorkspaceChrome'
 import type { WorkspaceView } from './WorkspaceChrome'
 import { providerInfo } from './display'
 import { Dashboard } from './Dashboard'
+import { SettingsView } from './SettingsView'
 import './App.css'
 
 export default function App() {
@@ -47,20 +66,32 @@ export default function App() {
   const [live, setLive] = useState(false)
   // 44 号 §五.五：#calls/#stats 直达 + 切换同步 + 前进/后退导航
   const viewFromHash = (): WorkspaceView =>
-    window.location.hash === '#stats' ? 'dash' : 'calls' // 未知 hash 归一化为默认
+    hashView(window.location.hash) // 未知 hash 归一化为默认
   const [view, setView] = useState<WorkspaceView>(viewFromHash)
+  // 47 号：模型下钻（服务端筛选；hash 可直达）
+  const [drill, setDrill] = useState<{ model: string; from: number; to: number } | null>(() => hashDrill(window.location.hash))
   useEffect(() => {
-    const onHash = () => setView(viewFromHash())
-    window.addEventListener('hashchange', onHash)
-    if (window.location.hash !== (viewFromHash() === 'dash' ? '#stats' : '#calls')) {
-      window.location.hash = viewFromHash() === 'dash' ? '#stats' : '#calls' // 首次归一化
+    const onHash = () => {
+      setView(viewFromHash())
+      setDrill(hashDrill(window.location.hash))
     }
+    window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   const changeView = (v: WorkspaceView) => {
     setView(v)
-    window.location.hash = v === 'dash' ? '#stats' : '#calls'
+    window.location.hash = v === 'dash' ? '#stats' : v === 'settings' ? '#settings' : '#calls'
+  }
+  /** 统计页「查看调用」下钻：切到调用页并带模型+范围筛选（服务端查询） */
+  const drillDown = (model: string, from: number, to: number) => {
+    setDrill({ model, from, to })
+    setView('calls')
+    window.location.hash = `#calls?model=${encodeURIComponent(model)}&from_ms=${from}&to_ms=${to}`
+  }
+  const clearDrill = () => {
+    setDrill(null)
+    window.location.hash = '#calls'
   }
   const [onlyLlm, setOnlyLlm] = useState(true)
   const [query, setQuery] = useState('')
@@ -73,13 +104,18 @@ export default function App() {
   const [respJson, setRespJson] = useState('')
   const detailRequest = useRef(0)
 
+  const [drillTotal, setDrillTotal] = useState(0)
   const refresh = useCallback(async () => {
     setRefreshing(true)
     try {
-      const [c, s] = await Promise.all([fetchCalls(80), fetchSummary(...summaryRange(rangeMode))])
+      const [c, s] = await Promise.all([
+        drill ? fetchCalls(80, { model: drill.model, from_ms: drill.from, to_ms: drill.to }) : fetchCalls(80),
+        fetchSummary(...summaryRange(rangeMode)),
+      ])
       setCalls(c)
       setHasMore(c.length >= 80) // 满页即可能还有更早的
       setSummary(s)
+      if (drill) void fetchCallsCount({ model: drill.model, from_ms: drill.from, to_ms: drill.to }).then(setDrillTotal).catch(() => setDrillTotal(c.length))
       setRefreshKey((key) => key + 1)
       setError('')
     } catch {
@@ -88,7 +124,7 @@ export default function App() {
       setLoading(false)
       setRefreshing(false)
     }
-  }, [])
+  }, [drill])
 
   const loadMore = useCallback(async (): Promise<boolean> => {
     if (loadingMore || calls.length === 0) return false
@@ -96,7 +132,9 @@ export default function App() {
     let got = false
     try {
       const before = calls[calls.length - 1].id
-      const older = await fetchCalls(PAGE_BATCH, before)
+      const older = drill
+        ? await fetchCalls(PAGE_BATCH, { before, model: drill.model, from_ms: drill.from, to_ms: drill.to })
+        : await fetchCalls(PAGE_BATCH, { before })
       setCalls((prev) => {
         const seen = new Set(prev.map((r) => r.id))
         return [...prev, ...older.filter((r) => !seen.has(r.id))]
@@ -105,7 +143,7 @@ export default function App() {
       got = older.length > 0
     } catch { /* 网络闪断：保留现状，可重点 */ } finally { setLoadingMore(false) }
     return got
-  }, [calls, loadingMore])
+  }, [calls, loadingMore, drill])
 
   /** 翻页驱动（44 号追加）：目标页超出已加载 → 补拉批次直到覆盖，再翻页 */
   const changePage = useCallback(async (p: number) => {
@@ -185,7 +223,7 @@ export default function App() {
         .some((value) => String(value ?? '').toLowerCase().includes(needle))
     })
   }, [calls, onlyLlm, query, provider])
-  const filtered = query.trim() !== '' || provider !== 'all' || !onlyLlm
+  const filtered = query.trim() !== '' || provider !== 'all' || !onlyLlm || drill !== null
 
   const providerOptions = useMemo(() => [
     { value: 'all', label: '全部协议' },
@@ -199,7 +237,7 @@ export default function App() {
       <Sidebar view={view} onChange={changeView} />
       <div className="workspace">
         <header className="workspace-topbar">
-          <div className="breadcrumb"><span>工作空间</span><span className="breadcrumb-divider">/</span><strong>{view === 'calls' ? '调用记录' : '用量统计'}</strong></div>
+          <div className="breadcrumb"><span>工作空间</span><span className="breadcrumb-divider">/</span><strong>{view === 'calls' ? '调用记录' : view === 'dash' ? '用量统计' : '运行设置'}</strong></div>
           <div className="topbar-status"><span className="local-only"><SafetyCertificateOutlined />仅本机</span><ConnectionStatus live={live} /></div>
         </header>
         <main className="workspace-content">
@@ -221,9 +259,13 @@ export default function App() {
             </div>
             <Metrics totals={totals} />
           </>}
-          {view === 'dash' ? <Dashboard refreshKey={refreshKey} /> : <section className="calls-panel" aria-label="调用列表">
-            <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>{RANGE_LABEL[rangeMode]} 调用</h2><span className="count-badge">{totals.calls}</span></div>
+          {view === 'settings' ? <SettingsView /> : view === 'dash' ? <Dashboard refreshKey={refreshKey} onDrillDown={drillDown} /> : <section className="calls-panel" aria-label="调用列表">
+            <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>{drill ? '模型筛选' : RANGE_LABEL[rangeMode]} 调用</h2><span className="count-badge">{totals.calls}</span></div>
               <span className="panel-hint">点击记录查看详情</span></div>
+            {drill && (
+              <Alert className="drill-banner" type="info" showIcon closable onClose={clearDrill}
+                title={`模型筛选：${drill.model} · ${new Date(drill.from).toLocaleDateString('zh-CN')} ~ ${new Date(drill.to).toLocaleDateString('zh-CN')}（服务端筛选，共 ${drillTotal} 条）`} />
+            )}
             <div className="list-toolbar">
               <Input className="call-search" aria-label="搜索调用" prefix={<SearchOutlined />} placeholder="搜索模型、进程或协议…" allowClear value={query} onChange={(event) => setQuery(event.target.value)} />
               <div className="list-filters">

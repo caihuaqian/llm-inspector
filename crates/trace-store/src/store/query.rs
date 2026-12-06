@@ -29,45 +29,63 @@ impl Query {
 
     /// 最近 N 条调用。
     pub fn list_calls(&self, limit: i64) -> Result<Vec<CallRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, flow_id, source, ts_ms, pid, process_name, provider, model,
-                    input_tokens, output_tokens, cache_read, cache_write,
-                    stop_reason, parser_errors, completeness, duration_ms
-             FROM calls ORDER BY ts_ms DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map([limit], |r| {
-            Ok(CallRow {
-                id: r.get(0)?,
-                flow_id: r.get(1)?,
-                source: r.get(2)?,
-                ts_ms: r.get(3)?,
-                pid: r.get(4)?,
-                process_name: r.get(5)?,
-                provider: r.get(6)?,
-                model: r.get(7)?,
-                input_tokens: r.get(8)?,
-                output_tokens: r.get(9)?,
-                cache_read: r.get(10)?,
-                cache_write: r.get(11)?,
-                stop_reason: r.get(12)?,
-                parser_errors: r.get(13)?,
-                completeness: r.get(14)?,
-                duration_ms: r.get(15)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        self.list_calls_impl(None, limit, &CallFilter::default())
+    }
+
+    /// 47 号：带过滤的调用列表（模型筛选下钻走服务端，不做客户端假筛选）。
+    pub fn list_calls_filtered(&self, limit: i64, filter: &CallFilter) -> Result<Vec<CallRow>> {
+        self.list_calls_impl(None, limit, filter)
     }
 
     /// 分页：取 id 小于 before_id 的最近 limit 条（SSE/无限滚动用）。
     pub fn list_calls_before(&self, before_id: i64, limit: i64) -> Result<Vec<CallRow>> {
-        let mut stmt = self.conn.prepare(
+        self.list_calls_impl(Some(before_id), limit, &CallFilter::default())
+    }
+
+    /// 47 号：带过滤的分页版本。
+    pub fn list_calls_before_filtered(
+        &self,
+        before_id: i64,
+        limit: i64,
+        filter: &CallFilter,
+    ) -> Result<Vec<CallRow>> {
+        self.list_calls_impl(Some(before_id), limit, filter)
+    }
+
+    /// 47 号：过滤条件下的总数（分页 total 用；与列表同一 WHERE）。
+    pub fn count_calls(&self, filter: &CallFilter) -> Result<i64> {
+        let (conds, params) = filter_parts(filter);
+        Ok(self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM calls WHERE {}", conds.join(" AND ")),
+            rusqlite::params_from_iter(params.iter()),
+            |r| r.get(0),
+        )?)
+    }
+
+    fn list_calls_impl(
+        &self,
+        before: Option<i64>,
+        limit: i64,
+        filter: &CallFilter,
+    ) -> Result<Vec<CallRow>> {
+        let (mut conds, mut params) = filter_parts(filter);
+        if before.is_some() {
+            conds.push("id < ?".into());
+        }
+        let sql = format!(
             "SELECT id, flow_id, source, ts_ms, pid, process_name, provider, model,
                     input_tokens, output_tokens, cache_read, cache_write,
                     stop_reason, parser_errors, completeness, duration_ms
-             FROM calls WHERE id < ?1 ORDER BY id DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map([before_id, limit], |r| {
+             FROM calls WHERE {} ORDER BY id DESC LIMIT ?",
+            conds.join(" AND ")
+        );
+        let mut bind: Vec<Box<dyn rusqlite::ToSql>> = params;
+        if let Some(b) = before {
+            bind.push(Box::new(b));
+        }
+        bind.push(Box::new(limit));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |r| {
             Ok(CallRow {
                 id: r.get(0)?,
                 flow_id: r.get(1)?,
@@ -176,6 +194,18 @@ impl Query {
     /// 统一北京时间 UTC+8 分桶（不依赖机器时区）；周一起始；缺桶补零；
     /// totals 与 rows 同一筛选。现算 GROUP BY（时间索引，25 号裁定）。
     pub fn stats_range(&self, bucket: &str, from_ms: i64, to_ms: i64) -> Result<RangeStats> {
+        self.stats_range_dim(bucket, from_ms, to_ms, "provider")
+    }
+
+    /// 47 号：序列维度 dim = provider | model（模型缺失归「未记录模型」不丢量）。
+    /// totals 与 dim 无关（同一 WHERE 的合计）。
+    pub fn stats_range_dim(
+        &self,
+        bucket: &str,
+        from_ms: i64,
+        to_ms: i64,
+        dim: &str,
+    ) -> Result<RangeStats> {
         if from_ms >= to_ms {
             anyhow::bail!("from_ms 必须小于 to_ms（[from, to) 半开区间）");
         }
@@ -193,11 +223,16 @@ impl Query {
         } else {
             format!("strftime('{fmt}', ts_ms/1000, 'unixepoch', '+8 hours')")
         };
+        let dim_expr = match dim {
+            "model" => "COALESCE(NULLIF(model, ''), '未记录模型')",
+            "provider" => "provider",
+            _ => anyhow::bail!("dim 必须是 provider/model"),
+        };
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {sql_expr} AS b, provider, COUNT(*),
+            "SELECT {sql_expr} AS b, {dim_expr} AS series, COUNT(*),
                     SUM(input_tokens), SUM(output_tokens), SUM(cache_read)
              FROM calls WHERE provider != 'Unknown' AND ts_ms >= ?1 AND ts_ms < ?2
-             GROUP BY b, provider ORDER BY b"
+             GROUP BY b, series ORDER BY b"
         ))?;
         let rows = stmt.query_map(rusqlite::params![from_ms, to_ms], |r| {
             Ok(StatsRow {
@@ -243,6 +278,61 @@ impl Query {
             totals,
             rows,
         })
+    }
+
+    /// 47 号 B：模型汇总表（同一范围口径；跨协议同模型合一行不重复计数）。
+    pub fn summary_by_model(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+    ) -> Result<Vec<ModelSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT COALESCE(NULLIF(model, ''), '未记录模型'), GROUP_CONCAT(DISTINCT provider),
+                    COUNT(*), SUM(input_tokens), SUM(output_tokens),
+                    SUM(cache_read), AVG(duration_ms)
+             FROM calls WHERE provider != 'Unknown'
+               AND (?1 IS NULL OR ts_ms >= ?1) AND (?2 IS NULL OR ts_ms < ?2)
+             GROUP BY 1 ORDER BY COUNT(*) DESC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![from_ms, to_ms], |r| {
+            Ok(ModelSummary {
+                model: r.get(0)?,
+                providers: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                calls: r.get(2)?,
+                input_tokens: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                output_tokens: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                cache_read: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                avg_duration_ms: r.get::<_, Option<f64>>(6)?.unwrap_or(0.0) as i64,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// 47 号 §四：观测缓存命中率口径的分母（每行先算分母再求和，
+    /// 不是逐条百分比平均）。cache_read_in_input=true → 分母=input；
+    /// 否则 input + cache_read + cache_write。返回 (分子 cache_read, 分母)。
+    pub fn cache_hit_range(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+    ) -> Result<(i64, i64)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT SUM(cache_read),
+                    SUM(CASE WHEN cache_read_in_input THEN input_tokens
+                             ELSE input_tokens + cache_read + cache_write END)
+             FROM calls WHERE provider != 'Unknown'
+               AND (?1 IS NULL OR ts_ms >= ?1) AND (?2 IS NULL OR ts_ms < ?2)",
+        )?;
+        let (num, denom) = stmt
+            .query_row(rusqlite::params![from_ms, to_ms], |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                ))
+            })
+            .unwrap_or((0, 0));
+        Ok((num, denom))
     }
 
     /// 当前最大 call id（SSE 轮询游标起点）。
@@ -292,10 +382,42 @@ impl Query {
     }
 }
 
+/// 47 号：调用列表过滤（服务端筛选——统计页「查看调用」下钻用）。
+/// model 为精确匹配；"未记录模型" 约定映射到空字符串。
+#[derive(Debug, Default, Clone)]
+pub struct CallFilter {
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    pub model: Option<String>,
+}
+
+fn filter_parts(filter: &CallFilter) -> (Vec<String>, Vec<Box<dyn rusqlite::ToSql>>) {
+    let mut conds = Vec::new();
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    if let Some(from) = filter.from_ms {
+        conds.push("ts_ms >= ?".into());
+        params.push(Box::new(from));
+    }
+    if let Some(to) = filter.to_ms {
+        conds.push("ts_ms < ?".into());
+        params.push(Box::new(to));
+    }
+    if let Some(model) = filter.model.as_deref() {
+        conds.push("model = ?".into());
+        params.push(Box::new(if model == "未记录模型" { "" } else { model }.to_string()));
+    }
+    if conds.is_empty() {
+        conds.push("1=1".into());
+    }
+    (conds, params)
+}
+
 /// 时间桶 × provider 聚合行（dashboard）。
 #[derive(Debug, serde::Serialize)]
 pub struct StatsRow {
     pub bucket: String,
+    /// 序列维度：dim=provider 时协议名，dim=model 时模型名（47 号）
+    #[serde(rename = "series")]
     pub provider: String,
     pub calls: i64,
     pub input_tokens: i64,
@@ -320,6 +442,19 @@ pub struct RangeStats {
     pub timezone: String,
     pub totals: Totals,
     pub rows: Vec<StatsRow>,
+}
+
+/// 47 号 B：模型汇总行（表 + CSV）。
+#[derive(Debug, serde::Serialize)]
+pub struct ModelSummary {
+    pub model: String,
+    /// 逗号分隔的去重协议列表（跨协议同模型合行，不丢不重）
+    pub providers: String,
+    pub calls: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read: i64,
+    pub avg_duration_ms: i64,
 }
 
 /// 按 provider 的聚合行（25 号阶段 0 读面）。
@@ -546,6 +681,76 @@ mod stats_range_tests {
         let r = q.stats_range("week", DAY_START, DAY_START + 86_400_000 * 14).unwrap();
         let real = r.rows.iter().find(|x| x.provider == "A").unwrap();
         assert!(real.bucket.starts_with("2026-12-07"), "周桶 label={}", real.bucket);
+    }
+
+    /// 47 号 B：dim=model 序列 + 模型汇总表（缺失模型归「未记录模型」；合计与卡片一致）。
+    #[test]
+    fn model_dim_and_summary_by_model() {
+        let (_d, q) = tmpdb();
+        ins(&q, DAY_START, "OpenAiResponses", 10, 1, 5);
+        ins(&q, DAY_START + 1000, "OpenAiChatCompletions", 7, 2, 0);
+        // 两条无模型行（ins 夹具 model 固定 'm'——这里手动插空 model）
+        q.conn.execute(
+            "INSERT INTO calls (flow_id, ts_ms, provider, model, input_tokens, output_tokens, cache_read)
+             VALUES (1, ?1, 'AnthropicMessages', '', 3, 0, 0), (1, ?1, 'AnthropicMessages', '', 4, 0, 0)",
+            rusqlite::params![DAY_START + 2000],
+        ).unwrap();
+        let from = DAY_START;
+        let to = DAY_START + 86_400_000;
+        let r = q.stats_range_dim("day", from, to, "model").unwrap();
+        let models: std::collections::HashSet<&str> =
+            r.rows.iter().map(|x| x.provider.as_str()).collect();
+        assert!(models.contains("未记录模型"), "{models:?}");
+        assert_eq!(r.totals.calls, 4, "合计与维度无关");
+        let unlogged: i64 = r.rows.iter().filter(|x| x.provider == "未记录模型").map(|x| x.calls).sum();
+        assert_eq!(unlogged, 2);
+        let sums = q.summary_by_model(Some(from), Some(to)).unwrap();
+        let total: i64 = sums.iter().map(|m| m.calls).sum();
+        assert_eq!(total, 4, "汇总表合计=卡片合计");
+        let anth = sums.iter().find(|m| m.model == "未记录模型").unwrap();
+        assert_eq!(anth.providers, "AnthropicMessages");
+        assert!(q.stats_range_dim("day", from, to, "bogus").is_err());
+    }
+
+    /// 47 号：过滤列表与计数同口径（模型精确匹配 + 半开区间）。
+    #[test]
+    fn call_filter_model_and_range() {
+        let (_d, q) = tmpdb();
+        q.conn.execute(
+            "INSERT INTO calls (flow_id, ts_ms, provider, model, input_tokens) VALUES
+             (1, ?1, 'A', 'gpt-9', 1), (1, ?2, 'A', 'gpt-9', 2), (1, ?3, 'A', '', 4)",
+            rusqlite::params![DAY_START, DAY_START + 3600_000, DAY_START + 2 * 3600_000],
+        ).unwrap();
+        let f = |model: &str, from: i64, to: i64| crate::store::query::CallFilter {
+            from_ms: Some(from), to_ms: Some(to), model: Some(model.into()),
+        };
+        let rows = q.list_calls_filtered(10, &f("gpt-9", DAY_START, DAY_START + 3600_000)).unwrap();
+        assert_eq!(rows.len(), 1, "半开：终点不计入");
+        assert_eq!(q.count_calls(&f("gpt-9", DAY_START, DAY_START + 86_400_000)).unwrap(), 2);
+        assert_eq!(q.count_calls(&f("未记录模型", DAY_START, DAY_START + 86_400_000)).unwrap(), 1);
+        assert_eq!(q.list_calls_before_filtered(i64::MAX, 10, &f("gpt-9", 0, i64::MAX)).unwrap().len(), 2);
+    }
+
+    /// 47 号 §四：命中率口径——cache_read_in_input 时分母不含 cache（示例校验 90%）。
+    #[test]
+    fn cache_hit_denominator_semantics() {
+        let (_d, q) = tmpdb();
+        q.conn.execute(
+            "INSERT INTO calls (flow_id, ts_ms, provider, model, input_tokens, cache_read, cache_write, cache_read_in_input) VALUES
+             (1, ?1, 'AnthropicMessages', 'm', 100, 900, 0, 1),   -- 分母 100 → 含在 input
+             (1, ?1, 'OpenAiResponses', 'm', 1000, 900, 0, 1)     -- 分母 1000",
+            rusqlite::params![DAY_START],
+        ).unwrap();
+        let (num, denom) = q.cache_hit_range(Some(DAY_START), Some(DAY_START + 86_400_000)).unwrap();
+        assert_eq!((num, denom), (1800, 1100));
+        // 非 cache_read_in_input：分母 = input + cache_read + cache_write
+        q.conn.execute(
+            "INSERT INTO calls (flow_id, ts_ms, provider, model, input_tokens, cache_read, cache_write, cache_read_in_input) VALUES
+             (1, ?1, 'AnthropicMessages', 'm2', 100, 900, 50, 0)",
+            rusqlite::params![DAY_START],
+        ).unwrap();
+        let (num, denom) = q.cache_hit_range(Some(DAY_START), Some(DAY_START + 86_400_000)).unwrap();
+        assert_eq!((num, denom), (2700, 2150));
     }
 
     /// 非法区间/bucket 报错（不静默回退）。

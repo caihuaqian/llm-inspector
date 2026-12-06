@@ -71,6 +71,13 @@ async fn handle(req: Request<Incoming>) -> std::result::Result<BoxedResp, std::c
         return Ok(sse_response(db));
     }
 
+    // 48 号：运行配置管理面（写文件通道——扩展进程的 watcher 2s 内消费；
+    // 生效与否看 applied.json，绝不拿保存冒充生效）。管理边界 = 仅本机回环
+    // （监听 127.0.0.1 + Host 校验，28 号同款边界，未引入账号体系）。
+    if path == "/api/runtime-config" || path.starts_with("/api/plugins/") {
+        return Ok(manage_response(method, path, req).await);
+    }
+
     let q = match Query::open(&db) {
         Ok(q) => q,
         Err(e) => return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, format!("打开库失败: {e}\n"))),
@@ -79,12 +86,19 @@ async fn handle(req: Request<Incoming>) -> std::result::Result<BoxedResp, std::c
     let (status, body) = match (method.as_str(), path.as_str()) {
         ("GET", "/api/calls") => {
             let (limit, before) = parse_pagination(&query);
+            // 47 号：服务端筛选（统计页「查看调用」下钻；与计数同一 WHERE）
+            let filter = parse_call_filter(&query);
             let rows = if let Some(b) = before {
-                q.list_calls_before(b, limit).unwrap_or_default()
+                q.list_calls_before_filtered(b, limit, &filter).unwrap_or_default()
             } else {
-                q.list_calls(limit).unwrap_or_default()
+                q.list_calls_filtered(limit, &filter).unwrap_or_default()
             };
             (StatusCode::OK, serde_json::to_string(&rows).unwrap_or_default())
+        }
+        ("GET", "/api/calls-count") => {
+            let filter = parse_call_filter(&query);
+            let n = q.count_calls(&filter).unwrap_or(0);
+            (StatusCode::OK, json!({ "count": n }).to_string())
         }
         ("GET", p) if p.starts_with("/api/calls/") => {
             let id: i64 = match p.trim_start_matches("/api/calls/").parse() {
@@ -150,13 +164,26 @@ async fn handle(req: Request<Incoming>) -> std::result::Result<BoxedResp, std::c
                     "from_ms 必须小于 to_ms（[from, to) 半开区间）\n".to_string(),
                 ));
             }
-            match q.stats_range(&bucket, from_ms, to_ms) {
+            match q.stats_range_dim(&bucket, from_ms, to_ms, get("dim=").unwrap_or("provider")) {
                 Ok(rs) => (StatusCode::OK, serde_json::to_string(&rs).unwrap_or_default()),
                 Err(e) => (
                     StatusCode::BAD_REQUEST,
                     serde_json::to_string(&format!("{{\"error\":\"{e}\"}}")).unwrap_or_default(),
                 ),
             }
+        }
+        ("GET", "/api/model-summary") => {
+            // 47 号 B：模型汇总表 + §四命中率口径（同一范围）
+            let get = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k));
+            let from = get("from_ms=").and_then(|v| v.parse::<i64>().ok());
+            let to = get("to_ms=").and_then(|v| v.parse::<i64>().ok());
+            let rows = q.summary_by_model(from, to).unwrap_or_default();
+            let (hit_num, hit_denom) = q.cache_hit_range(from, to).unwrap_or((0, 0));
+            (
+                StatusCode::OK,
+                json!({ "rows": rows, "cache_hit": { "num": hit_num, "denom": hit_denom } })
+                    .to_string(),
+            )
         }
         ("GET", "/api/summary") => {
             // 44 号追加：可选 from_ms/to_ms（缺省 = 全部累计）
@@ -178,6 +205,44 @@ async fn handle(req: Request<Incoming>) -> std::result::Result<BoxedResp, std::c
     };
     let _ = &req.into_body().frame().await; // 消费 body
     Ok(text_response(status, body))
+}
+
+/// 47 号：/api/calls 与 /api/calls-count 共用的过滤参数。
+fn parse_call_filter(q: &str) -> llm_inspector_trace_store::CallFilter {
+    let get = |k: &str| {
+        q.split('&').find_map(|kv| kv.strip_prefix(k)).and_then(|v| {
+            percent_decode(v)
+        })
+    };
+    llm_inspector_trace_store::CallFilter {
+        from_ms: get("from_ms=").and_then(|v| v.parse().ok()),
+        to_ms: get("to_ms=").and_then(|v| v.parse().ok()),
+        model: get("model=").filter(|v| !v.is_empty()),
+    }
+}
+
+/// 极简 percent-decode（模型名可能含中文「未记录模型」经 encodeURIComponent）。
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
 }
 
 fn parse_pagination(q: &str) -> (i64, Option<i64>) {
@@ -299,4 +364,124 @@ fn stats_default_range(bucket: &str, now_ms: i64) -> Option<(i64, i64)> {
         "week" | "month" => Some((day_start(y, 1, 1), day_start(y + 1, 1, 1))), // 本年
         _ => None,
     }
+}
+
+// ――― 48 号：运行配置管理面（文件通道 + applied 回执核对） ―――
+
+async fn manage_response(
+    method: hyper::Method,
+    path: String,
+    req: Request<Incoming>,
+) -> BoxedResp {
+    let base = base();
+    match (&method, path.as_str()) {
+        (m, "/api/runtime-config") if *m == hyper::Method::GET => {
+            let saved = llm_inspector_runtime_config::load(
+                &llm_inspector_runtime_config::config_path(&base),
+            );
+            let applied: Option<serde_json::Value> =
+                std::fs::read_to_string(
+                    llm_inspector_runtime_config::applied_path(&base),
+                )
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok());
+            let saved_json = match saved {
+                Ok(Some(c)) => serde_json::to_value(&c).unwrap_or(serde_json::Value::Null),
+                Ok(None) => serde_json::Value::Null,
+                Err(e) => {
+                    return text_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("{{\"error\":\"保存的配置解析失败: {e}\"}}"),
+                    )
+                }
+            };
+            text_response(
+                StatusCode::OK,
+                json!({ "saved": saved_json, "applied": applied }).to_string(),
+            )
+        }
+        (m, "/api/runtime-config") if *m == hyper::Method::PUT => {
+            let Ok(body) = req.collect().await.map(|b| b.to_bytes()) else {
+                return text_response(StatusCode::BAD_REQUEST, "{\"error\":\"body 读取失败\"}".into());
+            };
+            match save_runtime_config(&base, &body) {
+                Ok(version) => text_response(
+                    StatusCode::OK,
+                    json!({ "ok": true, "version": version }).to_string(),
+                ),
+                Err(e) => text_response(StatusCode::BAD_REQUEST, json!({ "error": e }).to_string()),
+            }
+        }
+        (m, p) if *m == hyper::Method::POST && p.starts_with("/api/plugins/") => {
+            // POST /api/plugins/<id>/reload —— bump reload_token（watcher 强制换引擎）
+            let id = p
+                .trim_start_matches("/api/plugins/")
+                .trim_end_matches("/reload");
+            let decoded = percent_decode(id).unwrap_or_else(|| id.to_string());
+            if decoded.is_empty() {
+                return text_response(StatusCode::BAD_REQUEST, "{\"error\":\"缺插件 id\"}".into());
+            }
+            match bump_plugin_token(&base, &decoded) {
+                Ok(version) => text_response(
+                    StatusCode::OK,
+                    json!({ "ok": true, "version": version }).to_string(),
+                ),
+                Err(e) => text_response(StatusCode::NOT_FOUND, json!({ "error": e }).to_string()),
+            }
+        }
+        _ => text_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            format!("{{\"error\":\"无此管理路由: {method} {path}\"}}"),
+        ),
+    }
+}
+
+/// 校验 + 保存（version 自动 +1；原子写）。
+fn save_runtime_config(
+    base: &std::path::Path,
+    body: &bytes::Bytes,
+) -> Result<u64, String> {
+    let mut cfg: llm_inspector_runtime_config::RuntimeConfig =
+        serde_json::from_slice(body).map_err(|e| format!("JSON 非法: {e}"))?;
+    let path = llm_inspector_runtime_config::config_path(base);
+    let current = llm_inspector_runtime_config::load(&path)
+        .map_err(|e| format!("现存配置解析失败: {e}"))?;
+    cfg.version = current.map(|c| c.version + 1).unwrap_or(1);
+    // 校验：unknown 三档；filters 字符串数组（空 = 不接管新连接，语义明确允许）
+    if !matches!(cfg.unknown.as_str(), "sample" | "full" | "off") {
+        return Err(format!("unknown 非法: {}（sample/full/off）", cfg.unknown));
+    }
+    for f in &cfg.filters {
+        if f.trim().is_empty() {
+            return Err("监听规则含空串".into());
+        }
+    }
+    for p in &cfg.plugins {
+        if p.id.trim().is_empty() {
+            return Err("插件偏好缺 id".into());
+        }
+    }
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| format!("序列化失败: {e}"))?;
+    llm_inspector_runtime_config::atomic_write(&path, &json)
+        .map_err(|e| format!("写盘失败: {e}"))?;
+    Ok(cfg.version)
+}
+
+/// 指定插件 reload_token +1（显式重载令牌；watcher 同源也强制换引擎）。
+fn bump_plugin_token(base: &std::path::Path, id: &str) -> Result<u64, String> {
+    let path = llm_inspector_runtime_config::config_path(base);
+    let mut cfg = llm_inspector_runtime_config::load(&path)
+        .map_err(|e| format!("配置读取失败: {e}"))?
+        .ok_or_else(|| "尚无保存的运行配置".to_string())?;
+    let pref = cfg
+        .plugins
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or_else(|| format!("配置里没有插件 {id}（先保存启用状态）"))?;
+    pref.reload_token += 1;
+    cfg.version += 1;
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| format!("序列化失败: {e}"))?;
+    llm_inspector_runtime_config::atomic_write(&path, &json)
+        .map_err(|e| format!("写盘失败: {e}"))?;
+    Ok(cfg.version)
 }

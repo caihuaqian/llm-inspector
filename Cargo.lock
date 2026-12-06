@@ -825,6 +825,7 @@ dependencies = [
  "llm-inspector-capture-spike",
  "llm-inspector-dialect-js",
  "llm-inspector-export",
+ "llm-inspector-runtime-config",
  "llm-inspector-tls-mitm",
  "llm-inspector-trace-model",
  "llm-inspector-trace-store",
@@ -913,9 +914,12 @@ dependencies = [
  "libc",
  "llm-inspector-capture-core",
  "llm-inspector-dialect-js",
+ "llm-inspector-runtime-config",
  "llm-inspector-tls-mitm",
  "llm-inspector-trace-store",
  "llm-inspector-transport",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
@@ -968,6 +972,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "llm-inspector-runtime-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

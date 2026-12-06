@@ -14,9 +14,12 @@ llm-inspector-transport = { path = "../transport" }
 llm-inspector-tls-mitm = { path = "../tls-mitm" }
 llm-inspector-trace-store = { path = "../trace-store" }
 llm-inspector-dialect-js = { path = "../dialect-js" }
+llm-inspector-runtime-config.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "time"] }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tempfile = { workspace = true }
 libc = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }

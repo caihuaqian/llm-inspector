@@ -299,9 +299,10 @@ impl FlowTracker {
         // 照抄 claude-tap `_decode_request_body_for_trace`：一次性解压
         // 请求体：content-encoding 解码（zstd/gzip/br → 明文）
         let request_decoded = decompress_once(&self.request_body.read_all(), self.request_encoding_kind);
-        let request_json = serde_json::from_slice::<serde_json::Value>(&request_decoded)
-            .ok()
-            .map(|v| v.to_string());
+        // 解析一次复用：request_json（落盘/会话键）与 model 提取共用——
+        // 49 号：model 不得再读 raw 未解压体（codex zstd 请求解析必败）
+        let request_value = serde_json::from_slice::<serde_json::Value>(&request_decoded).ok();
+        let request_json = request_value.as_ref().map(|v| v.to_string());
 
         // 响应体：一次性解压 + 一次性喂给 SSE parser（不再逐 chunk 解压）
         let response_decoded = decompress_once(&self.response_raw.read_all(), self.response_encoding_kind);
@@ -383,10 +384,11 @@ impl FlowTracker {
         };
         let _ = now_ms;
         let duration_ms = now_ms.saturating_sub(self.start_ms);
-        // model 提取：请求体优先；响应 snapshot（message_start.model）兜底——
+        // model 提取：请求体优先（解压后的 JSON——49 号修复：原实现读 raw 体，
+        // codex 等 zstd 压缩请求解析必败致 model 全空）；响应 snapshot 兜底——
         // 45 号验收7（学 claude-tap 双侧；大请求截断/网关省字段时兜底生效）
-        let model = serde_json::from_slice::<serde_json::Value>(&self.request_body.read_all())
-            .ok()
+        let model = request_value
+            .as_ref()
             .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
             .or_else(|| {
                 response_json
@@ -527,3 +529,74 @@ pub(crate) fn content_text(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    /// 49 号回归：codex 请求体 zstd 压缩（content-encoding: zstd）——
+    /// model 必须从**解压后**的 JSON 提取（旧实现对 raw 体 from_slice 必败 → 56 行全空）
+    #[test]
+    fn zstd_request_model_extracted() {
+        let plain = br#"{"model":"gpt-6.1-sol","stream":true,"input":[{"type":"message","role":"user","content":[{"input_text":"hi"}]}]}"#;
+        let mut enc = zstd::Encoder::new(Vec::new(), 3).unwrap();
+        enc.write_all(plain).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert_ne!(&compressed[..8], &plain[..8], "夹具自检:确为压缩字节");
+
+        let headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("content-encoding".to_string(), "zstd".to_string()),
+        ];
+        let mut t = FlowTracker::new(
+            "chatgpt.com",
+            "https",
+            "/backend-api/codex/responses",
+            "POST",
+            &headers,
+            1000,
+        );
+        t.request_body.extend_from_slice(&compressed);
+
+        match t.finish_and_take(2000, 7) {
+            Finished::Llm(boxed) => {
+                let (rec, req_json, _) = *boxed;
+                let crate::observe::events::JsonlEvent::LlmCall { model, .. } = &rec.ev else {
+                    panic!("应为 LlmCall 事件");
+                };
+                assert_eq!(model, "gpt-6.1-sol");
+                assert!(req_json.is_some(), "请求 JSON 应可解析（解压后）");
+            }
+            other => panic!("应为 LlmCall，得到 {:?} 变体", std::mem::discriminant(&other)),
+        }
+    }
+
+    /// 对照组：identity 请求体 model 提取照旧。
+    #[test]
+    fn plain_request_model_extracted() {
+        let plain = br#"{"model":"qwen4-max-preview","messages":[{"role":"user","content":"hi"}]}"#;
+        let headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+        ];
+        let mut t = FlowTracker::new(
+            "api.example.com",
+            "https",
+            "/v1/chat/completions",
+            "POST",
+            &headers,
+            1000,
+        );
+        t.request_body.extend_from_slice(plain);
+        match t.finish_and_take(2000, 8) {
+            Finished::Llm(boxed) => {
+                let (rec, _, _) = *boxed;
+                let crate::observe::events::JsonlEvent::LlmCall { model, .. } = &rec.ev else {
+                    panic!("应为 LlmCall 事件");
+                };
+                assert_eq!(model, "qwen4-max-preview");
+            }
+            other => panic!("应为 LlmCall，得到 {:?} 变体", std::mem::discriminant(&other)),
+        }
+    }
+}

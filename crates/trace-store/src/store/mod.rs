@@ -10,7 +10,7 @@ mod migrate;
 mod query;
 mod samples;
 
-pub use query::{CallDetail, CallRow, ProviderSummary, Query, StatsRow};
+pub use query::{CallDetail, CallFilter, CallRow, ModelSummary, ProviderSummary, Query, StatsRow};
 pub(crate) use migrate::migrate_unknown_sample_keys;
 
 use std::path::{Path, PathBuf};
@@ -81,6 +81,9 @@ pub enum StoreEvent {
         response_json: Option<String>,
     },
     /// Unknown 流量样本（A11 采样 / full 开发态共用；写入器按策略分流）
+    /// 48 号：运行时更新采样策略（未知流量三档 / 脱敏 / host 收窄）。
+    /// 写线程在事件边界应用——同一请求的样本一次性写入，不存在半份样本。
+    SetSamplesCfg(Box<SamplesCfg>),
     UnknownSample {
         flow: u64,
         pid: Option<u32>,
@@ -202,6 +205,11 @@ impl Store {
         self.cfg_unknown_policy
     }
 
+    /// 48 号：运行时热更新采样策略（经写线程事件边界应用）。
+    pub fn set_samples_cfg(&self, cfg: SamplesCfg) {
+        self.send(StoreEvent::SetSamplesCfg(Box::new(cfg)));
+    }
+
     /// 优雅关闭（等待写线程排空）。
     /// 必须置 None 关闭原始发送端——此前误 drop clone，通道永不关，
     /// 写线程 join 永久挂起（2026-12-05 测试挂死根因）。
@@ -229,10 +237,12 @@ struct Writer {
     call_rows: std::collections::HashMap<(String, String), i64>,
 }
 
-struct SamplesCfg {
-    policy: UnknownPolicy,
-    redact: bool,
-    record_host: Option<String>,
+/// 采样策略（33 号；48 号起可运行时更新）
+#[derive(Debug, Clone)]
+pub struct SamplesCfg {
+    pub policy: UnknownPolicy,
+    pub redact: bool,
+    pub record_host: Option<String>,
 }
 /// 单样本体积上限（b64 前）
 pub(crate) const SAMPLE_MAX: usize = 2 * 1024 * 1024;
@@ -340,6 +350,11 @@ impl Writer {
 
     fn handle(&mut self, ev: StoreEvent) -> Result<()> {
         match ev {
+            StoreEvent::SetSamplesCfg(cfg) => {
+                tracing::info!(?cfg, "48 号：采样策略热更新生效");
+                self.samples_cfg = *cfg;
+                Ok(())
+            }
             StoreEvent::SessionEnd { session_key, ts_end } => {
                 // conv 回收：该会话的悬空 Pending 行如实结案（stopReason=interrupted）
                 tracing::info!(session = %session_key, "v4 SessionEnd：悬空 Pending 标 interrupted");

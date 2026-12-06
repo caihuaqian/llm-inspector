@@ -34,12 +34,62 @@ export interface ProviderSummary {
   avg_duration_ms: number
 }
 
-/** 44 号：统一范围统计。 */
+/** 47 号 B：模型汇总行（表 + CSV）。 */
+export interface ModelSummary {
+  model: string
+  providers: string
+  calls: number
+  input_tokens: number
+  output_tokens: number
+  cache_read: number
+  avg_duration_ms: number
+}
+
+/** 44 号：统一范围统计（47 号：series = provider 或 model 维度）。 */
 export interface RangeStats {
   bucket: string
   from_ms: number
   to_ms: number
   timezone: string
   totals: { calls: number; input_tokens: number; output_tokens: number; cache_read: number }
-  rows: { bucket: string; provider: string; calls: number; input_tokens: number; output_tokens: number; cache_read: number }[]
+  rows: { bucket: string; series: string; calls: number; input_tokens: number; output_tokens: number; cache_read: number }[]
+}
+
+/** 47 号 B：/api/model-summary 响应。 */
+export interface ModelSummaryResp {
+  rows: ModelSummary[]
+  cache_hit: { num: number; denom: number }
+}
+
+/** 47 号 / 48 号：运行配置（#settings 页）。 */
+export interface RuntimeConfig {
+  version: number
+  filters: string[]
+  unknown: 'sample' | 'full' | 'off'
+  redact: boolean
+  record_host: string
+  plugins: { id: string; enabled: boolean; reload_token: number }[]
+}
+
+export interface PluginState {
+  id: string
+  name: string
+  api_version: number
+  domains: string
+  loaded: boolean
+  enabled: boolean
+  error: string | null
+}
+
+export interface RuntimeConfigResp {
+  saved: RuntimeConfig | null
+  applied: {
+    version: number
+    applied_at: number
+    filters: string[]
+    unknown: string
+    redact: boolean
+    record_host: string
+    plugins: PluginState[]
+  } | null
 }

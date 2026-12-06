@@ -123,12 +123,16 @@ async fn run_capture(filter: CaptureFilter, cfg: llm_inspector_trace_store::Stor
     let registry = llm_inspector_dialect_js::Registry::load_dir(&base.join("dialects"));
     let mut v4_dialects: Vec<llm_inspector_transport::observe::V4Dialect> = Vec::new();
     for (meta, source) in registry.v4_sources() {
-        let engine =
-            llm_inspector_dialect_js::v4::V4Engine::start(&source).context("v4 引擎启动失败")?;
-        v4_dialects.push(llm_inspector_transport::observe::V4Dialect { meta, engine });
+        v4_dialects.push(
+            llm_inspector_transport::observe::V4Dialect::start(meta, &source)
+                .context("v4 引擎启动失败")?,
+        );
     }
-    let dispatcher = (!v4_dialects.is_empty())
-        .then(|| llm_inspector_transport::observe::V4Dispatcher::new(v4_dialects));
+    let dispatcher = (!v4_dialects.is_empty()).then(|| {
+        std::sync::Arc::new(std::sync::RwLock::new(
+            llm_inspector_transport::observe::V4Dispatcher::new(v4_dialects),
+        ))
+    });
     llm_inspector_transport::observe::spawn_observer_with_store(
         rx,
         Some(&jsonl),
