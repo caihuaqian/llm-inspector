@@ -451,10 +451,12 @@ fn save_runtime_config(
     if !matches!(cfg.unknown.as_str(), "sample" | "full" | "off") {
         return Err(format!("unknown 非法: {}（sample/full/off）", cfg.unknown));
     }
-    for f in &cfg.filters {
-        if f.trim().is_empty() {
-            return Err("监听规则含空串".into());
-        }
+    // 53 号：规则编译校验（坏正则 → 400 带具体规则值；旧字符串按子串转义）
+    llm_inspector_runtime_config::compile_rules(&cfg.filters)
+        .map_err(|e| format!("监听规则非法: {e}"))?;
+    if cfg.filters.is_empty() {
+        // 空列表 = 不接管任何新连接（语义明确允许——与红线只在启动期冲突时拒绝不同，
+        // 运行期清空是用户显式选择"暂停接管"）
     }
     for p in &cfg.plugins {
         if p.id.trim().is_empty() {

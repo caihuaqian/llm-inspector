@@ -1,26 +1,27 @@
-//! 48 号：运行时配置——监听目标 / 未知流量策略 / 插件启停与热重载。
+//! 48/52/53 号：运行时配置——监听目标 / 未知流量策略 / 插件启停与热重载。
 //!
 //! 单一事实源：`<data_dir>/runtime-config.json`（serve 进程写，扩展进程的
 //! watcher 线程消费）。生效回执：`runtime-config.applied.json`（watcher 应用
 //! 成功后写回，serve 读给前端做「已生效」展示——不拿保存当生效）。
 //!
-//! 生效边界（工单 §三）：
-//! - 监听规则：只影响**之后新建**的连接（Swift handleNewFlow 每流经 FFI 读
-//!   当前规则）；已接管连接自然完成，不断开。
-//! - 未知流量策略：写线程在事件边界应用；样本一次性落盘，不存在半份。
-//! - 插件：源未变复用引擎（在途会话不换 JS）；源变更/显式重载 → 老引擎退休，
-//!   其会话按原版本收尾后释放；禁用 → 不再匹配新请求。
+//! 53 号起**匹配收进 Rust 单引擎**：Swift handleNewFlow 经 FFI `lis_should_claim`
+//! 判定接管；52 号观测闸（`should_observe`）复用同一函数与同一份编译缓存——
+//! 一份规则、一个引擎、一处求值，"Swift 说接管、Rust 说别观测"结构上不可能。
 //!
-//! CLI/持久化优先序（§四）：`lis_start_ex` 传入的启动参数在**文件缺失**时
-//! 落盘为初始配置；文件存在则以文件为准（AppMain 启动时会用文件补默认值，
-//! 显式 CLI 参数由宿主 converge 进文件——两个来源不打架）。
+//! 生效边界（51 号定案 + 52 号观测维度）：
+//! - 接管：只在连接建立时判定（每流一次，定死不变）
+//! - 观测：已接管连接的每个新请求开始时判一次（规则移除后 → 仅转发）
+//! - 未知流量策略：写线程事件边界应用；样本一次性落盘，不存在半份
+//! - 插件：源未变复用引擎（在途会话不换 JS）；源变更/显式重载 → 老引擎退休
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::RwLock;
 
+use llm_inspector_runtime_config::rules::{compile_rules, rules_claim, CompiledRule};
 use llm_inspector_trace_store::SamplesCfg;
 pub use llm_inspector_runtime_config::{
-    applied_path, atomic_write, config_path, load, Applied, AppliedPlugin, PluginPref,
+    applied_path, atomic_write, config_path, load, Applied, AppliedPlugin, FilterSpec, PluginPref,
     RuntimeConfig,
 };
 
@@ -55,10 +56,11 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Swift 过滤决策读取点（handleNewFlow 每流调用 version 比对，变了才重拉）。
+/// 接管判定（handleNewFlow）与观测闸（52 号）共用的规则状态。
 pub struct FilterState {
     pub version: u64,
-    pub filters: Vec<String>,
+    pub compiled: Vec<CompiledRule>,
+    pub specs: Vec<FilterSpec>,
 }
 
 pub struct SharedState {
@@ -66,42 +68,108 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    pub fn new(initial: Vec<String>) -> Self {
+    /// 编译失败 → 空规则（= 全拒，红线安全侧）。启动路径在 ensure 前已校验，
+    /// watcher 路径对坏规则走"维持上一版"，此处是最后防线。
+    pub fn new(initial: &[FilterSpec]) -> Self {
+        let compiled = compile_rules(initial).unwrap_or_default();
         Self {
-            filters: RwLock::new(FilterState { version: 0, filters: initial }),
+            filters: RwLock::new(FilterState { version: 0, compiled, specs: initial.to_vec() }),
         }
     }
 }
 
-/// 启动收敛（§四优先序——两个来源不打架）：
-/// - 文件缺失 → 启动参数落盘为初始配置；
-/// - 文件存在 → **启动参数权威**（AppMain 已把「显式 CLI 参数或文件缺省值」
-///   汇聚进 providerConfiguration）：filters/unknown/redact/record_host 用
-///   启动值覆写，插件偏好沿文件，version +1 原子写回。运行期 watcher 只认
-///   文件（PUT 通道），下次启动再汇聚——三级来源单一方向，无互相覆盖。
-pub fn ensure_initial(data_dir: &Path, boot: &RuntimeConfig) -> anyhow::Result<RuntimeConfig> {
-    match load(&config_path(data_dir))? {
-        None => {
-            let json = serde_json::to_string_pretty(boot)?;
-            atomic_write(&config_path(data_dir), &json)?;
-            Ok(boot.clone())
-        }
-        Some(saved) => {
-            let mut merged = boot.clone();
-            merged.plugins = saved.plugins;
-            merged.version = saved.version + 1;
-            let json = serde_json::to_string_pretty(&merged)?;
-            atomic_write(&config_path(data_dir), &json)?;
-            Ok(merged)
-        }
+/// 36 号仪表（53 号从 Swift 迁入）：claim 计数——心跳读取。
+/// dlsym 方案已废（dead-strip 拿不到 Swift 符号导致 0/0 假读数）。
+static CLAIM_ACC: AtomicI64 = AtomicI64::new(0);
+static CLAIM_REJ: AtomicI64 = AtomicI64::new(0);
+
+/// 接管判定：Swift handleNewFlow 每流一次（含计数）。
+pub fn should_claim(pid: u32, path: &str) -> bool {
+    let hit = SHARED
+        .get()
+        .and_then(|s| s.filters.read().ok())
+        .map(|f| rules_claim(&f.compiled, pid, path))
+        .unwrap_or(false); // 无状态 = 全拒（红线）
+    if hit {
+        CLAIM_ACC.fetch_add(1, Ordering::Relaxed);
+    } else {
+        CLAIM_REJ.fetch_add(1, Ordering::Relaxed);
     }
+    hit
+}
+
+/// 52 号观测闸：已接管连接的每个新请求开始时判一次（与接管同一规则表）。
+/// （pipeline 的 ObsGate 回调签名要求自由函数）
+pub fn should_observe_public(pid: u32, path: &str) -> bool {
+    should_observe(pid, path)
+}
+
+fn should_observe(pid: u32, path: &str) -> bool {
+    SHARED
+        .get()
+        .and_then(|s| s.filters.read().ok())
+        .map(|f| rules_claim(&f.compiled, pid, path))
+        .unwrap_or(false)
+}
+
+/// 心跳读数（acc, rej）。
+pub fn claim_stats() -> (i64, i64) {
+    (
+        CLAIM_ACC.load(Ordering::Relaxed),
+        CLAIM_REJ.load(Ordering::Relaxed),
+    )
+}
+
+/// 53 号：显式 CLI 覆盖（Swift 只转发显式参数——缺省键不出现）。
+#[derive(Debug, Clone, Default)]
+pub struct CliOverrides {
+    pub filters: Option<Vec<FilterSpec>>,
+    pub unknown: Option<String>,
+    pub redact: Option<bool>,
+    pub record_host: Option<String>,
+}
+
+/// 启动收敛（§四优先序——单一方向不打架）：
+/// 显式 CLI 参数 > 已保存配置 > 默认值。合并结果落盘（version 推进）。
+/// **红线**：合并后 filters 为空 → Err（无过滤 capture 拒绝启动）。
+pub fn ensure_initial(data_dir: &Path, cli: &CliOverrides) -> anyhow::Result<RuntimeConfig> {
+    let saved = load(&config_path(data_dir))?;
+    let mut merged = saved.clone().unwrap_or_else(|| RuntimeConfig {
+        version: 0,
+        filters: vec![],
+        unknown: "sample".into(),
+        redact: false,
+        record_host: String::new(),
+        plugins: vec![],
+    });
+    if let Some(f) = &cli.filters {
+        merged.filters = f.clone();
+    }
+    if let Some(u) = &cli.unknown {
+        merged.unknown = u.clone();
+    }
+    if let Some(r) = cli.redact {
+        merged.redact = r;
+    }
+    if let Some(h) = &cli.record_host {
+        merged.record_host = h.clone();
+    }
+    if let Some(s) = &saved {
+        merged.plugins = s.plugins.clone(); // 插件偏好沿文件
+    }
+    // 红线 + 规则合法性（坏正则在启动期就拒绝，不带病上岗）
+    compile_rules(&merged.filters)
+        .map_err(|e| anyhow::anyhow!("监听规则非法：{e}"))?;
+    if merged.filters.is_empty() {
+        anyhow::bail!("监听目标为空（无过滤 capture 拒绝启动——红线）");
+    }
+    merged.version = saved.map(|s| s.version + 1).unwrap_or(1);
+    let json = serde_json::to_string_pretty(&merged)?;
+    atomic_write(&config_path(data_dir), &json)?;
+    Ok(merged)
 }
 
 /// 起热重载 watcher 线程（2 秒轮询配置文件 + dialects 目录）。
-///
-/// 消费端都在本进程：FILTERS（Swift 经 FFI 读）、Store 写线程（事件通道）、
-/// SharedV4（观察者持读）。每次变更成功应用后写 applied.json 回执。
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_watcher(
     data_dir: PathBuf,
     shared: std::sync::Arc<SharedState>,
@@ -148,12 +216,11 @@ fn watch_tick(
         Ok(Some(c)) => c,
         Ok(None) => return, // 无配置 = 维持现状（不伪造默认）
         Err(e) => {
-            tracing::warn!(error = %e, "48 号：runtime-config.json 解析失败（维持上一版）");
+            tracing::warn!(error = %e, "runtime-config.json 解析失败（维持上一版）");
             return;
         }
     };
     // 三闸判变：版本号 / 插件令牌 / dialects 目录 mtime——全静默才免扫描
-    // （load_dir 每轮做会刷「方言已装载」日志并读全部 JS，2s 一次不可接受）
     let dir_key = data_dir
         .join("dialects")
         .metadata()
@@ -172,6 +239,14 @@ fn watch_tick(
         return;
     }
     *last_dir_mtime_key = dir_key;
+    // 坏规则（如手改文件的非法正则）：整单维持上一版（不半应用）
+    let compiled = match compile_rules(&cfg.filters) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "监听规则编译失败（维持上一版）");
+            return;
+        }
+    };
     // 插件源码/令牌变化检测（过闸后才扫目录）
     let registry = llm_inspector_dialect_js::Registry::load_dir(&data_dir.join("dialects"));
     let sources: Vec<(llm_inspector_dialect_js::DialectMeta, String)> = registry.v4_sources();
@@ -204,11 +279,12 @@ fn watch_tick(
     }
     *last_version = cfg.version;
 
-    // 1) 监听规则（Swift 每流经 FFI 读；只影响新连接）
+    // 1) 监听规则（接管判定 + 52 号观测闸共用；只影响新连接的接管）
     if let Ok(mut f) = shared.filters.write() {
         f.version += 1;
-        f.filters = cfg.filters.clone();
-        tracing::info!(version = f.version, rules = ?f.filters, "48 号：监听规则已更新（对之后的新连接生效）");
+        f.compiled = compiled;
+        f.specs = cfg.filters.clone();
+        tracing::info!(version = f.version, rules = ?f.specs, "监听规则已更新（接管对新连接生效；已接管连接的新请求按观测闸）");
     }
 
     // 2) 未知流量策略（写线程事件边界应用）
@@ -244,37 +320,29 @@ fn watch_tick(
         }
         if let Ok(mut g) = v4.write() {
             let (alive, retired) = g.reload_with_force(fresh, &force_ids);
-            tracing::info!(alive, retired, "48 号：方言集已重载（在途会话按原版本收尾）");
+            tracing::info!(alive, retired, "方言集已重载（在途会话按原版本收尾）");
         }
     }
-    // 补全成功插件的条目（loaded=true 的从重载结果推导不了 meta——直接由 sources 补）
     for (meta, _) in &sources {
         let pref = cfg.plugins.iter().find(|p| &p.id == &meta.id);
         let enabled = pref.map(|p| p.enabled).unwrap_or(true);
         let already = applied_plugins.iter().any(|p| p.id == meta.id);
-        if !already && enabled {
+        if !already {
             applied_plugins.push(AppliedPlugin {
                 id: meta.id.clone(),
                 name: meta.provider.clone(),
                 api_version: meta.api_version,
-                domains: meta
-                    .r#match
-                    .iter()
-                    .flat_map(|m| m.hosts.iter().cloned())
-                    .collect::<Vec<_>>()
-                    .join(","),
-                enabled: true,
-                loaded: true,
-                error: None,
-            });
-        } else if !already {
-            applied_plugins.push(AppliedPlugin {
-                id: meta.id.clone(),
-                name: meta.provider.clone(),
-                api_version: meta.api_version,
-                domains: String::new(),
-                enabled: false,
-                loaded: false,
+                domains: if enabled {
+                    meta.r#match
+                        .iter()
+                        .flat_map(|m| m.hosts.iter().cloned())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                } else {
+                    String::new()
+                },
+                enabled,
+                loaded: enabled,
                 error: None,
             });
         }
@@ -294,35 +362,22 @@ fn watch_tick(
         &applied_path(data_dir),
         &serde_json::to_string_pretty(&applied).unwrap_or_default(),
     ) {
-        tracing::warn!(error = %e, "48 号：applied.json 写回失败");
+        tracing::warn!(error = %e, "applied.json 写回失败");
     }
 }
 
-// ---------- Swift FFI（过滤决策热读取） ----------
+// ---------- Swift FFI（53 号：接管判定热读取——单引擎） ----------
 
-/// 当前过滤配置版本号（Swift 缓存比对，变了才重拉 JSON）。
+/// 接管判定（Swift handleNewFlow 每流调用）。返回 1=接管 0=直连。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lis_filters_version() -> u64 {
-    SHARED
-        .get()
-        .and_then(|s| s.filters.read().ok())
-        .map(|f| f.version)
-        .unwrap_or(0)
+pub unsafe extern "C" fn lis_should_claim(pid: u32, path: *const libc::c_char) -> libc::c_int {
+    let path = unsafe { path.as_ref() }
+        .and_then(|p| unsafe { std::ffi::CStr::from_ptr(p) }.to_str().ok())
+        .unwrap_or("");
+    should_claim(pid, path) as libc::c_int
 }
 
-/// 当前过滤规则（JSON 数组字符串；调用方用 lis_free_cstring 释放）。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lis_current_filters_json() -> *mut libc::c_char {
-    let json = SHARED
-        .get()
-        .and_then(|s| s.filters.read().ok())
-        .map(|f| serde_json::to_string(&f.filters).unwrap_or_else(|_| "[]".into()))
-        .unwrap_or_else(|| "[]".into());
-    let c = std::ffi::CString::new(json).unwrap_or_else(|_| std::ffi::CString::new("[]").unwrap());
-    c.into_raw()
-}
-
-/// 释放 lis_current_filters_json 返回的字符串。
+/// 释放 lis_* 返回的字符串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lis_free_cstring(s: *mut libc::c_char) {
     if !s.is_null() {
@@ -332,7 +387,7 @@ pub unsafe extern "C" fn lis_free_cstring(s: *mut libc::c_char) {
 
 static SHARED: std::sync::OnceLock<std::sync::Arc<SharedState>> = std::sync::OnceLock::new();
 
-/// 注册全局过滤状态（LisRuntime 启动时调用一次；FFI 读这里）。
+/// 注册全局规则状态（LisRuntime 启动时调用一次；FFI/观测闸读这里）。
 pub fn install_shared_filters(shared: std::sync::Arc<SharedState>) {
     let _ = SHARED.set(shared);
 }
@@ -345,86 +400,155 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
-    /// 优先序：文件缺失 → 启动参数落盘；再次 ensure 读回同一份。
-    #[test]
-    fn ensure_initial_persists_and_reuses() {
-        let dir = tmpdir();
-        let boot = RuntimeConfig {
+    fn cfg(filters: Vec<FilterSpec>) -> RuntimeConfig {
+        RuntimeConfig {
             version: 1,
-            filters: vec!["codex".into()],
+            filters,
             unknown: "sample".into(),
             redact: false,
             record_host: String::new(),
-            plugins: vec![PluginPref { id: "keep".into(), enabled: false, reload_token: 0 }],
-        };
-        let saved = ensure_initial(dir.path(), &boot).unwrap();
-        assert_eq!(saved.filters, vec!["codex"]);
-        // 文件已存在 → 再 ensure 不覆盖
-        let again = ensure_initial(dir.path(), &RuntimeConfig {
-            version: 9,
-            filters: vec!["other".into()],
-            unknown: "full".into(),
-            redact: true,
-            record_host: "x".into(),
             plugins: vec![],
-        }).unwrap();
-        assert_eq!(again.filters, vec!["other"], "启动参数（已含文件缺省汇聚）权威覆写");
-        assert_eq!(again.plugins.len(), 1, "插件偏好沿文件保留");
-        assert_eq!(again.version, 2, "版本推进");
+        }
     }
 
-    /// 策略映射 + SamplesCfg 换算。
+    /// 优先序：显式 CLI > 文件 > 默认；红线（空 filters 拒绝）；插件沿文件。
     #[test]
-    fn policy_and_cfg_mapping() {
-        let cfg = RuntimeConfig {
-            version: 1,
-            filters: vec![],
-            unknown: "off".into(),
-            redact: true,
-            record_host: "api.x.com".into(),
-            plugins: vec![],
+    fn ensure_initial_precedence_and_redline() {
+        let dir = tmpdir();
+        // ① 文件缺失 + 显式 filters → 落盘
+        let cli = CliOverrides {
+            filters: Some(vec![FilterSpec::Str("codex".into())]),
+            unknown: Some("full".into()),
+            ..Default::default()
         };
-        assert_eq!(
-            cfg.policy(),
-            llm_inspector_trace_store::UnknownPolicy::Off
+        let m = ensure_initial(dir.path(), &cli).unwrap();
+        assert_eq!(m.filters, vec![FilterSpec::Str("codex".into())]);
+        assert_eq!(m.unknown, "full");
+        // ② 再启动：无显式参数 → 沿文件值（unknown 保持 full）
+        let m2 = ensure_initial(dir.path(), &CliOverrides::default()).unwrap();
+        assert_eq!(m2.unknown, "full");
+        assert_eq!(m2.filters.len(), 1);
+        // ③ 显式覆盖 filters；插件偏好沿文件
+        atomic_write(
+            &config_path(dir.path()),
+            &serde_json::to_string(&RuntimeConfig {
+                plugins: vec![PluginPref { id: "p".into(), enabled: false, reload_token: 0 }],
+                ..cfg(vec![FilterSpec::Str("keep-from-file".into())])
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let m3 = ensure_initial(
+            dir.path(),
+            &CliOverrides { unknown: Some("off".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(m3.unknown, "off");
+        assert_eq!(m3.plugins.len(), 1, "插件偏好沿文件");
+        // ④ 红线：清空 filters 且无显式 → 拒绝
+        let r = ensure_initial(
+            dir.path(),
+            &CliOverrides { filters: Some(vec![]), ..Default::default() },
         );
-        let sc = cfg.samples_cfg();
-        assert!(sc.redact);
-        assert_eq!(sc.record_host.as_deref(), Some("api.x.com"));
+        assert!(r.is_err(), "空 filters 必须拒绝启动");
+        // ⑤ 坏正则启动期拒绝
+        let r = ensure_initial(
+            dir.path(),
+            &CliOverrides {
+                filters: Some(vec![FilterSpec::Rule(llm_inspector_runtime_config::FilterRule {
+                    mode: llm_inspector_runtime_config::RuleMode::Path,
+                    value: "([bad".into(),
+                    exclude: false,
+                })]),
+                ..Default::default()
+            },
+        );
+        assert!(r.is_err());
     }
 
-    /// watcher 单轮：配置变更 → filters 版本递增 + applied.json 回执。
+    /// should_claim：装好全局状态后判定 + 计数（OnceLock 全进程一次——
+    /// 本测试独占该资源，其他测试不得再装）。
+    #[test]
+    fn should_claim_counts() {
+        let shared = std::sync::Arc::new(SharedState::new(&[
+            FilterSpec::Rule(llm_inspector_runtime_config::FilterRule {
+                mode: llm_inspector_runtime_config::RuleMode::Name,
+                value: "at".into(),
+                exclude: false,
+            }),
+        ]));
+        install_shared_filters(shared);
+        assert!(should_claim(1, "/Users/caihq/GitRepo/artifacttrace/target/release/at"));
+        assert!(!should_claim(2, "/Applications/WeChat.app/Contents/MacOS/WeChat"));
+        let (acc, rej) = claim_stats();
+        assert!(acc >= 1 && rej >= 1, "计数器在推进 acc={acc} rej={rej}");
+    }
+
+    /// watcher 单轮：配置变更 → 规则编译进 shared + applied 回执；坏规则维持上一版。
     #[test]
     fn watch_tick_applies_and_receipts() {
         let dir = tmpdir();
-        let shared = std::sync::Arc::new(SharedState::new(vec!["boot".into()]));
+        let shared = std::sync::Arc::new(SharedState::new(&[FilterSpec::Str("boot".into())]));
         let store_dir = tempfile::tempdir().unwrap();
         let store = llm_inspector_trace_store::Store::open(store_dir.path()).unwrap();
-        let cfg = RuntimeConfig {
-            version: 3,
-            filters: vec!["agy".into(), "!slack".into()],
-            unknown: "full".into(),
-            redact: false,
-            record_host: String::new(),
-            plugins: vec![],
-        };
-        atomic_write(&config_path(dir.path()), &serde_json::to_string(&cfg).unwrap()).unwrap();
+        atomic_write(
+            &config_path(dir.path()),
+            &serde_json::to_string(&RuntimeConfig {
+                version: 3,
+                filters: vec![
+                    FilterSpec::Str("agy".into()),
+                    FilterSpec::Rule(llm_inspector_runtime_config::FilterRule {
+                        mode: llm_inspector_runtime_config::RuleMode::Pid,
+                        value: "999".into(),
+                        exclude: true,
+                    }),
+                ],
+                unknown: "full".into(),
+                redact: false,
+                record_host: String::new(),
+                plugins: vec![],
+            })
+            .unwrap(),
+        )
+        .unwrap();
         let mut lv = u64::MAX;
         let mut lt = Default::default();
         let mut ls = Default::default();
         let mut lm = 0u128;
         watch_tick(dir.path(), &shared, &store, &None, &mut lv, &mut lt, &mut ls, &mut lm);
-        assert_eq!(shared.filters.read().unwrap().version, 1);
-        assert_eq!(shared.filters.read().unwrap().filters, vec!["agy", "!slack"]);
+        let f = shared.filters.read().unwrap();
+        assert_eq!(f.version, 1);
+        assert!(rules_claim(&f.compiled, 1, "/Users/x/.local/bin/agy"));
+        assert!(!rules_claim(&f.compiled, 999, "/Users/x/.local/bin/agy"), "pid 排除");
+        drop(f);
         let applied: Applied =
             serde_json::from_str(&std::fs::read_to_string(applied_path(dir.path())).unwrap())
                 .unwrap();
         assert_eq!(applied.version, 3);
-        assert_eq!(applied.unknown, "full");
-        // 坏 JSON：维持现状（版本不动）
+        // 坏 JSON：维持现状
         atomic_write(&config_path(dir.path()), "{broken").unwrap();
         let before = shared.filters.read().unwrap().version;
         watch_tick(dir.path(), &shared, &store, &None, &mut lv, &mut lt, &mut ls, &mut lm);
-        assert_eq!(shared.filters.read().unwrap().version, before, "坏配置不应用");
+        assert_eq!(shared.filters.read().unwrap().version, before);
+        // 坏正则：同样维持上一版
+        atomic_write(
+            &config_path(dir.path()),
+            &serde_json::to_string(&RuntimeConfig {
+                version: 4,
+                filters: vec![FilterSpec::Rule(llm_inspector_runtime_config::FilterRule {
+                    mode: llm_inspector_runtime_config::RuleMode::Path,
+                    value: "([bad".into(),
+                    exclude: false,
+                })],
+                unknown: "full".into(),
+                redact: false,
+                record_host: String::new(),
+                plugins: vec![],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        watch_tick(dir.path(), &shared, &store, &None, &mut lv, &mut lt, &mut ls, &mut lm);
+        assert_eq!(shared.filters.read().unwrap().version, before, "坏正则不应用");
     }
 }

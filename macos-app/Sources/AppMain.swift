@@ -14,12 +14,10 @@ struct App {
     static func main() async {
         var filter: [String] = []
         var dataDir = NSHomeDirectory().appending("/.llm-inspector")
-        var unknown = "sample"
-        var recordHost = ""
-        var redact = false
+        var unknown: String?
+        var recordHost: String?
+        var redact: Bool?
         var args = Array(CommandLine.arguments.dropFirst())
-        var unknownWasDefault = true // 是否未显式传参（缺省回退到已保存配置）
-        var redactWasSet = false
         while !args.isEmpty {
             switch args.removeFirst() {
             case "--filter" where !args.isEmpty:
@@ -29,71 +27,55 @@ struct App {
                 dataDir = args.removeFirst()
             case "--unknown" where !args.isEmpty:
                 unknown = args.removeFirst()
-                unknownWasDefault = false
             case "--record-host" where !args.isEmpty:
                 recordHost = args.removeFirst()
             case "--redact":
                 redact = true
-                redactWasSet = true
             default:
                 break
             }
         }
-        // 48 号：--filter 缺省时读已保存的运行配置（重启免参）；仍无 → 拒绝启动
-        // （无过滤 capture 的安全红线不变）。unknown/record_host/redact 同理
-        // 补缺省——保证「显式 CLI 参数 > 已保存配置 > 默认值」单一方向汇聚。
-        let saved = Self.savedConfig(dataDir: dataDir)
-        if filter.isEmpty { filter = saved.filters }
-        if unknownWasDefault { unknown = saved.unknown }
-        if recordHost.isEmpty { recordHost = saved.recordHost }
-        if !redactWasSet { redact = saved.redact }
-        if filter.isEmpty {
+        // 53 号：Swift 只转发**显式**参数（缺省键不进 JSON）——
+        // 「显式 CLI > 已保存配置 > 默认值」的汇聚全在 Rust 单点完成。
+        // 早期红线检查（权威判定在扩展进程的 Rust）：双空才拒绝。
+        if filter.isEmpty && Self.savedFilters(dataDir: dataDir).isEmpty {
             FileHandle.standardError.write("LLM Inspector: --filter 必填（无过滤=拒绝；或先在设置页保存监听目标）\n".data(using: .utf8)!)
             exit(2)
         }
-        // 显式 CLI 参数 → converge 到 filters.json（Rust 侧 boot 与保存配置同源不打架）
-        Self.persistFilters(filter, dataDir: dataDir)
+        var cliJson: [String: Any] = [:]
+        if !filter.isEmpty { cliJson["filters"] = filter }
+        if let u = unknown { cliJson["unknown"] = u }
+        if let r = recordHost { cliJson["record_host"] = r }
+        if let r = redact { cliJson["redact"] = r }
+        let cliJsonString = String(data: try! JSONSerialization.data(withJSONObject: cliJson), encoding: .utf8) ?? "{}"
 
         do {
             try await SystemExtensionInstaller.run()
-            try await startProxy(filter: filter, dataDir: dataDir, unknown: unknown,
-                                 recordHost: recordHost, redact: redact)
-            log.info("proxy started, filter=\(filter, privacy: .public)")
+            try await startProxy(filter: filter, dataDir: dataDir, cliJson: cliJsonString)
+            log.info("proxy started, filter=\(filter, privacy: .public) cli=\(cliJson, privacy: .public)")
         } catch {
             FileHandle.standardError.write("LLM Inspector 启动失败: \(error)\n".data(using: .utf8)!)
             exit(1)
         }
     }
 
-    /// 已保存的运行配置（runtime-config.json；解析失败/缺失 = 空缺省）。
-    static func savedConfig(dataDir: String) -> (filters: [String], unknown: String, recordHost: String, redact: Bool) {
+    /// 已保存的监听规则（runtime-config.json；结构化/旧字符串形态都取 value）。
+    /// 仅供宿主侧红线早期检查——权威判定在扩展进程的 Rust。
+    static func savedFilters(dataDir: String) -> [String] {
         let url = URL(fileURLWithPath: dataDir).appendingPathComponent("runtime-config.json")
         guard let data = try? Data(contentsOf: url),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return ([], "sample", "", false)
-        }
-        return (
-            obj["filters"] as? [String] ?? [],
-            obj["unknown"] as? String ?? "sample",
-            obj["record_host"] as? String ?? "",
-            obj["redact"] as? Bool ?? false
-        )
-    }
-
-    /// CLI 过滤规则落 filters.json（Rust lis_start_ex 的 boot 源；原子写）。
-    static func persistFilters(_ filters: [String], dataDir: String) {
-        let dir = URL(fileURLWithPath: dataDir)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let tmp = dir.appendingPathComponent("filters.json.tmp")
-        let dst = dir.appendingPathComponent("filters.json")
-        guard let data = try? JSONSerialization.data(withJSONObject: filters) else { return }
-        if (try? data.write(to: tmp)) != nil {
-            try? FileManager.default.moveItem(at: tmp, to: dst)
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let filters = obj["filters"] as? [Any] else { return [] }
+        return filters.compactMap { entry -> String? in
+            if let s = entry as? String { return s }
+            if let dict = entry as? [String: Any], let v = dict["value"] as? String {
+                return "\((dict["mode"] as? String ?? "path")):\(v)"
+            }
+            return nil
         }
     }
 
-    static func startProxy(filter: [String], dataDir: String, unknown: String,
-                           recordHost: String, redact: Bool) async throws {
+    static func startProxy(filter: [String], dataDir: String, cliJson: String) async throws {
         let saved = try await NETransparentProxyManager.loadAllFromPreferences()
         let manager =
             saved.first(where: { m in
@@ -105,8 +87,7 @@ struct App {
         proto.providerBundleIdentifier = networkExtensionIdentifier
         proto.serverAddress = "LLM Inspector" // 占位（不再用于 IPC）
         proto.providerConfiguration = [
-            "filter": filter, "data_dir": dataDir,
-            "unknown": unknown, "record_host": recordHost, "redact": redact,
+            "filter": filter, "data_dir": dataDir, "cli_json": cliJson,
         ] as [String: Any]
 
         manager.protocolConfiguration = proto

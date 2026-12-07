@@ -32,7 +32,9 @@ use tokio::sync::mpsc;
 /// （45 号真凶A/B 的根治：内存保护来自不囤积的流式架构，非囤满停摆的总量闸门）。
 #[derive(Clone)]
 pub struct ObsSink {
-    tx: mpsc::Sender<SinkEvent>,
+    /// None = 禁用态（52 号观测闸：规则移除后已接管连接上的请求只转发不观测——
+    /// 所有 emit 调用点无需分支，自动变 no-op）
+    tx: Option<mpsc::Sender<SinkEvent>>,
     dropped: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -40,28 +42,38 @@ impl ObsSink {
     /// 返回 (接收端, 汇)。容量 8k：突发并发（4 Agent × 256 chunk）的缓冲垫。
     pub fn new(capacity: usize) -> (mpsc::Receiver<SinkEvent>, Self) {
         let (tx, rx) = mpsc::channel(capacity.max(1));
-        (rx, ObsSink { tx, dropped: Arc::default() })
+        (rx, ObsSink { tx: Some(tx), dropped: Arc::default() })
+    }
+
+    /// 52 号：禁用态（转发照走、观测全静默；keep-alive 后续请求的观测闸用）。
+    pub fn disabled() -> Self {
+        ObsSink { tx: None, dropped: Arc::default() }
     }
 
     /// 热路径（tee）：非阻塞 try_send，保序；满即丢+计数，返回 Err 供调用方
     /// 置丢帧脏标记（结账时 Truncated，不静默残缺——46 号评审#7）。
     pub fn emit_try(&self, ev: SinkEvent) -> Result<(), SinkEvent> {
-        match self.tx.try_send(ev) {
-            Ok(()) => Ok(()),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_ev)) => {
-                let n = self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if n == 1 || n % 1000 == 0 {
-                    tracing::warn!(total_dropped = n, "观测通道满，事件被丢弃");
+        match &self.tx {
+            None => Ok(()), // 禁用态：静默吞掉（不算丢弃——是策略性关闭）
+            Some(tx) => match tx.try_send(ev) {
+                Ok(()) => Ok(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_ev)) => {
+                    let n = self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n == 1 || n % 1000 == 0 {
+                        tracing::warn!(total_dropped = n, "观测通道满，事件被丢弃");
+                    }
+                    Err(_ev)
                 }
-                Err(_ev)
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(ev)) => Err(ev),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(ev)) => Err(ev),
+            },
         }
     }
 
     /// 测试/收尾路径：send().await（背压传导）。
     pub async fn emit_async(&self, ev: SinkEvent) {
-        let _ = self.tx.send(ev).await;
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(ev).await;
+        }
     }
 }
 
@@ -395,6 +407,21 @@ fn full_mode_snapshot(
 
 #[cfg(test)]
 mod tests {
+    /// 52 号：禁用态 sink——emit 路径全静默（策略性关闭，非通道满）。
+    #[tokio::test]
+    async fn disabled_sink_swallows_all_events() {
+        let sink = super::ObsSink::disabled();
+        let ev = super::SinkEvent::Flow(llm_inspector_trace_model::ObsEvent::FlowEnd {
+            flow: llm_inspector_trace_model::FlowId(1),
+            record: llm_inspector_trace_model::FlowRecord {
+                end_reason: llm_inspector_trace_model::EndReason::Eof,
+                completeness: llm_inspector_trace_model::Completeness::Complete,
+            },
+        });
+        assert!(sink.emit_try(ev.clone()).is_ok());
+        sink.emit_async(ev).await;
+    }
+
     use super::*;
     use llm_inspector_trace_model::{Direction, FlowId};
 

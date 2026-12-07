@@ -1,0 +1,232 @@
+//! 53 号：监听规则模型——程序名唯一 / 路径正则 / PID 三模式 + 排除位。
+//!
+//! 求值语义移植自 Swift InterceptConf（15 号落地时的实现，53 号收进 Rust 单引擎）：
+//! - 空规则 = 全拒（安全红线：无过滤 capture 拒绝启动/不接管）
+//! - 首条规则定基调：排除规则打头 = 默认纳（`!x` 起手表示"除了 x 都要"）
+//! - include 命中 → 结果 OR 进 true；exclude 命中 → 结果 AND 出 false
+//!
+//! 旧格式兼容：裸字符串 = 路径子串（regex::escape 后按 path 模式编译——
+//! 行为零变化）。存量配置加载时自动迁移，落盘即新格式。
+
+use regex::Regex;
+
+/// 规则模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleMode {
+    /// 可执行文件 basename 完全相等（"程序名唯一匹配"——短名如 at 的安全表达）
+    Name,
+    /// 完整可执行路径正则匹配（search 语义；字面量 = 原子串行为）
+    Path,
+    /// PID 精确
+    Pid,
+}
+
+/// 单条结构化规则。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FilterRule {
+    pub mode: RuleMode,
+    pub value: String,
+    #[serde(default)]
+    pub exclude: bool,
+}
+
+/// JSON 兼容形态：旧裸字符串或新结构化对象（untagged 按形判别）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum FilterSpec {
+    /// 旧格式：路径子串（迁移为 path 模式 + regex 转义）
+    Str(String),
+    Rule(FilterRule),
+}
+
+/// 编译后的规则（regex 只编译一次，每流匹配微秒级）。
+pub struct CompiledRule {
+    pub mode: RuleMode,
+    pub value: String,
+    pub exclude: bool,
+    /// name 模式：待相等的 basename；pid 模式：解析后的 pid
+    literal: Option<String>,
+    pid: Option<u32>,
+    re: Option<Regex>,
+}
+
+/// 编译一批规则（坏正则 → Err 带规则值，serve 侧转 400）。
+pub fn compile_rules(specs: &[FilterSpec]) -> Result<Vec<CompiledRule>, String> {
+    specs
+        .iter()
+        .map(|s| match s {
+            FilterSpec::Str(v) => compile_one(&FilterRule {
+                mode: RuleMode::Path,
+                value: regex::escape(v),
+                exclude: false,
+            }),
+            FilterSpec::Rule(r) => compile_one(r),
+        })
+        .collect()
+}
+
+fn compile_one(r: &FilterRule) -> Result<CompiledRule, String> {
+    if r.value.trim().is_empty() {
+        return Err(format!("规则值为空: {r:?}"));
+    }
+    let mut c = CompiledRule {
+        mode: r.mode,
+        value: r.value.clone(),
+        exclude: r.exclude,
+        literal: None,
+        pid: None,
+        re: None,
+    };
+    match r.mode {
+        RuleMode::Name => c.literal = Some(r.value.clone()),
+        RuleMode::Pid => {
+            c.pid = Some(
+                r.value
+                    .parse()
+                    .map_err(|_| format!("PID 规则值不是数字: {:?}", r.value))?,
+            );
+        }
+        RuleMode::Path => {
+            c.re = Some(
+                Regex::new(&r.value)
+                    .map_err(|e| format!("路径正则非法（{}）: {:?}", e, r.value))?,
+            );
+        }
+    }
+    Ok(c)
+}
+
+/// 判定一条流是否接管（InterceptConf 语义的 Rust 定本）。
+/// path：可执行文件完整路径；pid：发起进程号。
+pub fn rules_claim(rules: &[CompiledRule], pid: u32, path: &str) -> bool {
+    if rules.is_empty() {
+        return false; // 空规则 = 全拒（红线）
+    }
+    // 首条规则定基调：排除打头 = 默认纳
+    let mut intercept = rules[0].exclude;
+    for r in rules {
+        let hit = rule_matches(r, pid, path);
+        if r.exclude {
+            intercept = intercept && !hit;
+        } else {
+            intercept = intercept || hit;
+        }
+    }
+    intercept
+}
+
+fn rule_matches(r: &CompiledRule, pid: u32, path: &str) -> bool {
+    match r.mode {
+        RuleMode::Name => basename(path)
+            .map(|b| r.literal.as_deref() == Some(b))
+            .unwrap_or(false),
+        RuleMode::Pid => r.pid == Some(pid),
+        RuleMode::Path => r.re.as_ref().map(|re| re.is_match(path)).unwrap_or(false),
+    }
+}
+
+fn basename(path: &str) -> Option<&str> {
+    path.rsplit('/').next().filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AT: &str = "/Users/caihq/GitRepo/artifacttrace/target/release/at";
+    const WECHAT: &str = "/Applications/WeChat.app/Contents/MacOS/WeChat";
+
+    fn rule(mode: RuleMode, value: &str) -> FilterSpec {
+        FilterSpec::Rule(FilterRule { mode, value: value.into(), exclude: false })
+    }
+
+    /// 空规则全拒（红线）。
+    #[test]
+    fn empty_rejects_all() {
+        assert!(!rules_claim(&compile_rules(&[]).unwrap(), 1, AT));
+    }
+
+    /// name 模式唯一匹配：at 命中、atfsd/WeChat 不误伤。
+    #[test]
+    fn name_exact_match() {
+        let rs = compile_rules(&[rule(RuleMode::Name, "at")]).unwrap();
+        assert!(rules_claim(&rs, 1, AT));
+        assert!(!rules_claim(&rs, 1, "/Applications/ATFS.app/Contents/Resources/atfsd"));
+        assert!(!rules_claim(&rs, 1, WECHAT));
+        assert!(!rules_claim(&rs, 1, "/Users/caihq/atworkspace/x/node"));
+    }
+
+    /// 旧格式（裸字符串 = 路径子串）迁移后行为不变——含正则元字符的字面量。
+    #[test]
+    fn legacy_string_is_escaped_substring() {
+        let rs = compile_rules(&[FilterSpec::Str("artifacttrace".into())]).unwrap();
+        assert!(rules_claim(&rs, 1, AT));
+        assert!(!rules_claim(&rs, 1, WECHAT));
+        // 元字符按字面量处理（点号被转义，不当"任意字符"通配）
+        let dot = compile_rules(&[FilterSpec::Str("at.erve".into())]).unwrap();
+        assert!(!rules_claim(&dot, 1, AT), "at.erve 字面量子串不命中（点号被转义）");
+    }
+
+    /// path 正则：前缀锚定 + 字符类。
+    #[test]
+    fn path_regex_modes() {
+        let rs = compile_rules(&[rule(RuleMode::Path, "^/Users/caihq/GitRepo/")]).unwrap();
+        assert!(rules_claim(&rs, 1, AT));
+        assert!(!rules_claim(&rs, 1, WECHAT));
+        let alt = compile_rules(&[rule(RuleMode::Path, "(Edge|Chrome)$")]).unwrap();
+        assert!(rules_claim(&alt, 1, "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"));
+        assert!(!rules_claim(&alt, 1, AT));
+    }
+
+    /// pid 精确 + 排除语义（首规则定基调 / exclude AND 出）。
+    #[test]
+    fn pid_and_exclude() {
+        let rs = compile_rules(&[
+            FilterSpec::Rule(FilterRule { mode: RuleMode::Pid, value: "42".into(), exclude: false }),
+        ])
+        .unwrap();
+        assert!(rules_claim(&rs, 42, AT));
+        assert!(!rules_claim(&rs, 43, AT));
+
+        // 排除打头 = 默认纳，再排除 slack
+        // 注意：name 模式大小写敏感（basename "Slack" ≠ "slack"——文档化语义）
+        let rs = compile_rules(&[
+            FilterSpec::Rule(FilterRule { mode: RuleMode::Name, value: "Slack".into(), exclude: true }),
+        ])
+        .unwrap();
+        assert!(rules_claim(&rs, 1, AT), "默认纳：非 Slack 都要");
+        assert!(!rules_claim(&rs, 1, "/Applications/Slack.app/Contents/MacOS/Slack"));
+
+        // include + exclude 组合：要 codex 但不要某 pid
+        let rs = compile_rules(&[
+            rule(RuleMode::Name, "codex"),
+            FilterSpec::Rule(FilterRule { mode: RuleMode::Pid, value: "999".into(), exclude: true }),
+        ])
+        .unwrap();
+        assert!(rules_claim(&rs, 100, "/usr/local/bin/codex"));
+        assert!(!rules_claim(&rs, 999, "/usr/local/bin/codex"));
+    }
+
+    /// 坏正则在编译期报错（serve 转 400；扩展侧维持上一版）。
+    #[test]
+    fn bad_regex_rejected_at_compile() {
+        assert!(compile_rules(&[rule(RuleMode::Path, "([unclosed")]).is_err());
+        assert!(compile_rules(&[rule(RuleMode::Pid, "abc")]).is_err());
+        assert!(compile_rules(&[rule(RuleMode::Name, "  ")]).is_err());
+    }
+
+    /// JSON 兼容形态往返：旧字符串与新对象混存。
+    #[test]
+    fn untagged_json_roundtrip() {
+        let v: Vec<FilterSpec> = serde_json::from_str(
+            r#"["agy",{"mode":"name","value":"at"},{"mode":"pid","value":"42","exclude":true}]"#,
+        )
+        .unwrap();
+        let rs = compile_rules(&v).unwrap();
+        assert_eq!(rs.len(), 3);
+        assert!(rules_claim(&rs, 1, "/Users/caihq/.local/bin/agy"));
+        let out = serde_json::to_string(&v).unwrap();
+        assert!(out.contains("\"agy\"") && out.contains("\"mode\":\"name\""));
+    }
+}

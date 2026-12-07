@@ -61,10 +61,19 @@ export interface ModelSummaryResp {
   cache_hit: { num: number; denom: number }
 }
 
+/** 53 号：监听规则（结构化；旧字符串形态 = 路径子串） */
+export type RuleMode = 'name' | 'path' | 'pid'
+export interface FilterRule {
+  mode: RuleMode
+  value: string
+  exclude?: boolean
+}
+export type FilterSpec = string | FilterRule
+
 /** 47 号 / 48 号：运行配置（#settings 页）。 */
 export interface RuntimeConfig {
   version: number
-  filters: string[]
+  filters: FilterSpec[]
   unknown: 'sample' | 'full' | 'off'
   redact: boolean
   record_host: string

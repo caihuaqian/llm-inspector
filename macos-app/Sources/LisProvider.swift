@@ -7,14 +7,14 @@ import NetworkExtension
 import OSLog
 
 // Rust staticlib 的 C ABI（crates/capture-macos/src/lib.rs）
-@_silgen_name("lis_start")
-func c_lis_start(_ dataDir: UnsafePointer<CChar>) -> UnsafeMutableRawPointer?
-
-@_silgen_name("lis_start_ex")
-func c_lis_start_ex(
-    _ dataDir: UnsafePointer<CChar>, _ policy: Int32, _ redact: Int32,
-    _ recordHost: UnsafePointer<CChar>?
+@_silgen_name("lis_start_with_config")
+func c_lis_start_with_config(
+    _ dataDir: UnsafePointer<CChar>, _ cliJson: UnsafePointer<CChar>?
 ) -> UnsafeMutableRawPointer?
+
+/// 53 号：接管判定（Rust 单引擎——规则编译/求值/计数都在 Rust）
+@_silgen_name("lis_should_claim")
+func c_lis_should_claim(_ pid: UInt32, _ path: UnsafePointer<CChar>) -> Int32
 
 @_silgen_name("lis_attach_flow")
 func c_lis_attach_flow(
@@ -26,33 +26,6 @@ func c_lis_attach_flow(
 
 @_silgen_name("lis_stop")
 func c_lis_stop(_ rt: UnsafeMutableRawPointer?)
-
-// 48 号：过滤规则热读取（Rust watcher 更新，本 provider 每流比对版本号）
-@_silgen_name("lis_filters_version")
-func c_lis_filters_version() -> UInt64
-
-@_silgen_name("lis_current_filters_json")
-func c_lis_current_filters_json() -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("lis_free_cstring")
-func c_lis_free_cstring(_ s: UnsafeMutablePointer<CChar>?)
-
-// 36 号补盲：flow claim 可见性——accepted/rejected 全局计数（Rust 心跳读取）
-final class FlowClaimCounter {
-    private static let lock = NSLock()
-    private static var _accepted = 0
-    private static var _rejected = 0
-    static func accept() { lock.lock(); _accepted += 1; lock.unlock() }
-    static func reject() { lock.lock(); _rejected += 1; lock.unlock() }
-    static func snapshot() -> (Int, Int) { lock.lock(); defer { lock.unlock() }; return (_accepted, _rejected) }
-}
-
-@_cdecl("lis_flow_claim_stats")
-func c_lis_flow_claim_stats(accepted: UnsafeMutablePointer<Int32>, rejected: UnsafeMutablePointer<Int32>) {
-    let (a, r) = FlowClaimCounter.snapshot()
-    accepted.pointee = Int32(a)
-    rejected.pointee = Int32(r)
-}
 
 enum ProviderError: Error {
     case rustStartFailed
@@ -78,60 +51,28 @@ class TransparentProxyProvider: NETransparentProxyProvider {
         enum MemoryOrder { case relaxed }
     }
     private var runtime: UnsafeMutableRawPointer?
-    private var spec: InterceptConf?
-    /// 48 号：当前 spec 对应的 Rust 过滤版本（变了才重拉 JSON——每流零解析开销）
-    private var specVersion: UInt64 = UInt64.max
-    private let specLock = NSLock()
-
-    /// 热更新后的过滤规则（Rust watcher 写、本方法读；失败沿用旧规则）。
-    private func currentSpec() -> InterceptConf? {
-        specLock.lock()
-        defer { specLock.unlock() }
-        let v = c_lis_filters_version()
-        if let cached = spec, v == specVersion { return cached }
-        guard let json = c_lis_current_filters_json() else { return spec }
-        defer { c_lis_free_cstring(json) }
-        let filters = String(cString: json)
-            .data(using: .utf8)
-            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String] } ?? []
-        specVersion = v
-        spec = InterceptConf(actions: filters)
-        log.info("48 号：过滤规则已热更新 v\(v, privacy: .public) rules=\(filters, privacy: .public)")
-        return spec
-    }
 
     override func startProxy(options: [String: Any]? = nil) async throws {
         log.info("starting LLM Inspector provider...")
 
-        // 过滤与数据目录经 providerConfiguration 下发（与扩展生命周期一致）
+        // 53 号：显式 CLI 参数（cli_json）+ 数据目录经 providerConfiguration 下发；
+        // 汇聚（显式>文件>默认）与红线（空 filters 拒绝）都在 Rust 侧
         let config = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         let filterActions = config?["filter"] as? [String] ?? []
         let dataDir = config?["data_dir"] as? String
             ?? NSHomeDirectory().appending("/.llm-inspector")
-        // 48 号：boot 用 CLI 下发规则；运行中由 Rust watcher 热更新（currentSpec）
-        self.spec = InterceptConf(actions: filterActions)
-        self.specVersion = UInt64.max // 强制首流时重拉一次（watcher 可能已应用新配置）
-
-        // 存储策略（33 号）：0=sample 1=full 2=off
-        let policyNum: Int32
-        switch (config?["unknown"] as? String ?? "sample") {
-        case "full": policyNum = 1
-        case "off": policyNum = 2
-        default: policyNum = 0
-        }
-        let redact: Int32 = (config?["redact"] as? Bool ?? false) ? 1 : 0
-        let recordHost = (config?["record_host"] as? String) ?? ""
+        let cliJson = config?["cli_json"] as? String ?? "{}"
 
         guard let rt = dataDir.withCString({ dirIn in
-            recordHost.withCString { hostIn in
-                c_lis_start_ex(dirIn, policyNum, redact, recordHost.isEmpty ? nil : hostIn)
+            cliJson.withCString { cliIn in
+                c_lis_start_with_config(dirIn, cliIn)
             }
         }) else {
-            log.error("lis_start failed (data_dir=\(dataDir, privacy: .public))")
+            log.error("lis_start_with_config failed (data_dir=\(dataDir, privacy: .public))")
             throw ProviderError.rustStartFailed
         }
         self.runtime = rt
-        log.info("rust pipeline up, filter=\(filterActions, privacy: .public)")
+        log.info("rust pipeline up, cli=\(cliJson, privacy: .public)")
 
         let proxySettings = NETransparentProxyNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         // 通配规则（prefix 0）按 Apple 语义不匹配 loopback（appliesToLoopback = NO）。
@@ -170,32 +111,31 @@ class TransparentProxyProvider: NETransparentProxyProvider {
     }
 
     override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {
-        // 48 号：规则经 Rust watcher 热更新（对之后的新连接生效；旧连接不受影响）
-        guard let spec = currentSpec(), self.runtime != nil else {
-            FlowClaimCounter.reject()
-            log.debug("no spec/runtime, passthrough")
+        // 53 号：接管判定收进 Rust 单引擎（编译缓存 + 计数都在那侧；
+        // Swift 只递 pid/路径——每流一次，定死不变，51 号边界）
+        guard self.runtime != nil else {
+            log.debug("no runtime, passthrough")
             return false
         }
         guard let processInfo = ProcessInfoCache.getInfo(fromAuditToken: flow.metaData.sourceAppAuditToken) else {
-            FlowClaimCounter.reject()
             return false // 归属未知 → 放行（R05：不伪造）
         }
-        guard spec.shouldIntercept(processInfo) else {
-            FlowClaimCounter.reject()
-            return false // 非目标进程 → 系统直连
+        let path = processInfo.path ?? ""
+        let claimed = path.withCString { cPath in
+            c_lis_should_claim(processInfo.pid, cPath)
+        } != 0
+        guard claimed else {
+            return false // 非目标进程 → 系统直连（计数在 Rust）
         }
         guard let tcpFlow = flow as? NEAppProxyTCPFlow else {
-            FlowClaimCounter.reject()
             log.debug("non-TCP flow passthrough（R05：UDP 不支持，如实放行）")
             return false
         }
         guard let remote = tcpFlow.remoteEndpoint as? NWHostEndpoint else {
-            FlowClaimCounter.reject()
             log.debug("no host endpoint, passthrough")
             return false
         }
 
-        FlowClaimCounter.accept()
         flowCounter.add(1)
         log.info("[DEATH-DIAG] intercept flow#\(self.flowCounter.load(ordering: .relaxed)) pid=\(processInfo.pid) dst=\(remote.hostname, privacy: .public):\(remote.port, privacy: .public)")
 

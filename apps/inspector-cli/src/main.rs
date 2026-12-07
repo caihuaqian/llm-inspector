@@ -141,11 +141,14 @@ async fn run_capture(filter: CaptureFilter, cfg: llm_inspector_trace_store::Stor
     )
     .context("启动观测消费线程失败")?;
 
+    // 52 号：CLI 代理路径无观测闸（None = 全观测）
+    #[allow(clippy::redundant_field_names)]
     let ctx = Arc::new(llm_inspector_transport::entry::PipelineCtx {
         authority,
         factory: llm_inspector_transport::forward::UpstreamFactory::new()?,
         obs,
         ws_connector: None,
+        obs_gate: None,
     });
 
     println!("llm-inspector capture（OS 级透明捕获 · SpikeBackend 研发后端）");

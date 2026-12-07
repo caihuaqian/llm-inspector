@@ -5,11 +5,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+pub mod rules;
+pub use rules::{compile_rules, rules_claim, FilterRule, FilterSpec, RuleMode};
+
 /// 运行配置（JSON 落盘形态）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeConfig {
     pub version: u64,
-    pub filters: Vec<String>,
+    /// 53 号：结构化规则（untagged——旧裸字符串配置仍可读，迁移为 path 子串）
+    pub filters: Vec<FilterSpec>,
     /// sample | full | off（33 号 UnknownPolicy 的字符串形态——策略枚举在
     /// trace-store，这里保持 schema 独立、进程两端都能反序列化）
     pub unknown: String,
@@ -45,7 +49,7 @@ pub struct AppliedPlugin {
 pub struct Applied {
     pub version: u64,
     pub applied_at: u64,
-    pub filters: Vec<String>,
+    pub filters: Vec<FilterSpec>,
     pub unknown: String,
     pub redact: bool,
     pub record_host: String,
@@ -85,7 +89,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = RuntimeConfig {
             version: 2,
-            filters: vec!["codex".into(), "!slack".into()],
+            filters: vec![FilterSpec::Str("codex".into()), FilterSpec::Str("!slack".into())],
             unknown: "full".into(),
             redact: false,
             record_host: String::new(),

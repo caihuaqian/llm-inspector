@@ -157,8 +157,7 @@ async fn ws_upgrade_bridges_and_records() {
                     llm_inspector_trace_model::FlowId(7),
                     obs,
                     &factory,
-                    ws_conn,
-                )
+                    ws_conn, None, None)
                 .await;
             });
         }

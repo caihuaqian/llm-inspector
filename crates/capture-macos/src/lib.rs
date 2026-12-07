@@ -52,72 +52,29 @@ fn install_exit_epitaph() {
     let _ = started;
 }
 
-fn install_panic_hook() {
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let msg = format!(
-            "[DEATH-DIAG] Rust panic: {} at {}",
-            info,
-            info.location().map(|l| l.to_string()).unwrap_or_default()
-        );
-        eprintln!("{msg}");
-        if let Some(path) = LOG_PATH.get() {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(f, "{msg}");
-            }
-        }
-        default(info);
-    }));
-}
-
-/// Swift 侧计数器（LisProvider.swift 的 @_cdecl）——测试进程无此符号，
-/// dlsym 动态解析（RTLD_DEFAULT 本进程符号表；拿不到 = 未装 Swift 壳，归零）。
-fn flow_claim_stats() -> (i32, i32) {
-    use std::sync::OnceLock;
-    static ADDR: OnceLock<usize> = OnceLock::new();
-    let addr = *ADDR.get_or_init(|| {
-        unsafe {
-            libc::dlsym(
-                libc::RTLD_DEFAULT,
-                b"lis_flow_claim_stats\0".as_ptr() as *const libc::c_char,
-            ) as usize
-        }
-    });
-    if addr == 0 {
-        return (0, 0);
-    }
-    unsafe {
-        let f: unsafe extern "C" fn(*mut i32, *mut i32) = std::mem::transmute(addr);
-        let (mut acc, mut rej) = (0i32, 0i32);
-        f(&mut acc, &mut rej);
-        (acc, rej)
-    }
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// 36 号：心跳——写时间戳到 extension.log（观察者循环每 30 秒调一次；
-/// 如果 extension.log 里心跳断了，就能精确定位死亡时刻）
-/// 补盲（2026-12-05）：心跳带 flow claim 计数——NE 给不给流一眼可见
+/// 如果 extension.log 里心跳断了，就能精确定位死亡时刻）。
+/// 补盲（2026-12-05）：心跳带 flow claim 计数——NE 给不给流一眼可见。
+/// 53 号：计数随接管判定进 Rust（dlsym 回读 Swift 符号的方案已废——dead-strip）。
 pub fn heartbeat(data_dir: &std::path::Path) {
     use std::io::Write;
     let log = data_dir.join("extension.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
         let rss = get_rss_kb();
-        // 补盲（36 号）：心跳带 flow claim 计数——NE 给不给流一眼可见
-        let (acc, rej) = flow_claim_stats();
+        let (acc, rej) = runtime_config::claim_stats();
         let _ = writeln!(
             f,
             "[HEARTBEAT] ts={} rss={}KB flows(acc/rej)={}/{}",
             now_secs(), rss, acc, rej
         );
     }
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 #[cfg(target_os = "macos")]
@@ -146,14 +103,28 @@ fn get_rss_kb() -> u64 {
     0
 }
 
-/// 48 号：启动参数（providerConfiguration 汇聚；文件缺失时作为初始运行配置）。
-#[derive(Debug, Clone, Default)]
-pub struct BootParams {
-    pub filters: Vec<String>,
-    pub unknown: String,
-    pub redact: bool,
-    pub record_host: Option<String>,
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!(
+            "[DEATH-DIAG] Rust panic: {} at {}",
+            info,
+            info.location().map(|l| l.to_string()).unwrap_or_default()
+        );
+        eprintln!("{msg}");
+        if let Some(path) = LOG_PATH.get() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{msg}");
+            }
+        }
+        default(info);
+    }));
 }
+
+/// 53 号：显式 CLI 覆盖（Swift 只转发显式参数——缺省键不出现，
+/// 汇聚优先序在 runtime_config::ensure_initial：显式 > 文件 > 默认）。
+pub use crate::runtime_config::CliOverrides;
 
 pub struct LisRuntime {
     rt: tokio::runtime::Runtime,
@@ -173,13 +144,14 @@ impl LisRuntime {
         data_dir: &std::path::Path,
         cfg: llm_inspector_trace_store::StoreConfig,
     ) -> anyhow::Result<Self> {
-        Self::start_with_boot(data_dir, cfg, BootParams::default())
+        // 测试路径：无 CLI 覆盖（红线由 ensure_initial 执行——临时目录需预置配置）
+        Self::start_with_overrides(data_dir, cfg, CliOverrides::default())
     }
 
-    pub fn start_with_boot(
+    pub fn start_with_overrides(
         data_dir: &std::path::Path,
         cfg: llm_inspector_trace_store::StoreConfig,
-        boot: BootParams,
+        cli: CliOverrides,
     ) -> anyhow::Result<Self> {
         // 先建 runtime（observer 的 tokio::spawn 需要 reactor 上下文）
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -242,27 +214,26 @@ impl LisRuntime {
             dispatcher.clone(),
         )?;
 
-        // 48 号：运行时配置（监听/策略/插件）——首启落盘收敛 + 2s watcher 热应用
-        let shared_filters = std::sync::Arc::new(runtime_config::SharedState::new(
-            boot.filters.clone(),
-        ));
-        runtime_config::install_shared_filters(std::sync::Arc::clone(&shared_filters));
-        let boot_cfg = runtime_config::RuntimeConfig {
-            version: 1,
-            filters: boot.filters.clone(),
-            unknown: boot.unknown.clone(),
-            redact: boot.redact,
-            record_host: boot.record_host.clone().unwrap_or_default(),
-            plugins: vec![],
-        };
-        match runtime_config::ensure_initial(data_dir, &boot_cfg) {
-            Ok(_) => runtime_config::spawn_watcher(
-                data_dir.to_path_buf(),
-                shared_filters,
-                sqlite,
-                dispatcher,
-            ),
-            Err(e) => tracing::warn!(error = %e, "48 号：运行时配置初始化失败（热更新不可用，其余不受影响）"),
+        // 48/53 号：运行时配置——启动收敛（显式>文件>默认；红线：空 filters 拒绝启动）
+        // + 2s watcher 热应用（接管判定/观测闸/策略/插件）
+        match runtime_config::ensure_initial(data_dir, &cli) {
+            Ok(merged) => {
+                let shared_filters =
+                    std::sync::Arc::new(runtime_config::SharedState::new(&merged.filters));
+                runtime_config::install_shared_filters(std::sync::Arc::clone(&shared_filters));
+                // 策略启动即生效（不等 watcher 首轮）
+                sqlite.set_samples_cfg(crate::runtime_config::ConfigPolicyExt::samples_cfg(&merged));
+                runtime_config::spawn_watcher(
+                    data_dir.to_path_buf(),
+                    shared_filters,
+                    sqlite,
+                    dispatcher,
+                );
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "运行时配置初始化失败（红线/坏规则）——拒绝启动");
+                anyhow::bail!("运行时配置初始化失败: {e:#}");
+            }
         }
 
         let ctx = Arc::new(PipelineCtx {
@@ -270,6 +241,10 @@ impl LisRuntime {
             factory: llm_inspector_transport::forward::UpstreamFactory::new()?,
             obs,
             ws_connector: None,
+            // 52 号：观测闸——与接管判定同一函数（规则移除后已接管连接仅转发）
+            obs_gate: Some(std::sync::Arc::new(
+                runtime_config::should_observe_public,
+            )),
         });
 
         // 46 号：观测体溢写目录（显式指定 + 写探针——评审#2，避开 sysext $TMPDIR）
@@ -379,49 +354,55 @@ pub unsafe extern "C" fn lis_start_ex(
     let Ok(dir) = CStr::from_ptr(data_dir).to_str() else {
         return std::ptr::null_mut();
     };
-    let policy = match policy {
-        1 => llm_inspector_trace_store::UnknownPolicy::Full,
-        2 => llm_inspector_trace_store::UnknownPolicy::Off,
-        _ => llm_inspector_trace_store::UnknownPolicy::Sample,
+    let _ = (policy, redact, record_host); // 旧签名兼容壳：参数忽略，全部走 cli_json
+    unsafe { lis_start_with_config(data_dir, std::ptr::null()) }
+}
+
+/// 53 号：显式 CLI 覆盖启动。cli_json 形如
+/// `{"filters":["agy",{"mode":"name","value":"at"}],"unknown":"full"}`——
+/// **缺省键 = 未显式给出**（汇聚：显式 > 文件 > 默认；空 filters 拒绝启动）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lis_start_with_config(
+    data_dir: *const c_char,
+    cli_json: *const c_char,
+) -> *mut LisRuntime {
+    let Ok(dir) = CStr::from_ptr(data_dir).to_str() else {
+        return std::ptr::null_mut();
     };
-    let record_host = record_host
+    #[derive(serde::Deserialize, Default)]
+    struct CliJson {
+        #[serde(default)]
+        filters: Option<Vec<llm_inspector_runtime_config::FilterSpec>>,
+        #[serde(default)]
+        unknown: Option<String>,
+        #[serde(default)]
+        redact: Option<bool>,
+        #[serde(default)]
+        record_host: Option<String>,
+    }
+    let cli: CliJson = cli_json
         .as_ref()
-        .and_then(|h| CStr::from_ptr(h).to_str().ok())
-        .filter(|h| !h.is_empty())
-        .map(String::from);
-    let cfg = llm_inspector_trace_store::StoreConfig {
-        unknown_policy: Some(policy),
-        redact: redact != 0,
-        record_host: record_host.clone(),
+        .and_then(|p| unsafe { CStr::from_ptr(p) }.to_str().ok())
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let overrides = CliOverrides {
+        filters: cli.filters,
+        unknown: cli.unknown,
+        redact: cli.redact,
+        record_host: cli.record_host,
     };
-    let policy_str = match policy {
-        llm_inspector_trace_store::UnknownPolicy::Full => "full",
-        llm_inspector_trace_store::UnknownPolicy::Off => "off",
-        llm_inspector_trace_store::UnknownPolicy::Sample => "sample",
-    };
-    let boot = BootParams {
-        filters: boot_filters(&dir),
-        unknown: policy_str.to_string(),
-        redact: redact != 0,
-        record_host,
-    };
-    match LisRuntime::start_with_boot(std::path::Path::new(dir), cfg, boot) {
+    // StoreConfig 的策略由合并后的 RuntimeConfig 即刻下发（set_samples_cfg）
+    match LisRuntime::start_with_overrides(
+        std::path::Path::new(dir),
+        llm_inspector_trace_store::StoreConfig::default(),
+        overrides,
+    ) {
         Ok(rt) => Box::into_raw(Box::new(rt)),
         Err(e) => {
-            eprintln!("lis_start 失败: {e:#}");
+            eprintln!("lis_start_with_config 失败: {e:#}");
             std::ptr::null_mut()
         }
     }
-}
-
-/// 启动过滤规则（Swift 把 CLI/保存配置 converge 到 <data_dir>/filters.json；
-/// 缺失 = 空——监听决策全部交给 runtime-config.json 的 watcher）。
-fn boot_filters(data_dir: &str) -> Vec<String> {
-    let path = std::path::Path::new(data_dir).join("filters.json");
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
 }
 
 /// 接管一条 TCP flow。返回 flow id（>0 成功；0 失败）。
@@ -493,14 +474,34 @@ mod tests {
         // CA 未初始化时应失败（诚实报告）——先 init
         let ca = llm_inspector_tls_mitm::CaStore::new(dir.path().join("ca")).init_at();
         assert!(ca.is_ok(), "CA init 失败");
+        // 53 号红线：预置运行配置（空 filters 拒绝启动）
+        write_test_config(dir.path());
         let rt = LisRuntime::start(dir.path());
         assert!(rt.is_ok(), "管道启动: {:?}", rt.err());
+    }
+
+    /// 测试辅助：给临时目录预置一份合法运行配置。
+    fn write_test_config(dir: &std::path::Path) {
+        let cfg = llm_inspector_runtime_config::RuntimeConfig {
+            version: 1,
+            filters: vec![llm_inspector_runtime_config::FilterSpec::Str("test".into())],
+            unknown: "sample".into(),
+            redact: false,
+            record_host: String::new(),
+            plugins: vec![],
+        };
+        std::fs::write(
+            dir.join("runtime-config.json"),
+            serde_json::to_string(&cfg).unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]
     fn attach_flow_over_socketpair_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let _ = llm_inspector_tls_mitm::CaStore::new(dir.path().join("ca")).init_at();
+        write_test_config(dir.path());
         let rt = LisRuntime::start(dir.path()).unwrap();
         let rt = &rt;
 

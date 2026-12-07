@@ -27,12 +27,19 @@ use llm_inspector_trace_model::{
 pub const DEFAULT_FLOW_BUDGET: u64 = 64 * 1024 * 1024;
 
 /// 管道上下文（capture 会话每连接共享）。
+/// 52 号观测闸：已接管连接的每个新请求开始时询问一次——
+/// 返回 false = 该请求只转发不观测（规则移除后的"仅接管"态）。
+/// None = 无闸（CLI/测试：观测全开）。同一请求内固定一份判定。
+pub type ObsGate = std::sync::Arc<dyn Fn(u32, &str) -> bool + Send + Sync>;
+
 pub struct PipelineCtx {
     pub authority: Arc<DynamicCertAuthority>,
     pub factory: UpstreamFactory,
     pub obs: ObsSink,
     /// 上游 WS 连接器（None = 默认 native roots；测试注入受控根）。
     pub ws_connector: Option<tokio_tungstenite::Connector>,
+    /// 52 号观测闸（None = 全观测）。
+    pub obs_gate: Option<ObsGate>,
 }
 
 /// 处理一条被捕获的连接直至结束（三分支路由 + 观测生命周期）。
@@ -45,20 +52,26 @@ pub async fn handle_captured(conn: CapturedConnection, ctx: Arc<PipelineCtx>) {
 
     let mut peek = PeekIo::new(conn.stream);
 
+    // 52 号：进程身份随流下传（观测闸按 (pid, 路径) 判定；代理腿无身份为 None）
+    let proc_ident = conn
+        .process
+        .as_ref()
+        .map(|p| (p.pid, p.name.clone().unwrap_or_default()));
+
     let outcome: std::result::Result<EndReason, String> = async {
         // 3 字节分诊（SOCKS5 greeting 最短 2 字节；HTTP 方法 ≥3）——peek(8) 会因
         // SOCKS 的 3 字节打招呼永远凑不满而挂死（2026-12-05 实测）
         let first = peek.peek(3).await.map_err(|e| format!("peek 失败: {e}"))?;
         if first.starts_with(b"CON") {
-            handle_connect_flow(peek, &conn.destination, &ctx, flow).await
+            handle_connect_flow(peek, &conn.destination, &ctx, flow, proc_ident).await
         } else if first.starts_with(&[0x16, 0x03]) {
-            handle_tls_flow(peek, &conn.destination, &ctx, flow).await
+            handle_tls_flow(peek, &conn.destination, &ctx, flow, proc_ident).await
         } else if is_socks5_greeting(&first) {
             // 26-P0：本地 SOCKS 代理腿（浏览器常配）。我们在代理服务器位置
             // 完成 SOCKS5 协商，解出目标后走既有 MITM 管线（与 CONNECT 腿同构）
-            handle_socks5_flow(peek, &conn.destination, &ctx, flow).await
+            handle_socks5_flow(peek, &conn.destination, &ctx, flow, proc_ident).await
         } else {
-            handle_plain_flow(peek, &conn.destination, &ctx, flow).await
+            handle_plain_flow(peek, &conn.destination, &ctx, flow, proc_ident).await
         }
     }
     .await;
@@ -99,6 +112,7 @@ async fn handle_connect_flow<S>(
     original_dest: &Destination,
     ctx: &Arc<PipelineCtx>,
     flow: llm_inspector_trace_model::FlowId,
+    proc_ident: Option<(u32, String)>,
 ) -> std::result::Result<EndReason, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -145,7 +159,7 @@ where
         .map_err(|e| format!("回 CONNECT 200 失败: {e}"))?;
 
     let via = loopback_leg(original_dest).map(ProxyLeg::HttpProxy).unwrap_or(ProxyLeg::Direct);
-    mitm_and_serve(peek, host, port, via, "https", ctx, flow).await
+    mitm_and_serve(peek, host, port, via, "https", ctx, flow, proc_ident).await
 }
 
 /// TLS 直连腿。
@@ -154,12 +168,13 @@ async fn handle_tls_flow<S>(
     dest: &Destination,
     ctx: &Arc<PipelineCtx>,
     flow: llm_inspector_trace_model::FlowId,
+    proc_ident: Option<(u32, String)>,
 ) -> std::result::Result<EndReason, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (host, port) = (dest.host(), dest.port());
-    match mitm_and_serve(peek, &host, port, ProxyLeg::Direct, "https", ctx, flow).await {
+    match mitm_and_serve(peek, &host, port, ProxyLeg::Direct, "https", ctx, flow, proc_ident).await {
         Err(e) if e.starts_with("TLS:") => {
             // MITM 失败（形如坏握手）。v1 如实记录错误结束；
             // 完整的"失败续传盲隧道"（含已缓冲字节回放）在 12 号实现（R05）。
@@ -176,6 +191,7 @@ async fn handle_plain_flow<S>(
     dest: &Destination,
     ctx: &Arc<PipelineCtx>,
     flow: llm_inspector_trace_model::FlowId,
+    proc_ident: Option<(u32, String)>,
 ) -> std::result::Result<EndReason, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -190,6 +206,8 @@ where
         ctx.obs.clone(),
         &ctx.factory,
         ctx.ws_connector.clone(),
+        ctx.obs_gate.clone(),
+        proc_ident,
     )
     .await
     .map_err(|e| format!("明文服务: {e}"))
@@ -205,6 +223,7 @@ async fn mitm_and_serve<S>(
     scheme: &str,
     ctx: &Arc<PipelineCtx>,
     flow: llm_inspector_trace_model::FlowId,
+    proc_ident: Option<(u32, String)>,
 ) -> std::result::Result<EndReason, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -222,6 +241,8 @@ where
         ctx.obs.clone(),
         &ctx.factory,
         ctx.ws_connector.clone(),
+        ctx.obs_gate.clone(),
+        proc_ident,
     )
     .await
     .map_err(|e| format!("服务: {e}"))
@@ -268,6 +289,7 @@ async fn handle_socks5_flow<S>(
     original_dest: &Destination,
     ctx: &Arc<PipelineCtx>,
     flow: llm_inspector_trace_model::FlowId,
+    proc_ident: Option<(u32, String)>,
 ) -> std::result::Result<EndReason, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -306,7 +328,7 @@ where
 
     tracing::debug!(%host, port, "SOCKS5 腿解出目标");
     let via = loopback_leg(original_dest).map(ProxyLeg::Socks5).unwrap_or(ProxyLeg::Direct);
-    mitm_and_serve(peek, &host, port, via, "https", ctx, flow).await
+    mitm_and_serve(peek, &host, port, via, "https", ctx, flow, proc_ident).await
 }
 
 enum SocksHost {

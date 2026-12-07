@@ -151,8 +151,7 @@ async fn roundtrip(client_cfg: Arc<ClientConfig>, material: CaMaterial) -> Resul
             llm_inspector_trace_model::FlowId(1),
             obs,
             &factory,
-            None,
-        )
+            None, None, None)
         .await
     });
 

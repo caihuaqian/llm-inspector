@@ -154,8 +154,7 @@ async fn run_combo(
                     llm_inspector_trace_model::FlowId(1),
                     obs,
                     &factory,
-                    None,
-                )
+                    None, None, None)
                 .await;
             });
         }

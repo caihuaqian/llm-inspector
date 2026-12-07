@@ -23,7 +23,6 @@ swiftc -O -target arm64-apple-macos12.0 -module-name LISExtension \
     -o "$OUT/network-extension" \
     macos-app/Sources/main.swift \
     macos-app/Sources/LisProvider.swift \
-    macos-app/Sources/InterceptConf.swift \
     macos-app/Sources/ProcessInfoCache.swift \
     macos-app/Sources/FlowPump.swift \
     "$RUST_LIB" \

@@ -5,7 +5,7 @@ import {
   ReloadOutlined, SaveOutlined, UndoOutlined,
 } from '@ant-design/icons'
 import { fetchRuntimeConfig, putRuntimeConfig, reloadPlugin } from './api'
-import type { PluginState, RuntimeConfig } from './types'
+import type { FilterRule, FilterSpec, PluginState, RuntimeConfig, RuleMode } from './types'
 
 /**
  * 48 号：运行设置（#settings）——监听目标 / 自定义插件 / 未识别流量记录。
@@ -15,7 +15,16 @@ import type { PluginState, RuntimeConfig } from './types'
  * 插件源未变复用引擎（在途会话不换 JS），重载则老引擎退休收尾。
  */
 
-const PRESETS = ['codex', 'claude', 'Edge', 'agy']
+// 53 号：预设走 name 模式（basename 精确——这些进程名唯一；Edge 的 helper
+// 名带后缀不适合 name 模式，故不在预设里）
+const PRESETS = ['codex', 'claude', 'agy']
+
+const MODE_LABEL: Record<RuleMode, string> = { name: '程序名', path: '路径正则', pid: 'PID' }
+
+/** 旧字符串规则 → 展示用结构（值 = path 子串语义） */
+function asRule(spec: FilterSpec): FilterRule {
+  return typeof spec === 'string' ? { mode: 'path', value: spec } : spec
+}
 
 type UnknownMode = 'sample' | 'full' | 'off'
 
@@ -24,8 +33,6 @@ const UNKNOWN_DESC: Record<UnknownMode, string> = {
   full: '开发录制：完整成对样本（每 host/会话上限 20 对，仅滤静态资源）',
   off: '不记录：不新增样本；历史保留，网络转发不受影响',
 }
-
-interface Rule { value: string }
 
 export function SettingsView() {
   const [saved, setSaved] = useState<RuntimeConfig | null>(null)
@@ -40,12 +47,13 @@ export function SettingsView() {
   const [message, setMessage] = useState<{ kind: 'ok' | 'err' | 'wait'; text: string } | null>(null)
 
   // 编辑态（保存前只改本地）
-  const [rules, setRules] = useState<Rule[]>([])
+  const [rules, setRules] = useState<FilterSpec[]>([])
   const [unknown, setUnknown] = useState<UnknownMode>('sample')
   const [recordHost, setRecordHost] = useState('')
   const [redact, setRedact] = useState(false)
   const [pluginEnabled, setPluginEnabled] = useState<Record<string, boolean>>({})
   const [newRule, setNewRule] = useState('')
+  const [newMode, setNewMode] = useState<RuleMode>('name')
   const pollTimer = useRef<number | null>(null)
 
   const load = useCallback(async () => {
@@ -58,7 +66,7 @@ export function SettingsView() {
       setAppliedAt(resp.applied ? resp.applied.applied_at : null)
       setPlugins(resp.applied?.plugins ?? [])
       if (resp.saved) {
-        setRules(resp.saved.filters.map((value) => ({ value })))
+        setRules(resp.saved.filters)
         setUnknown((resp.saved.unknown as UnknownMode) ?? 'sample')
         setRecordHost(resp.saved.record_host ?? '')
         setRedact(!!resp.saved.redact)
@@ -81,7 +89,7 @@ export function SettingsView() {
     setMessage(null)
     const cfg: RuntimeConfig = {
       version: saved.version,
-      filters: rules.map((r) => r.value.trim()).filter(Boolean),
+      filters: rules,
       unknown,
       redact,
       record_host: recordHost.trim(),
@@ -127,20 +135,15 @@ export function SettingsView() {
 
   const revert = useCallback(() => { void load(); setMessage(null) }, [load])
 
-  const toggleRule = (i: number) => {
-    setRules((prev) => {
-      const v = prev[i].value
-      const next = [...prev]
-      next[i] = { value: v.startsWith('!') ? v.slice(1) : '!' + v }
-      return next
-    })
+  const addRule = (mode: RuleMode, value: string, exclude = false) => {
+    const v = value.trim()
+    if (!v) return
+    setRules((prev) => [...prev, { mode, value: v, exclude }])
+    setNewRule('')
     setDirty(true)
   }
-  const addRule = (value: string) => {
-    const v = value.trim()
-    if (!v || rules.some((r) => r.value === v)) return
-    setRules((prev) => [...prev, { value: v }])
-    setNewRule('')
+  const toggleExclude = (i: number) => {
+    setRules((prev) => prev.map((r, j) => (j === i ? { ...asRule(r), exclude: !asRule(r).exclude } : r)))
     setDirty(true)
   }
   const removeRule = (i: number) => {
@@ -187,33 +190,38 @@ export function SettingsView() {
       <section className="cc-section">
         <header className="cc-section-head">
           <span className="cc-section-toggle"><AimOutlined /> 监听目标</span>
-          <span className="cc-meta">规则对之后新建的连接生效；已建立连接按原方式处理</span>
+          <span className="cc-meta">接管对之后新建的连接生效（每条连接建立时定死）；已接管连接的新请求按最新规则决定是否观测</span>
         </header>
         <div className="settings-body">
           <p className="cc-hint">
-            每行一条：进程名/路径子串（如 <code>codex</code>、<code>Edge</code>）、PID（纯数字）、
-            <code>!</code> 前缀表示排除。空列表 = 不接管任何新连接。
+            <b>程序名</b>：可执行文件名完全相等（加 <code>at</code> 就只抓叫 at 的程序，不误伤）；
+            <b>路径正则</b>：完整路径按正则匹配（字面量 = 子串，如 <code>artifacttrace</code>；正则如 <code>^/Applications/Slack</code>）；
+            <b>PID</b>：进程号精确。空列表 = 不接管任何新连接。
           </p>
           <div className="rule-list">
-            {rules.map((r, i) => (
-              <div key={i} className="rule-row">
-                <Tag bordered={false} color={r.value.startsWith('!') ? 'red' : 'blue'}>
-                  {r.value.startsWith('!') ? '排除' : /^\d+$/.test(r.value) ? 'PID' : '包含'}
-                </Tag>
-                <code className="rule-value mono">{r.value.replace(/^!/, '')}</code>
-                <Tooltip title="切换 启用/排除"><Button size="small" onClick={() => toggleRule(i)}>{r.value.startsWith('!') ? '启用' : '排除'}</Button></Tooltip>
-                <Tooltip title="删除"><Button size="small" danger icon={<DeleteOutlined />} onClick={() => removeRule(i)} /></Tooltip>
-              </div>
-            ))}
+            {rules.map((r, i) => {
+              const rule = asRule(r)
+              const legacy = typeof r === 'string'
+              return (
+                <div key={i} className="rule-row">
+                  <Tag bordered={false} color={rule.exclude ? 'red' : 'blue'}>{MODE_LABEL[rule.mode]}{legacy ? '·旧' : ''}</Tag>
+                  <code className="rule-value mono">{rule.value}</code>
+                  <Tooltip title={rule.exclude ? '改为纳入' : '改为排除'}><Button size="small" onClick={() => toggleExclude(i)}>{rule.exclude ? '纳入' : '排除'}</Button></Tooltip>
+                  <Tooltip title="删除"><Button size="small" danger icon={<DeleteOutlined />} onClick={() => removeRule(i)} /></Tooltip>
+                </div>
+              )
+            })}
             {rules.length === 0 && <p className="cc-hint">（空——不接管任何新连接）</p>}
           </div>
           <div className="rule-add">
-            <Input className="rule-input" placeholder="进程名 / 路径子串 / PID" value={newRule}
-              onChange={(e) => setNewRule(e.target.value)}
-              onPressEnter={() => addRule(newRule)} />
-            <Button onClick={() => addRule(newRule)}>添加</Button>
-            {PRESETS.filter((p) => !rules.some((r) => r.value === p)).map((p) => (
-              <Button key={p} size="small" type="dashed" onClick={() => addRule(p)}>+{p}</Button>
+            <Segmented value={newMode} onChange={(v) => setNewMode(v as RuleMode)}
+              options={[{ label: '程序名', value: 'name' }, { label: '路径正则', value: 'path' }, { label: 'PID', value: 'pid' }]} />
+            <Input className="rule-input" placeholder={newMode === 'name' ? '如 at / codex' : newMode === 'path' ? '如 artifacttrace 或 ^/Users/…' : '如 12345'}
+              value={newRule} onChange={(e) => setNewRule(e.target.value)}
+              onPressEnter={() => addRule(newMode, newRule)} />
+            <Button onClick={() => addRule(newMode, newRule)}>添加</Button>
+            {PRESETS.filter((p) => !rules.some((r) => asRule(r).mode === 'name' && asRule(r).value === p)).map((p) => (
+              <Button key={p} size="small" type="dashed" onClick={() => addRule('name', p)}>+{p}</Button>
             ))}
           </div>
         </div>

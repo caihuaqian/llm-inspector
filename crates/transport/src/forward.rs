@@ -137,6 +137,8 @@ pub async fn serve_observed<S>(
     obs: ObsSink,
     factory: &UpstreamFactory,
     ws_connector: Option<tokio_tungstenite::Connector>,
+    obs_gate: Option<crate::entry::ObsGate>,
+    proc_ident: Option<(u32, String)>,
 ) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -153,6 +155,15 @@ where
         let ws_connector = ws_connector.clone();
         let req_counter = Arc::clone(&req_counter);
         let req_n = req_counter.fetch_add(1, Ordering::Relaxed);
+        // 52 号观测闸：本请求开始时判一次（同一请求固定一份判定）。
+        // 闸关 → 用禁用态 sink：tee/WS/事件发射全部自动静默，转发不受影响。
+        let obs = match (&obs_gate, &proc_ident) {
+            (Some(gate), Some((pid, path))) if !gate(*pid, path) => {
+                tracing::debug!(flow = flow.0, req = req_n, "观测闸关闭：本请求仅转发");
+                ObsSink::disabled()
+            }
+            _ => obs,
+        };
         async move {
             // WS 升级：走专用桥（Codex prefer_websockets 的硬需求——透传不降级）
             if crate::ws::is_ws_upgrade(&req) {
