@@ -287,6 +287,10 @@ pub fn spawn_observer_with_store(
                                 model: emit.model.unwrap_or_default(),
                                 request: emit.request_json.unwrap_or_default(),
                                 ts_start: emit.ts_start,
+                                // 54 号：进程归属第一段即落行（Pending 如实显示）
+                                pid,
+                                process_name: pname,
+                                destination: dest,
                             });
                         }
                         // v4 方言（39 号）：gzip 解压器就位 + 请求体已齐 → onRequest

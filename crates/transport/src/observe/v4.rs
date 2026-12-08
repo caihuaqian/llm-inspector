@@ -330,6 +330,10 @@ impl V4Dispatcher {
                     model: v.get("model").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     request: request.to_string(),
                     ts_start,
+                    // v4 网页路径无进程身份（source=域名承载归属）
+                    pid: None,
+                    process_name: None,
+                    destination: String::new(),
                 });
             }
             "call_end" => {

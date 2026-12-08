@@ -37,6 +37,11 @@ pub enum StoreEvent {
         model: String,
         request: String,
         ts_start: u64,
+        /// 54 号：进程归属第一段就落行（Pending 期间页面如实显示；
+        /// v4 网页路径无进程身份 → None）
+        pid: Option<u32>,
+        process_name: Option<String>,
+        destination: String,
     },
     /// v4 两段写·第二段（方言 emit call_end）：UPDATE 补齐 → Complete
     CallEnd {
@@ -399,6 +404,9 @@ impl Writer {
                 model,
                 request,
                 ts_start,
+                pid,
+                process_name,
+                destination,
             } => {
                 // 39 号两段写·第一段：session 幂等首建 + Pending 行（request 即刻持久）
                 self.conn.execute(
@@ -408,10 +416,12 @@ impl Writer {
                 )?;
                 let req_ref = self.write_blob(request.as_bytes());
                 self.conn.execute(
-                    "INSERT INTO calls (flow_id, source, ts_ms, provider, model, conversation_key,
+                    "INSERT INTO calls (flow_id, source, ts_ms, pid, process_name, destination,
+                                        provider, model, conversation_key,
                                         request_blob_ref, call_id, completeness)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'Pending')",
-                    rusqlite::params![flow, source, ts_start as i64, provider, model, session_key, req_ref, call_id],
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'Pending')",
+                    rusqlite::params![flow, source, ts_start as i64, pid, process_name,
+                                      destination, provider, model, session_key, req_ref, call_id],
                 )?;
                 let rowid = self.conn.last_insert_rowid();
                 tracing::info!(session = %session_key, call = %call_id, rowid,
@@ -767,8 +777,26 @@ mod two_phase_tests {
             model: "GLM-5.3".into(),
             request: r#"{"model":"GLM-5.3"}"#.into(),
             ts_start: 1000,
+            pid: Some(42),
+            process_name: Some("/bin/agy".into()),
+            destination: "api.x.com".into(),
         });
         std::thread::sleep(std::time::Duration::from_millis(150));
+        {
+            // 中途检查：Pending 行已带进程归属（54 号——不再显示"未识别进程"）
+            let q = crate::Query::open(&dir.path().join("traces.sqlite")).unwrap();
+            let row = q.conn
+                .query_row(
+                    "SELECT completeness, pid, process_name, destination FROM calls",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?)),
+                )
+                .unwrap();
+            assert_eq!(row.0, "Pending");
+            assert_eq!(row.1, Some(42), "pid 第一段已落行");
+            assert_eq!(row.2.as_deref(), Some("/bin/agy"));
+            assert_eq!(row.3, "api.x.com");
+        }
         store.send(crate::StoreEvent::LlmCall {
             flow: 9,
             source: "agy".into(),
@@ -865,6 +893,9 @@ mod two_phase_tests {
                 model: String::new(),
                 request: String::new(),
                 ts_start: 1000,
+                pid: None,
+                process_name: None,
+                destination: String::new(),
             });
             std::thread::sleep(std::time::Duration::from_millis(150));
         } // drop 关写线程（排空）
@@ -896,6 +927,9 @@ mod two_phase_tests {
             model: "Gemini 网页版".into(),
             request: "什么是记忆引擎?".into(),
             ts_start: TS0,
+            pid: None,
+            process_name: None,
+            destination: String::new(),
         });
         store.close();
         // 中途检查：Pending 已持久（模拟观察者死亡后 request 不蒸发）
@@ -966,6 +1000,9 @@ mod session_end_tests {
             model: String::new(),
             request: "问题".into(),
             ts_start: 1000,
+            pid: None,
+            process_name: None,
+            destination: String::new(),
         });
         store.send(StoreEvent::SessionEnd {
             session_key: "web:s9".into(),
