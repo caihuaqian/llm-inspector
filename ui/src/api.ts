@@ -86,20 +86,29 @@ export async function fetchRuntimeConfig(): Promise<RuntimeConfigResp> {
 }
 
 export async function putRuntimeConfig(cfg: RuntimeConfig): Promise<{ ok: boolean; error?: string }> {
-  const r = await fetch(`${API}/api/runtime-config`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(cfg),
-  })
-  if (r.ok) return { ok: true }
-  const detail = await r.text().catch(() => '')
-  return { ok: false, error: detail || `HTTP ${r.status}` }
+  try {
+    const r = await fetch(`${API}/api/runtime-config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(cfg),
+    })
+    if (r.ok) return { ok: true }
+    const detail = await r.text().catch(() => '')
+    return { ok: false, error: detail || `HTTP ${r.status}` }
+  } catch (e) {
+    // 网络/CORS 预检失败等——如实返回错误（不让按钮卡 loading）
+    return { ok: false, error: `请求未到达 serve：${e instanceof Error ? e.message : String(e)}` }
+  }
 }
 
 /** 48 号：请求重载某插件（文件通道，实际执行在扩展进程的 watcher）。 */
 export async function reloadPlugin(id: string): Promise<{ ok: boolean; error?: string }> {
-  const r = await fetch(`${API}/api/plugins/${encodeURIComponent(id)}/reload`, { method: 'POST' })
-  if (r.ok) return { ok: true }
-  const detail = await r.text().catch(() => '')
-  return { ok: false, error: detail || `HTTP ${r.status}` }
+  try {
+    const r = await fetch(`${API}/api/plugins/${encodeURIComponent(id)}/reload`, { method: 'POST' })
+    if (r.ok) return { ok: true }
+    const detail = await r.text().catch(() => '')
+    return { ok: false, error: detail || `HTTP ${r.status}` }
+  } catch (e) {
+    return { ok: false, error: `请求未到达 serve：${e instanceof Error ? e.message : String(e)}` }
+  }
 }

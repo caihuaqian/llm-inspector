@@ -41,10 +41,13 @@ pub async fn run(port: u16) -> Result<()> {
 
 type BoxedResp = Response<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>>;
 
-/// CORS：UI 来自 :5174(vite dev) 或 tauri://localhost——本机只读面放行
-const CORS: [(&str, &str); 2] = [
+/// CORS：UI 来自 :5174(vite dev) 或 tauri://localhost——本机面放行。
+/// methods/headers 供预检应答（PUT/POST + content-type 触发预检）。
+const CORS: [(&str, &str); 4] = [
     ("access-control-allow-origin", "*"),
     ("cache-control", "no-cache"),
+    ("access-control-allow-methods", "GET, PUT, POST, OPTIONS"),
+    ("access-control-allow-headers", "content-type"),
 ];
 
 async fn handle(req: Request<Incoming>) -> std::result::Result<BoxedResp, std::convert::Infallible> {
@@ -69,6 +72,13 @@ async fn handle(req: Request<Incoming>) -> std::result::Result<BoxedResp, std::c
     // SSE：升级为长连接前先回普通响应的路由表
     if method == hyper::Method::GET && path == "/api/events" {
         return Ok(sse_response(db));
+    }
+
+    // CORS 预检（48 号保存并应用的浏览器路径）：PUT + content-type:application/json
+    // 属非简单请求，浏览器先发 OPTIONS——没有这步整个管理面在浏览器里是死的
+    // （curl 直测不走预检，所以接口层一直是好的）
+    if method == hyper::Method::OPTIONS {
+        return Ok(text_response(StatusCode::NO_CONTENT, String::new()));
     }
 
     // 48 号：运行配置管理面（写文件通道——扩展进程的 watcher 2s 内消费；
@@ -292,6 +302,8 @@ fn sse_response(
             Err(_) => return,
         };
         let mut cursor = q.max_call_id().unwrap_or(0);
+        // 54 号：已推的 Pending 行名单——变 Complete 后再推一次（前端按 id 替换）
+        let mut watching: Vec<i64> = Vec::new();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             let Ok(max) = q.max_call_id() else { continue };
@@ -302,6 +314,9 @@ fn sse_response(
                 rows.reverse();
                 for r in rows {
                     cursor = cursor.max(r.id);
+                    if r.completeness == "Pending" {
+                        watching.push(r.id); // 进行中的行：等它结案再推补全
+                    }
                     let payload = serde_json::to_string(&r).unwrap_or_default();
                     let frame = Frame::data(bytes::Bytes::from(format!("event: call\ndata: {payload}\n\n")));
                     if tx.send(Ok(frame)).await.is_err() {
@@ -309,6 +324,19 @@ fn sse_response(
                     }
                 }
                 cursor = max;
+            }
+            // 补全推送：watching 里已结案的行重推（同一 event 名——前端按 id 覆盖）
+            if !watching.is_empty() {
+                if let Ok(settled) = q.get_calls_by_ids(&watching) {
+                    watching.retain(|id| !settled.iter().any(|r| r.id == *id));
+                    for r in settled {
+                        let payload = serde_json::to_string(&r).unwrap_or_default();
+                        let frame = Frame::data(bytes::Bytes::from(format!("event: call\ndata: {payload}\n\n")));
+                        if tx.send(Ok(frame)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
             }
         }
     });

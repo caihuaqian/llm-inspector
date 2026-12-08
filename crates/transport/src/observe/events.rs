@@ -98,6 +98,9 @@ pub(crate) enum JsonlEvent<'a> {
         duration_ms: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         conversation_key: Option<String>,
+        /// 54 号：两段写匹配键（"{flow}:{req}"；一段路径为空）
+        #[serde(skip_serializing_if = "String::is_empty")]
+        call_id: String,
     },
 }
 

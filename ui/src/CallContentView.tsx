@@ -228,7 +228,7 @@ function BlockView({ b }: { b: Block }) {
   return (
     <div className={`cc-block ${tone}`}>
       {b.kind !== 'text' && <div className="cc-block-tag">
-        <Tag bordered={false}>{b.kind === 'thinking' ? '思考' : b.kind === 'tool_call' ? '工具调用' : b.kind === 'tool_result' ? '工具结果' : '数据'}</Tag>
+        <Tag variant="filled">{b.kind === 'thinking' ? '思考' : b.kind === 'tool_call' ? '工具调用' : b.kind === 'tool_result' ? '工具结果' : '数据'}</Tag>
         {b.meta && <span className="cc-meta mono">{b.meta}</span>}
       </div>}
       <LongText text={b.text || '（空）'} />
@@ -312,7 +312,7 @@ export function CallContentView({ detail, request, response }: {
         {messages.length > 200 && <p className="cc-hint">上下文很长（{messages.length} 条）——默认折叠，展开请谨慎。</p>}
         {shown.length === 0 && n ? <p className="cc-hint">无匹配消息。</p> : shown.map((m, i) => (
           <div key={i} className="cc-msg">
-            <div className="cc-msg-head"><Tag bordered={false} className={`role-${m.role}`}>{ROLE_LABEL[m.role] ?? m.role}</Tag></div>
+            <div className="cc-msg-head"><Tag variant="filled" className={`role-${m.role}`}>{ROLE_LABEL[m.role] ?? m.role}</Tag></div>
             {m.blocks.map((b, j) => <BlockView key={j} b={b} />)}
           </div>
         ))}

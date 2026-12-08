@@ -335,6 +335,42 @@ impl Query {
         Ok((num, denom))
     }
 
+    /// 54 号：按 id 批取（SSE 补全推送——Pending 行变 Complete 后再推一次）。
+    pub fn get_calls_by_ids(&self, ids: &[i64]) -> Result<Vec<CallRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, flow_id, source, ts_ms, pid, process_name, provider, model,
+                    input_tokens, output_tokens, cache_read, cache_write,
+                    stop_reason, parser_errors, completeness, duration_ms
+             FROM calls WHERE id IN ({placeholders})"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+            Ok(CallRow {
+                id: r.get(0)?,
+                flow_id: r.get(1)?,
+                source: r.get(2)?,
+                ts_ms: r.get(3)?,
+                pid: r.get(4)?,
+                process_name: r.get(5)?,
+                provider: r.get(6)?,
+                model: r.get(7)?,
+                input_tokens: r.get(8)?,
+                output_tokens: r.get(9)?,
+                cache_read: r.get(10)?,
+                cache_write: r.get(11)?,
+                stop_reason: r.get(12)?,
+                parser_errors: r.get(13)?,
+                completeness: r.get(14)?,
+                duration_ms: r.get(15)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     /// 当前最大 call id（SSE 轮询游标起点）。
     pub fn max_call_id(&self) -> Result<i64> {
         Ok(self

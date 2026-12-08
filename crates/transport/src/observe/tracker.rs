@@ -8,6 +8,14 @@ use serde_json::json;
 use crate::observe::events::{JsonlEvent, JsonlRecord};
 use llm_inspector_trace_model::Usage;
 
+/// 54 号：第一段缓存（请求解码只做一次，finish 复用结论不重解码）。
+#[derive(Clone)]
+pub(crate) struct Phase1Cache {
+    pub call_id: String,
+    pub session_key: String,
+    pub model: Option<String>,
+}
+
 pub(crate) struct FlowTracker {
     pub(crate) provider: llm_inspector_llm_protocol::Provider,
     pub(crate) request_body: crate::observe::spool::SpoolBody,
@@ -36,6 +44,9 @@ pub(crate) struct FlowTracker {
     /// 命中的 JS 方言（32 号；provider 字段用方言 id 覆盖）
     /// v4 方言路由（dispatcher 引擎索引 + conversationKey 键）——39 号
     pub(crate) v4: Option<(usize, String)>,
+    /// 54 号：两段写第一段缓存（call_id/session_key/model——仅小字符串；
+    /// 请求体不驻留，46 号纪律）。None = 尚未发第一段。
+    pub(crate) phase1: Option<Phase1Cache>,
     /// v3 流式方言会话（通道类：chunk 到即喂，突发边界即结账）
     /// 通道响应增量 gunzip（传输层 content-encoding，JS 不可见）
     pub(crate) dialect_gz: Option<flate2::write::MultiGzDecoder<Vec<u8>>>,
@@ -48,6 +59,17 @@ pub(crate) struct FlowTracker {
 }
 
 /// tracker 的 finish 结果：LLM 调用 → 记录；非 LLM → A11 月度采样素材。
+/// 54 号两段写·第一段产出（ResponseStart 时请求体已齐——一次性解码解析）。
+pub(crate) struct CallStartEmit {
+    pub session_key: String,
+    pub call_id: String,
+    pub model: Option<String>,
+    /// 请求 JSON 字符串（瞬时——进 StoreEvent::CallStart 后由写线程落 blob 即弃；
+    /// **不缓存在 tracker**，46 号内存纪律不回退）
+    pub request_json: Option<String>,
+    pub ts_start: u64,
+}
+
 pub(crate) enum Finished {
     Llm(Box<(JsonlRecord<'static>, Option<String>, Option<String>)>),
     Unknown {
@@ -241,6 +263,7 @@ impl FlowTracker {
             response_status: None,
             response_headers: Vec::new(),
             v4: None,
+            phase1: None,
             dialect_gz: None,
             last_activity_ms: start_ms,
             snapshot_bytes: 0,
@@ -291,18 +314,61 @@ impl FlowTracker {
         }
     }
 
+    /// 54 号两段写·第一段：ResponseStart 时刻调用（HTTP 语义保证请求体已齐）。
+    /// 解码+解析请求一次，产出 Pending 行发射数据；缓存小字段供 finish 复用。
+    /// 幂等（已发过 → None）；非 LLM provider 不发（不写 calls 表）。
+    pub(crate) fn phase1_call_start(&mut self, flow: u64, req_n: u64) -> Option<CallStartEmit> {
+        use llm_inspector_llm_protocol as p;
+        if self.phase1.is_some() || matches!(self.provider, p::Provider::Unknown) {
+            return None;
+        }
+        let decoded = decompress_once(&self.request_body.read_all(), self.request_encoding_kind);
+        let value = serde_json::from_slice::<serde_json::Value>(&decoded).ok();
+        let request_json = value.as_ref().map(|v| v.to_string());
+        let model = value
+            .as_ref()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from));
+        let conv = conversation_key(request_json.as_deref());
+        let session_key = conv.unwrap_or_else(|| format!("flow:{flow}"));
+        let call_id = format!("{flow}:{req_n}");
+        self.phase1 = Some(Phase1Cache {
+            call_id: call_id.clone(),
+            session_key: session_key.clone(),
+            model: model.clone(),
+        });
+        Some(CallStartEmit {
+            session_key,
+            call_id,
+            model,
+            request_json,
+            ts_start: self.start_ms,
+        })
+    }
+
     pub(crate) fn finish_and_take(mut self, now_ms: u64, flow: u64) -> Finished {
         // A11/33：识别不出的流量不写 calls 表；完整成对原料交 store 分流
         if matches!(self.provider, llm_inspector_llm_protocol::Provider::Unknown) {
             return self.snapshot_unknown(now_ms);
         }
-        // 照抄 claude-tap `_decode_request_body_for_trace`：一次性解压
-        // 请求体：content-encoding 解码（zstd/gzip/br → 明文）
-        let request_decoded = decompress_once(&self.request_body.read_all(), self.request_encoding_kind);
-        // 解析一次复用：request_json（落盘/会话键）与 model 提取共用——
-        // 49 号：model 不得再读 raw 未解压体（codex zstd 请求解析必败）
-        let request_value = serde_json::from_slice::<serde_json::Value>(&request_decoded).ok();
-        let request_json = request_value.as_ref().map(|v| v.to_string());
+        // 54 号两段写：第一段（ResponseStart）已解码过请求 → 复用结论不再解码
+        //（请求 blob 已在 Pending 行；两段路径 LlmCall.request_json=None——46 号
+        // 内存纪律：请求字符串不驻留）。未发过第一段（异常路径）走原一次性解码。
+        let phase1 = self.phase1.clone();
+        let (request_json, request_value, model_from_req, conv_key) = match phase1 {
+            Some(p1) => (None, None, p1.model, Some(p1.session_key)),
+            None => {
+                // 照抄 claude-tap `_decode_request_body_for_trace`：一次性解压
+                // 请求体（content-encoding → 明文）。解析一次复用：request_json
+                //（落盘/会话键）与 model 提取——49 号：不得读 raw 未解压体
+                let request_decoded =
+                    decompress_once(&self.request_body.read_all(), self.request_encoding_kind);
+                let request_value =
+                    serde_json::from_slice::<serde_json::Value>(&request_decoded).ok();
+                let request_json = request_value.as_ref().map(|v| v.to_string());
+                let conv = conversation_key(request_json.as_deref());
+                (request_json, request_value, None, conv)
+            }
+        };
 
         // 响应体：一次性解压 + 一次性喂给 SSE parser（不再逐 chunk 解压）
         let response_decoded = decompress_once(&self.response_raw.read_all(), self.response_encoding_kind);
@@ -384,12 +450,14 @@ impl FlowTracker {
         };
         let _ = now_ms;
         let duration_ms = now_ms.saturating_sub(self.start_ms);
-        // model 提取：请求体优先（解压后的 JSON——49 号修复：原实现读 raw 体，
-        // codex 等 zstd 压缩请求解析必败致 model 全空）；响应 snapshot 兜底——
-        // 45 号验收7（学 claude-tap 双侧；大请求截断/网关省字段时兜底生效）
-        let model = request_value
-            .as_ref()
-            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+        // model 提取：第一段缓存 > 请求体（解压后 JSON——49 号修复）> 响应 snapshot
+        //（45 号验收7：大请求截断/网关省字段时兜底）
+        let model = model_from_req
+            .or_else(|| {
+                request_value
+                    .as_ref()
+                    .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+            })
             .or_else(|| {
                 response_json
                     .as_deref()
@@ -398,7 +466,6 @@ impl FlowTracker {
             })
             .unwrap_or_default();
         let stop_str = stop.as_str().unwrap_or("").to_string();
-        let conv_key = conversation_key(request_json.as_deref());
         Finished::Llm(Box::new((
             JsonlRecord {
                 ts_ms: now_ms,
@@ -428,6 +495,8 @@ impl FlowTracker {
                         .map(|c| c.chars().take(200).collect::<String>()),
                     duration_ms,
                     conversation_key: conv_key,
+                    // 54 号：两段写匹配键（第一段发过才非空）
+                    call_id: self.phase1.as_ref().map(|p| p.call_id.clone()).unwrap_or_default(),
                 },
             },
             request_json,
@@ -569,6 +638,47 @@ mod tests {
                 assert!(req_json.is_some(), "请求 JSON 应可解析（解压后）");
             }
             other => panic!("应为 LlmCall，得到 {:?} 变体", std::mem::discriminant(&other)),
+        }
+    }
+
+    /// 54 号两段写：ResponseStart 后 phase1 产出（model/键）；finish 复用缓存
+    ///（model 不空、request_json None——请求 blob 已在第一段持久）。
+    #[test]
+    fn phase1_then_finish_reuses_cache() {
+        let plain = br#"{"model":"GLM-5.3","input":[{"type":"message","role":"user","content":[{"input_text":"hi"}]}]}"#;
+        let mut enc = zstd::Encoder::new(Vec::new(), 3).unwrap();
+        use std::io::Write as _;
+        enc.write_all(plain).unwrap();
+        let compressed = enc.finish().unwrap();
+        let headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("content-encoding".to_string(), "zstd".to_string()),
+        ];
+        let mut t = FlowTracker::new(
+            "api.anthropic.com", "https", "/v1/messages", "POST", &headers, 1000,
+        );
+        t.request_body.extend_from_slice(&compressed);
+
+        // 第一段：ResponseStart 时刻
+        let emit = t.phase1_call_start(7, 1).expect("应产出第一段");
+        assert_eq!(emit.call_id, "7:1");
+        assert_eq!(emit.model.as_deref(), Some("GLM-5.3"));
+        assert!(emit.request_json.is_some(), "请求 JSON 随第一段持久");
+        assert!(emit.session_key.len() > 0);
+        // 幂等：再次调用不再产出
+        assert!(t.phase1_call_start(7, 1).is_none());
+
+        // 第二段：finish 复用缓存（model 仍提取成功；request_json=None 不重写 blob）
+        match t.finish_and_take(9000, 7) {
+            Finished::Llm(boxed) => {
+                let (rec, req_json, _) = *boxed;
+                let crate::observe::events::JsonlEvent::LlmCall { model, call_id, .. } = &rec.ev
+                else { panic!("应为 LlmCall") };
+                assert_eq!(model, "GLM-5.3", "finish 用第一段缓存的 model");
+                assert_eq!(call_id, "7:1");
+                assert!(req_json.is_none(), "两段路径不再携带请求 JSON（blob 已持久）");
+            }
+            other => panic!("应为 LlmCall"),
         }
     }
 

@@ -58,6 +58,8 @@ pub enum StoreEvent {
     LlmCall {
         flow: u64,
         source: String,
+        /// 54 号：两段写匹配键（经典路径 "{flow}:{req}"；无 Pending 行时回退 INSERT）
+        call_id: String,
         ts_ms: u64,
         pid: Option<u32>,
         process_name: Option<String>,
@@ -162,6 +164,24 @@ impl Store {
 
         let conn = init_db(&db_path)?;
         migrate_unknown_sample_keys(&conn, &blobs_dir);
+        // 54 号：崩溃遗留的悬空 Pending（扩展进程死于请求中间）→ 诚实结案
+        {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            // 年龄闸 1h：在途调用最长 ~10min（conv 超时）；新鲜的留着等 CallEnd
+            //（39 号承诺：写线程重启后兜底定位仍可结案），孤儿延迟结案
+            let swept = conn.execute(
+                "UPDATE calls SET stop_reason='interrupted', completeness='Complete',
+                    duration_ms=?1 - ts_ms
+                 WHERE completeness='Pending' AND ts_ms < ?1 - ?2",
+                rusqlite::params![now_ms, 3_600_000_i64],
+            )?;
+            if swept > 0 {
+                tracing::info!(swept, "54 号：启动清扫悬空 Pending → interrupted");
+            }
+        }
         let (tx, rx) = std_mpsc::channel::<StoreEvent>();
 
         let blobs = blobs_dir.clone();
@@ -389,9 +409,9 @@ impl Writer {
                 let req_ref = self.write_blob(request.as_bytes());
                 self.conn.execute(
                     "INSERT INTO calls (flow_id, source, ts_ms, provider, model, conversation_key,
-                                        request_blob_ref, completeness)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'Pending')",
-                    rusqlite::params![flow, source, ts_start as i64, provider, model, session_key, req_ref],
+                                        request_blob_ref, call_id, completeness)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'Pending')",
+                    rusqlite::params![flow, source, ts_start as i64, provider, model, session_key, req_ref, call_id],
                 )?;
                 let rowid = self.conn.last_insert_rowid();
                 tracing::info!(session = %session_key, call = %call_id, rowid,
@@ -415,9 +435,10 @@ impl Writer {
                     None => self
                         .conn
                         .query_row(
-                            "SELECT id FROM calls WHERE conversation_key=?1 AND completeness='Pending'
+                            "SELECT id FROM calls WHERE conversation_key=?1 AND call_id=?2
+                                 AND completeness='Pending'
                              ORDER BY id DESC LIMIT 1",
-                            rusqlite::params![session_key],
+                            rusqlite::params![session_key, call_id],
                             |r| r.get(0),
                         )
                         .optional()?
@@ -444,6 +465,7 @@ impl Writer {
             StoreEvent::LlmCall {
                 flow,
                 source,
+                call_id,
                 ts_ms,
                 pid,
                 process_name,
@@ -463,18 +485,53 @@ impl Writer {
                 request_json,
                 response_json,
             } => {
-                let request_ref = request_json
+                // 54 号两段写·第二段：优先 UPDATE 本调用的 Pending 行
+                //（request blob 已在第一段持久——不重写；两段路径 request_json=None）
+                let response_ref = response_json
                     .as_deref()
                     .map(|j| self.write_blob(j.as_bytes()));
-                let response_ref = response_json
+                let updated = self.conn.execute(
+                    "UPDATE calls SET flow_id=?1, source=?2, pid=?3, process_name=?4, destination=?5,
+                        provider=?6, model=?7, input_tokens=?8, output_tokens=?9, cache_read=?10,
+                        cache_write=?11, cache_read_in_input=?12, stop_reason=?13, parser_errors=?14,
+                        content_preview=?15, duration_ms=?16, conversation_key=?17,
+                        response_blob_ref=?18, completeness='Complete'
+                     WHERE conversation_key=?17 AND call_id=?19 AND completeness='Pending'",
+                    rusqlite::params![
+                        flow,
+                        source,
+                        pid,
+                        process_name,
+                        destination,
+                        provider,
+                        model,
+                        input_tokens as i64,
+                        output_tokens as i64,
+                        cache_read as i64,
+                        cache_write as i64,
+                        cache_read_in_input as i64,
+                        stop_reason,
+                        parser_errors,
+                        content_preview,
+                        duration_ms as i64,
+                        conversation_key,
+                        response_ref.clone().unwrap_or_default(),
+                        call_id,
+                    ],
+                )?;
+                if updated > 0 {
+                    return Ok(());
+                }
+                // 回退：无 Pending 行（ResponseStart 未到/旧路径/异常）→ 一次性 INSERT
+                let request_ref = request_json
                     .as_deref()
                     .map(|j| self.write_blob(j.as_bytes()));
                 self.conn.execute(
                     "INSERT INTO calls (flow_id, source, ts_ms, pid, process_name, destination, provider, model,
                         input_tokens, output_tokens, cache_read, cache_write, cache_read_in_input,
                         stop_reason, parser_errors, content_preview, duration_ms, conversation_key, completeness,
-                        request_blob_ref, response_blob_ref)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                        request_blob_ref, response_blob_ref, call_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                     rusqlite::params![
                         flow,
                         source,
@@ -498,6 +555,7 @@ impl Writer {
                         "Complete",
                         request_ref.unwrap_or_default(),
                         response_ref.unwrap_or_default(),
+                        call_id,
                     ],
                 )?;
                 Ok(())
@@ -565,6 +623,7 @@ mod tests {
         store.send(StoreEvent::LlmCall {
             flow: 1,
             source: "codex".into(),
+            call_id: String::new(),
             ts_ms: 12345,
             pid: Some(42),
             process_name: Some("codex".into()),
@@ -690,6 +749,136 @@ mod tests {
 
 #[cfg(test)]
 mod two_phase_tests {
+    /// 真实时钟基点（启动清扫年龄闸要求 ts 在"现在"附近——1.797e12 ≈ 2026-12）
+    const TS0: u64 = 1_797_000_000_000;
+
+    /// 54 号：经典路径两段写——CallStart(Pending) → LlmCall(call_id) UPDATE 补全，
+    /// 单行 Complete，request blob 保留（LlmCall 不重写请求）。
+    #[test]
+    fn classic_two_phase_upsert() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::Store::open(dir.path()).unwrap();
+        store.send(crate::StoreEvent::CallStart {
+            flow: 9,
+            session_key: "s1".into(),
+            call_id: "9:1".into(),
+            source: "agy".into(),
+            provider: "AnthropicMessages".into(),
+            model: "GLM-5.3".into(),
+            request: r#"{"model":"GLM-5.3"}"#.into(),
+            ts_start: 1000,
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        store.send(crate::StoreEvent::LlmCall {
+            flow: 9,
+            source: "agy".into(),
+            call_id: "9:1".into(),
+            ts_ms: 1000,
+            pid: Some(42),
+            process_name: Some("/bin/agy".into()),
+            destination: "api.x.com".into(),
+            provider: "AnthropicMessages".into(),
+            model: "GLM-5.3".into(),
+            input_tokens: 100,
+            output_tokens: 7,
+            cache_read: 50,
+            cache_write: 0,
+            cache_read_in_input: true,
+            stop_reason: "end_turn".into(),
+            parser_errors: 0,
+            content_preview: Some("hi".into()),
+            duration_ms: 5000,
+            conversation_key: Some("s1".into()),
+            request_json: None, // 两段路径：请求 blob 已在 Pending 行
+            response_json: Some(r#"{"content":"hi"}"#.into()),
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let q = crate::Query::open(&dir.path().join("traces.sqlite")).unwrap();
+        let n: i64 = q.conn.query_row("SELECT COUNT(*) FROM calls", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "upsert 不产生第二行");
+        let row = q.conn
+            .query_row(
+                "SELECT completeness, model, input_tokens, stop_reason, request_blob_ref != '', response_blob_ref != '', call_id FROM calls",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?, r.get::<_, String>(6)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "Complete");
+        assert_eq!(row.1, "GLM-5.3");
+        assert_eq!(row.2, 100);
+        assert_eq!(row.3, "end_turn");
+        assert!(row.4, "request blob 保留（第一段写入）");
+        assert!(row.5, "response blob 补写");
+        assert_eq!(row.6, "9:1");
+    }
+
+    /// 54 号：无 Pending 行的 LlmCall → 回退一次性 INSERT（call_id 落列）。
+    #[test]
+    fn classic_llmcall_fallback_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::Store::open(dir.path()).unwrap();
+        store.send(crate::StoreEvent::LlmCall {
+            flow: 3,
+            source: "x".into(),
+            call_id: "3:1".into(),
+            ts_ms: 1,
+            pid: None,
+            process_name: None,
+            destination: String::new(),
+            provider: "OpenAiChatCompletions".into(),
+            model: "m".into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read: 0,
+            cache_write: 0,
+            cache_read_in_input: false,
+            stop_reason: "stop".into(),
+            parser_errors: 0,
+            content_preview: None,
+            duration_ms: 0,
+            conversation_key: None,
+            request_json: Some("{}".into()),
+            response_json: None,
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let q = crate::Query::open(&dir.path().join("traces.sqlite")).unwrap();
+        let row = q.conn
+            .query_row("SELECT completeness, call_id FROM calls", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .unwrap();
+        assert_eq!((row.0.as_str(), row.1.as_str()), ("Complete", "3:1"));
+    }
+
+    /// 54 号：启动清扫——悬空 Pending → interrupted（崩溃诚实性）。
+    #[test]
+    fn boot_sweep_marks_dangling_pending_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut store = crate::Store::open(dir.path()).unwrap();
+            store.send(crate::StoreEvent::CallStart {
+                flow: 1,
+                session_key: "s".into(),
+                call_id: "1:1".into(),
+                source: String::new(),
+                provider: "P".into(),
+                model: String::new(),
+                request: String::new(),
+                ts_start: 1000,
+            });
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        } // drop 关写线程（排空）
+        let _store2 = crate::Store::open(dir.path()).unwrap(); // 重开 → 触发清扫
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let q = crate::Query::open(&dir.path().join("traces.sqlite")).unwrap();
+        let row = q.conn
+            .query_row("SELECT completeness, stop_reason FROM calls", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .unwrap();
+        assert_eq!((row.0.as_str(), row.1.as_str()), ("Complete", "interrupted"));
+    }
+
     use super::*;
 
     /// 39 号两段写：CallStart 落 Pending（request 即刻持久）→ CallEnd 补齐 Complete；
@@ -706,7 +895,7 @@ mod two_phase_tests {
             provider: "WebGemini".into(),
             model: "Gemini 网页版".into(),
             request: "什么是记忆引擎?".into(),
-            ts_start: 1000,
+            ts_start: TS0,
         });
         store.close();
         // 中途检查：Pending 已持久（模拟观察者死亡后 request 不蒸发）
@@ -732,7 +921,7 @@ mod two_phase_tests {
             session_key: "web:s1".into(),
             call_id: "c1".into(),
             response: "记忆是状态机，知识库是函数。".into(),
-            ts_end: 61000,
+            ts_end: TS0 + 60_000,
             stop_reason: "done".into(),
             parser_errors: 0,
             input_tokens: 0,
@@ -754,7 +943,7 @@ mod two_phase_tests {
         let last_active: i64 = q.conn
             .query_row("SELECT last_active_ms FROM sessions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(last_active, 61000);
+        assert_eq!(last_active, TS0 as i64 + 60_000);
     }
 }
 

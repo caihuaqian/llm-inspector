@@ -263,6 +263,32 @@ pub fn spawn_observer_with_store(
                         t.response_status = Some(status);
                         t.response_headers = headers.clone();
                         t.response_encoding_kind = ContentEncoding::set_from_headers(&headers).kind;
+                        // 54 号两段写·第一段：请求体已齐（HTTP 语义）→ 一次性解码
+                        // 解析 → Pending 行（请求 blob 即刻持久 + model/会话键提前
+                        // 填行；进行中的调用立刻可见）
+                        if let Some(emit) = t.phase1_call_start(flow.0, req) {
+                            let (pid, pname, dest) = flow_metas
+                                .get(&flow.0)
+                                .cloned()
+                                .unwrap_or((None, None, String::new()));
+                            let source = pname
+                                .as_deref()
+                                .map(llm_inspector_trace_store::source_from_process)
+                                .unwrap_or_default();
+                            let provider = format!("{:?}", t.provider);
+                            tracing::debug!(flow = flow.0, req, call_id = %emit.call_id,
+                                "54 号第一段：Pending 行落库");
+                            store.send(llm_inspector_trace_store::StoreEvent::CallStart {
+                                flow: flow.0,
+                                session_key: emit.session_key,
+                                call_id: emit.call_id,
+                                source,
+                                provider,
+                                model: emit.model.unwrap_or_default(),
+                                request: emit.request_json.unwrap_or_default(),
+                                ts_start: emit.ts_start,
+                            });
+                        }
                         // v4 方言（39 号）：gzip 解压器就位 + 请求体已齐 → onRequest
                         if t.v4.is_some()
                             && t.response_encoding_kind == Encoding::Gzip

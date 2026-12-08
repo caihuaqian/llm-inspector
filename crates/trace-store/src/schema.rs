@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS calls (
@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS calls (
     duration_ms INTEGER NOT NULL DEFAULT 0,
     conversation_key TEXT,
     content_preview TEXT,
-    completeness TEXT NOT NULL DEFAULT 'Complete',
+    call_id TEXT NOT NULL DEFAULT '',
+        completeness TEXT NOT NULL DEFAULT 'Complete',
     request_blob_ref TEXT,
     response_blob_ref TEXT,
     raw_events_ref TEXT
@@ -116,6 +117,14 @@ pub fn init_db(path: &std::path::Path) -> Result<Connection> {
             [],
         );
     }
+    // v4 → v5（54 号）：calls 加 call_id（经典路径两段写的精确匹配键；
+    // 新库 CREATE 已含该列，旧库 ALTER——已存在则忽略）
+    if (1..=4).contains(&prev) {
+        let _ = conn.execute(
+            "ALTER TABLE calls ADD COLUMN call_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+    }
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(conn)
 }
@@ -182,7 +191,7 @@ mod v4_tests {
         // 迁移
         let conn = init_db(&db).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, SCHEMA_VERSION);
         // sessions 新结构
         let cols: i64 = conn
             .query_row("SELECT COUNT(*) FROM pragma_table_info('sessions')", [], |r| r.get(0))

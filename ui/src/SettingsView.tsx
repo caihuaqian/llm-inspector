@@ -204,7 +204,7 @@ export function SettingsView() {
               const legacy = typeof r === 'string'
               return (
                 <div key={i} className="rule-row">
-                  <Tag bordered={false} color={rule.exclude ? 'red' : 'blue'}>{MODE_LABEL[rule.mode]}{legacy ? '·旧' : ''}</Tag>
+                  <Tag variant="filled" color={rule.exclude ? 'red' : 'blue'}>{MODE_LABEL[rule.mode]}{legacy ? '·旧' : ''}</Tag>
                   <code className="rule-value mono">{rule.value}</code>
                   <Tooltip title={rule.exclude ? '改为纳入' : '改为排除'}><Button size="small" onClick={() => toggleExclude(i)}>{rule.exclude ? '纳入' : '排除'}</Button></Tooltip>
                   <Tooltip title="删除"><Button size="small" danger icon={<DeleteOutlined />} onClick={() => removeRule(i)} /></Tooltip>
@@ -242,10 +242,10 @@ export function SettingsView() {
                 <code className="rule-value mono">{p.id}</code>
                 <span className="cc-meta">{p.name} · v{p.api_version} · {p.domains || '（无域名声明）'}</span>
                 {p.loaded
-                  ? <Tag bordered={false} color="green" icon={<CheckCircleOutlined />}>已装载</Tag>
+                  ? <Tag variant="filled" color="green" icon={<CheckCircleOutlined />}>已装载</Tag>
                   : p.error
-                    ? <Tooltip title={p.error}><Tag bordered={false} color="red">装载失败</Tag></Tooltip>
-                    : <Tag bordered={false}>{p.enabled ? '待装载' : '已停用'}</Tag>}
+                    ? <Tooltip title={p.error}><Tag variant="filled" color="red">装载失败</Tag></Tooltip>
+                    : <Tag variant="filled">{p.enabled ? '待装载' : '已停用'}</Tag>}
                 <Button size="small" icon={<ReloadOutlined />} onClick={() => void doReload(p.id)}>重新加载</Button>
               </div>
             ))}

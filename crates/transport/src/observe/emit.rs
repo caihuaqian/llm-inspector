@@ -32,6 +32,7 @@ pub(crate) fn emit_llm_call(
                 content_preview,
                 duration_ms,
                 conversation_key,
+                call_id,
             } = &rec.ev
             {
                 let (pid, pname, dest) = flow_metas
@@ -47,6 +48,7 @@ pub(crate) fn emit_llm_call(
                 store.send(llm_inspector_trace_store::StoreEvent::LlmCall {
                     flow: flow_id,
                     source,
+                    call_id: call_id.clone(),
                     ts_ms: rec.ts_ms,
                     pid,
                     process_name: pname,
