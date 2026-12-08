@@ -10,11 +10,16 @@ llm-inspector-trace-model.workspace = true
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true }
+tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(test)'.dependencies]
+tempfile.workspace = true

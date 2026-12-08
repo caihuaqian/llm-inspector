@@ -14,6 +14,8 @@ pub(crate) struct Phase1Cache {
     pub call_id: String,
     pub session_key: String,
     pub model: Option<String>,
+    /// 60 号 v6：canonical 映射缓存（finish 复用 delta/head）
+    pub mapped: Option<llm_inspector_llm_protocol::canonical::MappedRequest>,
 }
 
 pub(crate) struct FlowTracker {
@@ -47,6 +49,9 @@ pub(crate) struct FlowTracker {
     /// 54 号：两段写第一段缓存（call_id/session_key/model——仅小字符串；
     /// 请求体不驻留，46 号纪律）。None = 尚未发第一段。
     pub(crate) phase1: Option<Phase1Cache>,
+    /// 60 号：blobs 目录（canonical 映射的 blob 落盘路径——来自 Store，
+    /// 不猜 HOME：系统扩展以 root 跑，HOME 是 /var/root）
+    pub(crate) blobs_dir: Option<String>,
     /// v3 流式方言会话（通道类：chunk 到即喂，突发边界即结账）
     /// 通道响应增量 gunzip（传输层 content-encoding，JS 不可见）
     pub(crate) dialect_gz: Option<flate2::write::MultiGzDecoder<Vec<u8>>>,
@@ -64,10 +69,10 @@ pub(crate) struct CallStartEmit {
     pub session_key: String,
     pub call_id: String,
     pub model: Option<String>,
-    /// 请求 JSON 字符串（瞬时——进 StoreEvent::CallStart 后由写线程落 blob 即弃；
-    /// **不缓存在 tracker**，46 号内存纪律不回退）
     pub request_json: Option<String>,
     pub ts_start: u64,
+    /// 60 号 v6：canonical 映射产出（链值/delta/head/contentId 列表）
+    pub mapped: Option<llm_inspector_llm_protocol::canonical::MappedRequest>,
 }
 
 pub(crate) enum Finished {
@@ -264,6 +269,7 @@ impl FlowTracker {
             response_headers: Vec::new(),
             v4: None,
             phase1: None,
+            blobs_dir: None,
             dialect_gz: None,
             last_activity_ms: start_ms,
             snapshot_bytes: 0,
@@ -330,11 +336,21 @@ impl FlowTracker {
             .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from));
         let conv = conversation_key(request_json.as_deref());
         let session_key = conv.unwrap_or_else(|| format!("flow:{flow}"));
-        let call_id = format!("{flow}:{req_n}");
+        let call_id = format!("rt:{flow}:{req_n}");
+
+        // 60 号 v6：canonical 映射（链值 + delta + head）+ blob 落盘
+        let provider_str = format!("{:?}", self.provider);
+        let blobs = llm_inspector_llm_protocol::canonical::BlobsDir(
+            self.blobs_dir.clone().map(std::path::PathBuf::from));
+        let mapped = request_json
+            .as_deref()
+            .and_then(|json| llm_inspector_llm_protocol::canonical::map_request(&provider_str, json, &blobs));
+
         self.phase1 = Some(Phase1Cache {
             call_id: call_id.clone(),
             session_key: session_key.clone(),
-            model: model.clone(),
+            model: model.clone().or_else(|| mapped.as_ref().map(|m| m.head.model.clone()).filter(|m| !m.is_empty())),
+            mapped: mapped.clone(),
         });
         Some(CallStartEmit {
             session_key,
@@ -342,6 +358,7 @@ impl FlowTracker {
             model,
             request_json,
             ts_start: self.start_ms,
+            mapped,
         })
     }
 
@@ -661,7 +678,7 @@ mod tests {
 
         // 第一段：ResponseStart 时刻
         let emit = t.phase1_call_start(7, 1).expect("应产出第一段");
-        assert_eq!(emit.call_id, "7:1");
+        assert_eq!(emit.call_id, "rt:7:1");
         assert_eq!(emit.model.as_deref(), Some("GLM-5.3"));
         assert!(emit.request_json.is_some(), "请求 JSON 随第一段持久");
         assert!(emit.session_key.len() > 0);
@@ -675,7 +692,7 @@ mod tests {
                 let crate::observe::events::JsonlEvent::LlmCall { model, call_id, .. } = &rec.ev
                 else { panic!("应为 LlmCall") };
                 assert_eq!(model, "GLM-5.3", "finish 用第一段缓存的 model");
-                assert_eq!(call_id, "7:1");
+                assert_eq!(call_id, "rt:7:1");
                 assert!(req_json.is_none(), "两段路径不再携带请求 JSON（blob 已持久）");
             }
             other => panic!("应为 LlmCall"),

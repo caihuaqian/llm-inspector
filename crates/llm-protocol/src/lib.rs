@@ -15,10 +15,17 @@ pub mod anthropic;
 pub mod detect;
 pub mod gemini;
 pub mod openai;
+pub mod canonical;
 pub mod sse;
 
 pub use anthropic::{AnthropicAccumulator, AnthropicResponse};
 pub use detect::{Provider, detect_by_body, detect_provider};
 pub use gemini::{GeminiAccumulator, GeminiResponse};
 pub use openai::{ChatCompletionsAccumulator, OpenAiResponse, ResponsesAccumulator};
+pub use canonical::{
+    chain_values, hash_participates, make_content_id, map_request,
+    LisCall, LisHead, LisMessage, MappedRequest,
+    TYPE_ARRAY, TYPE_RAW, TYPE_RESPONSE, TYPE_SYSTEM, TYPE_THINKING, TYPE_TOOL_CALL,
+    TYPE_TOOL_RESULT, TYPE_TOOLS, TYPE_USER,
+};
 pub use sse::{SseEvent, SseParser};

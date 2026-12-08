@@ -225,6 +225,7 @@ pub fn spawn_observer_with_store(
                         flow_metas.entry(flow.0).and_modify(|e| e.2 = host.clone());
                     }
                     let mut trk = FlowTracker::new(&host, &scheme, &path, &method, &headers, now);
+                        trk.blobs_dir = Some(store.blobs_dir.display().to_string());
                     // v4 路由（39 号）：meta 匹配 → (引擎索引, conversationKey)
                     if let Some(v4g) = v4.as_ref().and_then(|g| g.read().ok()) {
                         let url = format!("{scheme}://{host}{}", path.as_str());
@@ -277,17 +278,34 @@ pub fn spawn_observer_with_store(
                                 .unwrap_or_default();
                             let provider = format!("{:?}", t.provider);
                             tracing::debug!(flow = flow.0, req, call_id = %emit.call_id,
-                                "54 号第一段：Pending 行落库");
+                                "v6 第一段：Pending 行落库（链式）");
+
+                            // v6：canonical 映射结果 → 链字段
+                            let (chain_id, mount_candidates, content_ids, head_json, m1) =
+                                if let Some(m) = &emit.mapped {
+                                    (m.chain_id.clone(), m.mount_candidates.clone(),
+                                     m.content_ids.clone(),
+                                     serde_json::to_string(&m.head).unwrap_or_default(),
+                                     m.chain_m1.clone())
+                                } else {
+                                    // 无映射（异常/方言）：降级为 flow 键
+                                    (emit.session_key.clone(), vec![],
+                                     vec![emit.request_json.clone().unwrap_or_default()],
+                                     String::new(), String::new())
+                                };
+
                             store.send(llm_inspector_trace_store::StoreEvent::CallStart {
                                 flow: flow.0,
-                                session_key: emit.session_key,
-                                call_id: emit.call_id,
+                                chain_id,
+                                mount_candidates,
+                                content_ids,
+                                head_json,
+                                chain_m1: m1,
+                                runtime_key: emit.call_id,
                                 source,
                                 provider,
                                 model: emit.model.unwrap_or_default(),
-                                request: emit.request_json.unwrap_or_default(),
                                 ts_start: emit.ts_start,
-                                // 54 号：进程归属第一段即落行（Pending 如实显示）
                                 pid,
                                 process_name: pname,
                                 destination: dest,

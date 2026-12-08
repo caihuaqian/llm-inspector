@@ -970,6 +970,8 @@ dependencies = [
  "llm-inspector-trace-model",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
  "tracing",
 ]

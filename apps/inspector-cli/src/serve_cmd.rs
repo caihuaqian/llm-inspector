@@ -17,7 +17,21 @@ use crate::base;
 
 pub async fn run(port: u16) -> Result<()> {
     let db = base().join("traces.sqlite");
-    Query::open(&db)?; // 启动即校验（缺库早失败）
+    // 清库重建后扩展可能还没创建库——等它出现（最多 60s）
+    // 职责分工：扩展写（含建库）→ serve 读；serve 不创建 schema
+    for i in 0..60 {
+        if db.exists() {
+            break;
+        }
+        if i == 0 {
+            println!("等待数据库出现（扩展进程负责创建）…");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    if !db.exists() {
+        anyhow::bail!("数据库 60s 内未出现：{}（扩展是否已启动？）", db.display());
+    }
+    Query::open(&db)?;
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     println!("llm-inspector serve → http://127.0.0.1:{port}");

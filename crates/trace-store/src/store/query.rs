@@ -114,7 +114,7 @@ impl Query {
         let path = self
             .conn
             .query_row(
-                "SELECT 1 FROM calls WHERE request_blob_ref = ?1 OR response_blob_ref = ?1 LIMIT 1",
+                "SELECT 1 FROM calls WHERE response_blob_ref = ?1 OR response_blob_ref = ?1 LIMIT 1",
                 [blob_ref],
                 |_| Ok(()),
             )
@@ -336,6 +336,11 @@ impl Query {
     }
 
     /// 54 号：按 id 批取（SSE 补全推送——Pending 行变 Complete 后再推一次）。
+    /// SSE 轮询游标：当前最大 call id。
+    pub fn max_call_id(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COALESCE(MAX(id), 0) FROM calls", [], |r| r.get(0))?)
+    }
+
     pub fn get_calls_by_ids(&self, ids: &[i64]) -> Result<Vec<CallRow>> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -372,7 +377,7 @@ impl Query {
     }
 
     /// 当前最大 call id（SSE 轮询游标起点）。
-    pub fn max_call_id(&self) -> Result<i64> {
+    pub fn max_chain_id(&self) -> Result<i64> {
         Ok(self
             .conn
             .query_row("SELECT COALESCE(MAX(id), 0) FROM calls", [], |r| r.get(0))?)
@@ -383,8 +388,7 @@ impl Query {
         let mut stmt = self.conn.prepare(
             "SELECT id, flow_id, ts_ms, pid, process_name, destination, provider, model,
                     input_tokens, output_tokens, cache_read, cache_write, cache_read_in_input,
-                    stop_reason, parser_errors, content_preview, completeness, duration_ms,
-                    request_blob_ref, response_blob_ref
+                    stop_reason, parser_errors, completeness, duration_ms, response_blob_ref
              FROM calls WHERE id=?1",
         )?;
         let mut rows = stmt.query_map([id], |r| {
@@ -404,11 +408,9 @@ impl Query {
                 cache_read_in_input: r.get::<_, i64>(12)? != 0,
                 stop_reason: r.get(13)?,
                 parser_errors: r.get(14)?,
-                content_preview: r.get(15)?,
-                completeness: r.get(16)?,
-                duration_ms: r.get(17)?,
-                request_blob_ref: r.get(18)?,
-                response_blob_ref: r.get(19)?,
+                completeness: r.get(15)?,
+                duration_ms: r.get(16)?,
+                response_blob_ref: r.get(17)?,
             })
         })?;
         match rows.next() {
@@ -541,10 +543,8 @@ pub struct CallDetail {
     pub cache_read_in_input: bool,
     pub stop_reason: Option<String>,
     pub parser_errors: i64,
-    pub content_preview: Option<String>,
     pub completeness: String,
     pub duration_ms: i64,
-    pub request_blob_ref: Option<String>,
     pub response_blob_ref: Option<String>,
 }
 
@@ -659,11 +659,14 @@ mod stats_range_tests {
     }
 
     fn ins(q: &Query, ts: i64, provider: &str, in_tok: i64, out_tok: i64, cache: i64) {
+        static COUNTER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         q.conn
             .execute(
-                "INSERT INTO calls (flow_id, source, ts_ms, provider, model, input_tokens,
-                    output_tokens, cache_read, completeness) VALUES (1,'t',?1,?2,'m',?3,?4,?5,'Complete')",
-                rusqlite::params![ts, provider, in_tok, out_tok, cache],
+                "INSERT INTO calls (ts_ms, runtime_key, chain_id, provider, model, input_tokens,
+                    output_tokens, cache_read, completeness)
+                 VALUES (?1, ?2, ?3, ?4, 'm', ?5, ?6, ?7, 'Complete')",
+                rusqlite::params![ts, format!("rt:t:{}", n), format!("ar:t:{}", n), provider, in_tok, out_tok, cache],
             )
             .unwrap();
     }
@@ -727,8 +730,8 @@ mod stats_range_tests {
         ins(&q, DAY_START + 1000, "OpenAiChatCompletions", 7, 2, 0);
         // 两条无模型行（ins 夹具 model 固定 'm'——这里手动插空 model）
         q.conn.execute(
-            "INSERT INTO calls (flow_id, ts_ms, provider, model, input_tokens, output_tokens, cache_read)
-             VALUES (1, ?1, 'AnthropicMessages', '', 3, 0, 0), (1, ?1, 'AnthropicMessages', '', 4, 0, 0)",
+            "INSERT INTO calls (ts_ms, runtime_key, chain_id, provider, model, input_tokens, output_tokens, cache_read)
+             VALUES (?1, 'rt:1', 'ar:1', 'AnthropicMessages', '', 3, 0, 0), (?1, 'rt:2', 'ar:2', 'AnthropicMessages', '', 4, 0, 0)",
             rusqlite::params![DAY_START + 2000],
         ).unwrap();
         let from = DAY_START;
@@ -753,8 +756,8 @@ mod stats_range_tests {
     fn call_filter_model_and_range() {
         let (_d, q) = tmpdb();
         q.conn.execute(
-            "INSERT INTO calls (flow_id, ts_ms, provider, model, input_tokens) VALUES
-             (1, ?1, 'A', 'gpt-9', 1), (1, ?2, 'A', 'gpt-9', 2), (1, ?3, 'A', '', 4)",
+            "INSERT INTO calls (ts_ms, runtime_key, chain_id, provider, model, input_tokens) VALUES
+             (?1, 'rt:1', 'ar:1', 'A', 'gpt-9', 1), (?2, 'rt:2', 'ar:2', 'A', 'gpt-9', 2), (?3, 'rt:3', 'ar:3', 'A', '', 4)",
             rusqlite::params![DAY_START, DAY_START + 3600_000, DAY_START + 2 * 3600_000],
         ).unwrap();
         let f = |model: &str, from: i64, to: i64| crate::store::query::CallFilter {
@@ -772,17 +775,17 @@ mod stats_range_tests {
     fn cache_hit_denominator_semantics() {
         let (_d, q) = tmpdb();
         q.conn.execute(
-            "INSERT INTO calls (flow_id, ts_ms, provider, model, input_tokens, cache_read, cache_write, cache_read_in_input) VALUES
-             (1, ?1, 'AnthropicMessages', 'm', 100, 900, 0, 1),   -- 分母 100 → 含在 input
-             (1, ?1, 'OpenAiResponses', 'm', 1000, 900, 0, 1)     -- 分母 1000",
+            "INSERT INTO calls (ts_ms, runtime_key, chain_id, provider, model, input_tokens, cache_read, cache_write, cache_read_in_input) VALUES
+             (?1, 'rt:1', 'ar:1', 'AnthropicMessages', 'm', 100, 900, 0, 1),
+             (?1, 'rt:2', 'ar:2', 'OpenAiResponses', 'm', 1000, 900, 0, 1)",
             rusqlite::params![DAY_START],
         ).unwrap();
         let (num, denom) = q.cache_hit_range(Some(DAY_START), Some(DAY_START + 86_400_000)).unwrap();
         assert_eq!((num, denom), (1800, 1100));
         // 非 cache_read_in_input：分母 = input + cache_read + cache_write
         q.conn.execute(
-            "INSERT INTO calls (flow_id, ts_ms, provider, model, input_tokens, cache_read, cache_write, cache_read_in_input) VALUES
-             (1, ?1, 'AnthropicMessages', 'm2', 100, 900, 50, 0)",
+            "INSERT INTO calls (ts_ms, runtime_key, chain_id, provider, model, input_tokens, cache_read, cache_write, cache_read_in_input) VALUES
+             (?1, 'rt:3', 'ar:3', 'AnthropicMessages', 'm2', 100, 900, 50, 0)",
             rusqlite::params![DAY_START],
         ).unwrap();
         let (num, denom) = q.cache_hit_range(Some(DAY_START), Some(DAY_START + 86_400_000)).unwrap();

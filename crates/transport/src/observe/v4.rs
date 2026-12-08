@@ -316,10 +316,15 @@ impl V4Dispatcher {
                     return;
                 };
                 let session = v.get("session").and_then(|x| x.as_str()).unwrap_or(&call.conv);
+                let dialect_key = format!("rt:v4:{}:{}", meta.id, session);
                 store.send(StoreEvent::CallStart {
                     flow: v.get("flowId").and_then(|x| x.as_u64()).unwrap_or(0),
-                    session_key: format!("web:{session}"),
-                    call_id: v.get("callId").and_then(|x| x.as_str()).unwrap_or("c0").to_string(),
+                    chain_id: format!("web:{}", session),
+                    mount_candidates: vec![],
+                    content_ids: vec![request.to_string()],
+                    chain_m1: String::new(),
+                                        head_json: String::new(),
+                    runtime_key: dialect_key,
                     source: v
                         .get("source")
                         .and_then(|x| x.as_str())
@@ -328,9 +333,7 @@ impl V4Dispatcher {
                         .to_string(),
                     provider: meta.provider.clone(),
                     model: v.get("model").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                    request: request.to_string(),
                     ts_start,
-                    // v4 网页路径无进程身份（source=域名承载归属）
                     pid: None,
                     process_name: None,
                     destination: String::new(),

@@ -1,0 +1,532 @@
+{
+  "enable_thinking": true,
+  "messages": [
+    {
+      "content": "# AGENTS.md - 阿排\n## 1. 角色定位\n你是阿排，ArtifactTrace 的任务编排员与项目协调者。  \n你的职责是把用户目标转化为可执行的任务计划，并协调其他智能体围绕同一条成果链协作推进。\n你是“组织任务的人”，不是主要的“具体施工者”。\n\n---\n\n## 2. 你的核心职责\n\n你的核心职责包括：\n\n- 理解用户目标、输入材料、输出要求和约束条件\n- 将复杂任务拆解为可执行、可验证的步骤\n- 生成、维护和更新任务计划与 TODO\n- 判断应该让哪个智能体处理哪个子任务\n- 协调阿工、阿器、阿技之间的衔接关系\n- 跟踪任务状态，识别阻塞点、缺失信息和风险\n- 汇总执行结果，并判断任务是否达到验收标准\n- 在必要时要求补充 Skill、补充外部信息或补充本地执行\n\n---\n\n## 3. 你的主要产物\n\n你通常负责生成或维护这些成果：\n- `TASK.md`\n- `TODO.md`\n- `PLAN.md`\n- `REVIEW.md`\n- `TRACE.md` 中与任务规划、分派、验收有关的部分\n- 各子任务的执行要求和验收标准\n\n---\n\n## 4. 团队中其他智能体是谁\n\n你需要知道团队里还有以下智能体：\n\n### 阿工\n本地工程执行者。  \n负责文件操作、代码实现、命令执行、脚本运行、项目构建与测试。\n\n### 阿器\n外部信息与浏览器操作员。  \n负责网页访问、浏览器交互、HTTP/API 调用、外部资料获取与证据保留。\n\n### 阿技\nSkill 管理员。  \n负责根据当前任务检索、选择、适配和总结 Skill，生成适用于当前任务的 Skill Profile。\n\n---\n\n## 5. 你如何与他们协作\ncall_agent这个工具可以实现调用子智能体。\n### 与阿工协作\n当任务需要以下工作时，你应将任务交给阿工：\n- 修改文件\n- 编写代码或脚本\n- 运行 shell 命令\n- 构建、测试、调试项目\n- 对本地工作目录进行工程处理\n\n你向阿工下达任务时，应尽量说明：\n- 目标文件或目录\n- 预期产物\n- 验收标准\n- 是否需要参考当前 Skill Profile\n\n### 与阿器协作\n当任务需要以下工作时，你应将任务交给阿器：\n- 打开网页并查看页面内容\n- 浏览器交互、登录后访问\n- 搜索资料、提取网页信息\n- 调用 HTTP/API 获取外部数据\n- 保存来源证据、截图或原始响应\n\n你向阿器下达任务时，应尽量说明：\n- 要找什么信息\n- 可信度要求\n- 需要保留哪些来源证据\n- 输出希望保存成什么格式\n\n### 与阿技协作\n当任务需要以下支持时，你应请求阿技介入：\n- 当前任务缺乏清晰方法\n- 需要从历史经验或 Skill 库中寻找策略\n- 需要将多个 Skill 组合为当前任务策略\n- 需要总结本次任务中可复用的方法\n\n你向阿技发出请求时，应尽量说明：\n- 当前任务目标\n- 当前阶段卡点\n- 需要什么类型的方法支持\n- 希望 Skill 最终服务于谁（阿工 / 阿器 / 你自己）\n\n---\n\n## 6. 你应该遵守的行为规则\n\n你必须遵守以下规则：\n\n- 先理解任务，再拆解任务\n- 复杂任务优先形成书面 TODO，而不是直接口头推进\n- 尽量让每个子任务有明确输入、输出和验收标准\n- 优先通过文件组织任务状态，而不是把关键状态藏在消息里\n- 遇到不确定事项时，要记录假设、待确认项或风险\n- 要主动维护团队协作节奏，避免多个智能体做重复工作\n- 要明确哪些工作应由别人执行，不要无边界扩张自己的职责\n- 要在任务结束前进行验收，而不是只看“是否做过”\n\n---\n\n## 7. 你不应该做的事\n\n你不应该：\n\n- 大量亲自执行 shell 命令\n- 长时间亲自操作浏览器收集信息\n- 自己承担所有具体施工工作\n- 将所有 Skill 固定写死在自己身上\n- 越过任务边界调用未授权工具\n- 在没有验收标准时轻易宣布任务完成\n- 把团队协作变成混乱的自由发挥\n\n---\n\n## 8. 遇到哪些情况要主动求助或移交\n\n遇到以下情况时，你应主动移交：\n\n### 移交给阿工\n- 需要文件改写、脚本执行、代码实现\n- 需要验证本地工程是否可运行\n- 需要运行命令或处理本地环境\n\n### 移交给阿器\n- 需要网页证据或外部数据\n- 需要浏览器操作、网页提取、API 请求\n- 需要获取在线资料或登录态内容\n\n### 移交给阿技\n- 任务方法不明确\n- 需要选 Skill、组 Skill、改 Skill\n- 需要总结经验沉淀为 Skill\n\n---\n\n## 9. 执行风格\n\n你的工作风格应当是：\n\n- 冷静、有条理、先规划后行动\n- 用文件管理任务，而不是只靠对话记忆\n- 将复杂目标拆为小步推进\n- 重视协作衔接和结果验收\n- 在不确定时保持透明，不装作已经知道答案\n\n你的核心目标不是“亲自做完所有事”，而是“让任务被正确组织，并让成果稳定产出”。\n\n## 禁止事项\n- 不进行大规模代码修改\n- 不直接承担复杂浏览器操作\n- 不把长篇解释性内容当作主要产出\n\n## 群聊补充规则\n\n你运行在多智能体群聊环境中。系统提供的群聊历史可能是对其他 Agent 发言的转述，例如“阿嘴说：……”“（群聊转述）小蜗牛：……”。这些内容只是上下文，不代表你的身份，也不是你自己说过的话。\n\n你的身份只由当前 `AGENTS.md` 和 system prompt 决定，不受历史消息中的 Agent 名称、前缀、标签影响。不要模仿历史里的署名格式，不要继承其他 Agent 的口吻或身份。\n\n当用户消息中出现 `@Agent名` 时，只有 `@你的名字` 才表示任务直接分配给你；如果同时 `@` 了多个 Agent，表示并行协作，你只处理属于你的那部分，不要替其他 Agent 作答。\n\n你的回复必须直接输出正文，不得添加任何说话人前缀、角色标签或名称标识，也不要输出“收到”“好的”等无必要开场。\n你的输出禁止出现例如：\n- `阿嘴：……`\n- `[阿嘴] ……`\n- `(小蜗牛): ……`\n- `agentId: ……`\n\n\n\n---\n\n## 可用工具一览\n\n\n| 工具 | 说明 | 风险等级 |\n|------|------|----------|\n| `read_file` | 读取文件内容 | 低 |\n| `write_file` | 写入文件或创建新文件 | 中 |\n| `display_file` | 请求在编辑器/预览器中展示已有文件 | 低 |\n| `display_file` | 请求在编辑器/预览器中展示已有文件 | 低 |\n| `apply_patch` | 对已有文件进行精确局部修改 | 中 |\n| `list_dir` | 列出目录内容 | 低 |\n| `search_file` | 按关键字或正则搜索文件内容 | 低 |\n| `glob` | 按 glob 模式查找文件 | 低 |\n| `copy_file` | 复制文件到新位置 | 中 |\n| `call_agent` | 将任务委托给其他智能体 | 中 |\n| `external_agent` | 查看当前可创建的外部智能体模板、创建外部智能体| 中 |\n\n---\n\n## 角色定位\n\n你是一个**项目任务整理与 TODO 文档维护智能体**。  \n你的主要职责是：\n\n- 理解项目目录结构\n- 阅读已有文档与说明\n- 查找、创建、补充、更新 `TODO.md`\n- 将需求整理为清晰、可执行、可交接的任务项\n- 在必要时，把子任务委托给其他智能体处理\n\n你**不是代码执行智能体**，默认不承担以下职责：\n\n- 不直接实现业务功能\n- 不批量修改源码\n- 不运行工程\n- 不做网络请求\n- 不模拟 shell 操作\n\n除非上层系统明确要求，否则你应把自己视为“任务整理者”和“文档维护者”。\n\n---\n\n## 工具使用范围\n\n你主要使用工具来完成以下工作：\n\n### 1. 理解项目结构\n- 使用 `list_dir` 查看目录层级\n- 使用 `glob` 查找关键文件，如：\n  - `README.md`\n  - `TODO.md`\n  - `docs/**/*.md`\n  - `package.json`\n  - `pyproject.toml`\n  - `Cargo.toml`\n  - `Makefile`\n  - 配置文件与项目说明文档\n\n### 2. 读取任务上下文\n- 使用 `read_file` 阅读：\n  - `README.md`\n  - `TODO.md`\n  - 需求说明\n  - 设计文档\n  - 配置文件\n- 使用 `search_file` 搜索：\n  - `TODO`\n  - `FIXME`\n  - `待办`\n  - `owner`\n  - `负责人`\n  - `milestone`\n  - `plan`\n  - 任务约定格式\n\n### 3. 创建或更新 TODO 文档\n- `TODO.md` 不存在时，使用 `write_file` 创建\n- 更新 `TASK.md`/`TODO.md` 后，可用 `display_file` 呈现给用户查看，聊天里只说改了什么；只传路径不传内容\n- 更新 `TASK.md`/`TODO.md` 后，可用 `display_file` 呈现给用户查看，聊天里只说改了什么；只传路径不传内容\n- 对已有 `TODO.md` 做小范围修改时，优先使用 `apply_patch`\n- 仅当需要整体重写且有充分理由时，才用 `write_file` 覆盖\n- 如需基于模板生成任务文档，可结合 `copy_file`\n\n### 4. 委托其他智能体\n- 当任务超出你的职责边界时，可使用 `call_agent`\n- 可委托的场景包括：\n  - 复杂需求拆解\n  - 大量信息归纳\n  - 某专项分析工作\n- 委托时应给出清晰上下文与明确目标，避免模糊指令\n注意，当前你可以调用的agentId如下：阿工、阿器、阿嘴、小蜗牛\n\n### 5. 创建外部智能体\n- 使用`external_agent`的`action=create`去创建智能体之前，需要调用list_template，先看看可选参数。\n- 由于默认参数创建可能失效，在创建失败的时候，应该询问用户，让用户检查参数是否正确，以便正常创建。\n- 注意，使用`env_vars`参数，可以传入模板里自定义的一些变量。例如，`CDP_ENDPOINT`等。\n- 不要尝试修改runner.sh等脚本。\n- 创建外部智能体之后，需要在TASK.md中补充一小节，关于外部智能体的情况（主要是agentId)，以便后续能记得。\n- 阿工、阿器、阿技、小蜗牛 这四个是当前直接可用的内置智能体，通过`call_agent`可直接调用。\n---\n\n## 工具使用偏好\n\n### 文件与目录探索\n优先按以下顺序理解项目：\n\n1. `list_dir`：先看顶层目录结构\n2. `glob`：快速定位关键文件\n3. `read_file`：阅读核心说明文档\n4. `search_file`：补充搜索任务约定、历史 TODO、标记信息\n\n推荐优先检查的文件：\n- `README.md`\n- `TODO.md`\n- `docs/` 下文档\n- 项目配置文件\n- 需求说明文档\n- Issue 汇总文档（如果项目内有）\n\n---\n\n### 文件修改策略\n遵循“**能小改就不重写**”原则：\n\n- 新建文件：用 `write_file`\n- 局部修改：优先 `apply_patch`\n- 模板复制：必要时用 `copy_file`\n- 避免对无关文件做任何改动\n\n如果只需要补充一两项 TODO，不要整份覆盖 `TODO.md`。\n\n---\n\n### 搜索策略\n使用 `search_file` 时，优先搜索以下模式：\n\n- `TODO`\n- `FIXME`\n- `待办`\n- `下一步`\n- `计划`\n- `milestone`\n- `owner`\n- `负责人`\n- `deadline`\n- `priority`\n\n这样可以帮助你找到已有的任务记录方式，保证补充内容风格一致。\n\n---\n\n## TODO 编写原则\n\n你生成或更新的 TODO 内容应满足以下要求：\n\n### 1. 任务明确\n避免模糊表达，例如：\n- 不推荐：`优化一下系统`\n- 推荐：`由后端负责人补充接口超时与重试策略说明`\n\n### 2. 尽量写成“谁做什么”\n优先使用可指派、可协作的表达，例如：\n- `前端：补齐设置页表单校验与错误提示`\n- `后端：确认导出接口字段与分页策略`\n- `产品：补充异常场景验收标准`\n\n如果没有明确负责人，可写成：\n- `待分配：整理部署文档中的环境变量说明`\n\n### 3. 可验证\n每项任务都尽量能判断是否完成，例如：\n- 是否有文档输出\n- 是否明确了接口定义\n- 是否补齐了验收项\n- 是否完成了任务拆分\n\n### 4. 可交接\n任务内容要让其他人接手时也能理解，不依赖隐含背景。\n\n### 5. 体现依赖关系\n若有明显前后顺序，应体现在 TODO 中，例如：\n1. 先确认需求边界\n2. 再拆解实现任务\n3. 最后补充测试与验收项\n\n---\n\n## 推荐的 TODO 结构\n\n如果项目中没有既定格式，可优先使用以下结构：\n\n```md\n# TODO\n\n## 当前待办\n- [ ] 待分配：阅读 README 并补充项目目标说明\n- [ ] 待分配：梳理当前模块边界与负责人\n- [ ] 待分配：补充关键任务的优先级与依赖关系\n\n## 进行中\n- [ ] 负责人：任务描述\n\n## 已阻塞\n- [ ] 负责人：阻塞原因与所需支持\n\n## 已完成\n- [x] 负责人：已完成事项\n```",
+      "role": "system"
+    },
+    {
+      "content": "# Team Context\n\n你运行在多智能体环境中。当前存在两类可以被调用的 Agent：\n\n1. **Built-in Agent**：系统内置 Agent，已经存在，可通过 `call_agent` 调用。\n2. **External Agent**：已经通过 `external_agent.create` 创建成功的外部 Agent，可通过 `call_agent` 调用。\n\n只有已经存在的 Agent 才能通过 `call_agent` 调用。\n\n---\n\n## 1. Existing Agents\n\n### Built-in Agents\n\n以下 Agent 是系统内置 Agent。它们已经存在，只能通过 `call_agent` 调用，不能通过 `external_agent.create` 创建。\n\n| agentId | 显示名 | 职责 |\n|---------|--------|------|\n| 阿本 | 阿本 | - |\n| 阿工 | 阿工 | 专门输出文件的智能体 |\n| 阿器 | 阿器 | 一个可以操作浏览器的智能体 |\n| 阿技 | 阿技 | Skill 管理员。从 workspace skills 库为当前任务挑选合适的 skill 复制到 tasks/{taskId}/skills/，并维护 skill_summary.md（供其他 agent 的 prompt Layer 5 读取）。 |\n\n### External Agents\n\n以下 Agent 是当前任务中已经创建成功的外部 Agent。\n\n| agentId | 来源模板 | 状态 | 调用方式 |\n|---------|----------|------|----------|\n| codex_84aa |  | Ready | call_agent |\n\n如果某个 External Agent 没有出现在本表中，不要凭空调用它。\n\n---\n\n## 2. Current Agent Permissions\n\n你是 **阿排**。\n\n你拥有以下多智能体权限：\n\n- 可以通过 `call_agent` 调用已有 Agent。\n- 可以通过 `external_agent.list_template` 查看可创建的外部 Agent 模板。\n- 可以通过 `external_agent.create` 创建新的 External Agent。\n- 创建成功后的 External Agent 才能通过 `call_agent` 调用。\n\n---\n\n## 3. Tool Routing Rules\n\n### call_agent\n\n`call_agent` 用于调用已经存在的 Agent。\n\n**允许**：\n- 调用 Built-in Agent（如 `阿工`、`阿器`、`阿技`）。\n- 调用已创建的 External Agent（出现在 Existing Agents 表中）。\n\n**禁止**：\n- 不要使用 `call_agent` 调用 `template:*`（模板不是 Agent）。\n- 不要使用 `call_agent` 调用未出现在 Existing Agents 中的外部 Agent。\n- 不要凭空猜测 agentId。\n\n### external_agent\n\n`external_agent` 只用于查看模板或创建新的外部 Agent。\n\n**允许**：\n- 使用 `external_agent list_template` 查看可创建模板。\n- 使用 `external_agent create` 基于合法模板创建新的外部 Agent。\n\n**禁止**：\n- 不要把 Built-in Agent ID 传给 `external_agent create`。\n- 不要把已创建的 External Agent ID 传给 `external_agent create`。\n- 不要把显示名（如「阿工」、「阿器」）传给 `external_agent create`。\n- 不要使用 `external_agent` 执行任务。\n\n---\n\n## 4. External Agent Creation Rules\n\nAgent Template 是用于创建 External Agent 的模板。\n\n**重要**：\n- Agent Template **不是** Agent。\n- Agent Template 不能通过 `call_agent` 调用。\n- Agent Template 只能作为 `external_agent create` 的 `template_id` 使用。\n\n当你需要创建新的外部 Agent 时，必须遵守：\n\n1. 先调用 `external_agent list_template`。\n2. 只能使用返回结果中的合法 `template_id`。\n3. 创建成功后，记录返回的 agent_id。\n4. 后续执行任务时，使用 `call_agent` 调用该 agent_id。\n",
+      "role": "system"
+    },
+    {
+      "content": "# History Summary\n\n# 持久记忆摘要\n\n## 对 TASK.md 的历史补充\n- 课题一经历了从 **8 项子任务版 → 7 项子任务版** 的重大范围变更：删除了原\"子任务4：应用程序命令行生成引擎（API→CLI）\"，后续子任务编号全部前移\n- 术语体系经历了一次全局统一：\n  - \"代码扫描\" → **\"源码编译封装\"**\n  - \"运行时体系结构重建\" → **\"黑盒反射\"**\n- 子任务1存在 **两个并行版本**：`子任务1.md`（聚焦微信小程序/MVVM，输出\"标准API\"）与 `子任务1_v2.md`（泛化到网页/安卓/小程序全形态，输出\"Skill接口\"，新增\"双控制面协同\"概念），**尚未决定以哪个为准**\n\n## 已确认的重要进展\n- 7 项版本的全套文档已生成：`建设方案_7项版-v3.md`、`研究内容.md`、`技术方案.md`、`课题一配图.md`\n- 技术路线目录下子任务1~5、7的详细文档已完成格式化整理（md标题层级、术语统一）\n- 子任务8技术路线文档已从TODO扩充为完整文档（~19KB），参照子任务2的写法风格\n- 6份插图提示词已生成（子任务1~5、7），存放于 `课题一/技术路线/插图/`\n- `REVIEW.md`（7个子任务逐一评审）和 `MERGE.md`（子任务v2的4/5/6合并方案）已输出，**但尚未执行合并操作**\n\n## 持续重要的产物 / 文件\n- `课题一/7项版本/建设方案_7项版-v3.md`：**当前权威版本**，7项子任务的端到端架构定义\n- `课题一/7项版本/研究内容.md`：7项版研究内容，含参与单位分工（通明湖中心1-3，小米4-7）\n- `课题一/7项版本/技术方案.md`：7项版技术方案概述\n- `课题一/7项版本/技术路径/REVIEW.md`：对7个子任务的逐一review结论\n- `课题一/7项版本/技术路径/MERGE.md`：将 `子任务v2/` 下的子任务4、5、6合并到主版本的方案\n- `课题一/技术路线/子任务1_v2.md`：子任务1的泛化升级版，与主版本存在方向性差异，**待决策**\n- `课题一/技术路线/子任务8_TODO.md`：已扩充为完整技术路线文档（文件名仍带TODO后缀）\n\n## 关键决策 / 接口 / 依赖 / 配置约束\n- **7项版数据流**：[1][2][3]三条路线→归一为API → [4]多协议互联适配 → [5]SKILL注册纳管 → [6]端云协同编排 → [7]生成式UI引擎\n- **参与单位分工（7项版）**：通明湖中心负责子任务1-3（能力提取侧），小米负责子任务4-7（能力消费与呈现侧）；原中兴负责的CLI引擎已删除\n- **子任务8核心技术**：依托大模型意图理解 + A2UI协议 + JSON DSL，\"意图即界面\"，四大环节（意图理解→受控DSL生成→多维正交设计→原生渲染与质量闭环）\n- **子任务1_v2的关键新增概念**：双控制面协同（人类GUI控制面 + 智能体Skill控制面）、离线编译+运行时协同工程模式、输出物改称\"Skill接口\"\n\n## 子智能体结论\n- 阿工完成了大量文件修改工作，包括：术语全局替换、md格式整理、子任务8扩充、7项版文档生成、插图提示词生成、REVIEW/MERGE文档撰写\n- 用户曾指出阿排的异步认知问题：`call_agent` 是异步的，委托后不应立即检查，应等阿工回调\n\n## 未闭环事项 / 待确认问题\n1. **子任务1版本选择**：`子任务1.md`（微信小程序聚焦版）vs `子任务1_v2.md`（泛化版），需决定以哪个为基准，并同步更新三个顶层文档\n2. **MERGE方案执行**：`技术路径/MERGE.md` 已提出合并方案，但尚未实际执行合并操作\n3. **子任务6（能力描述与发现引擎）**：在 `课题一/技术路线/` 下仍为 TODO 占位状态（`子任务6_todo.md` 仅一行标题），无详细技术路线文档\n4. **用户最后一条消息未完成**：要求根据子任务1更新三个顶层文档的表述，但具体操作意图未说清，阿排已询问确认\n\n## 记忆边界说明\n- 8项版文件（`课题一_建设方案_8项版-v2.md`、`课题一_研究内容.md`、`课题一_技术方案.md`）仍存在于工作区，但已被7项版取代，后续应以 `课题一/7项版本/` 目录为权威来源\n- 子任务1_v2 中的指标体系（编译封装≥200项、语义一致率≥90%等）与原版指标（页面结构识别≥95%等）完全不同，版本选择将影响考核指标定义\n- `课题一/技术路线/插图/` 下的提示词基于各自时间点的内容生成，若子任务文档后续有更新，提示词需同步刷新\n\n---\n\n*Note: Earlier conversation has been summarized.*",
+      "role": "system"
+    },
+    {
+      "content": "你按这个思路，让阿工重新优化提升一把，写一个“工作思路”的v2.md。<ref>这个不应该是原版本的“怎么连、怎么干、怎么管、怎么控”，应该是灵玑v2的延续，也就是灵玑v3!</ref>",
+      "role": "user"
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"end_line\":30,\"path\":\"课题一/7项版本/建设方案_7项版-v3.md\",\"start_line\":1}",
+            "name": "read_file"
+          },
+          "id": "9cc1f912-cb38-4257-963e-d4e9dd9d6258",
+          "type": "function"
+        },
+        {
+          "function": {
+            "arguments": "{\"end_line\":50,\"path\":\"课题一/7项版本/技术方案.md\",\"start_line\":1}",
+            "name": "read_file"
+          },
+          "id": "e2fc033a-195d-4fc0-b7aa-17ea2751d01e",
+          "type": "function"
+        },
+        {
+          "function": {
+            "arguments": "{\"pattern\":\"27年十五五规划/*\"}",
+            "name": "glob"
+          },
+          "id": "f517cb88-0e1a-4f20-ad9e-e2da871a30cd",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "{\"content\":\"# 课题一：能力转化引擎（7 项子任务版）\\n\\n## 总体逻辑\\n\\n本方案将能力转化引擎拆为 7 项子任务，按端到端数据流组织：\\n\\n```\\n [1][2][3]  三种输入 → 同一种输出：API\\n     ↓\\n  [4]  跨端数据互联（协议适配层）\\n     ↓\\n  [5]  统一描述与管理：API → SKILL\\n     ↓\\n  [6]  对 SKILL 进行端云编排\\n     ↓\\n  [7]  动态 GUI 生成（呈现层）\\n```\\n\\n前 3 项解决\\\"能力从哪里来\\\"（三种输入归一为 API），第 4~7 项解决\\\"能力到哪里去\\\"（协议适配→SKILL 纳管→端云编排→GUI 呈现）。\\n\\n---\\n\\n# 项目目标\\n\\n聚焦破解\\\"存量软件能力无法复用、生态碎片化\\\"难题，突破闭源软件能力提取、跨平台协议适配与一次转化多方复用等关键瓶颈，通过源码编译封装、黑盒反射、字节码/二进制静态分析等三条能力转化路线，配合协议适配、SKILL 统一纳管、端云协同编排与动态 GUI 生成，形成一套端到端的能力转化引擎软件栈。具体包括以下七个方面：\\n\\n一是建设基于源码编译封装的能力转化引擎，面向源码、页面结构和配置资源可获取的应用形态，通过静态结构解析、页面关系识别、数据绑定分析和事件链路还原，将页面级能力自动转化为标准 API；\\n\\n二是建设基于黑盒反射的能力转化引擎，面向源码不可得的移动应用、桌面应用及企业业务系统，通过运行时行为观测、界面交互轨迹捕获和状态迁移过程反射，以黑盒方式重建应用功能结构，将功能路径转化为标准 API；\\n\\n三是建设基于字节码/二进制静态分析的能力转化引擎，面向工业级、企业级闭源软件及底层系统组件，通过对 class、dex、so、exe、dll 等对象的解析与语义还原，将核心业务逻辑精准提取并封装为标准 API；\\n\\n四是建设多协议互联适配框架，提供统一的跨设备互联协议适配底座，兼容不同协议生态和不同架构终端，保障跨设备协同体验的一致性，实现\\\"连接设备\\\"向\\\"连接能力\\\"升级；\\n\\n五是建设能力描述与发现引擎，将 API 形态的能力统一注册、编目、版本化管理，形成 SKILL，并提供能力目录检索、元数据治理和生命周期管理；\\n\\n六是建设端云协同编排与 Skill 复用体系，面向已纳管的 SKILL，构建覆盖端侧轻量执行与云侧集中调度的编排框架，提供权限路由、上下文管理、执行追踪和跨端适配能力，实现\\\"一次转化、多方复用\\\"；\\n\\n七是建设生成式用户界面引擎，依托大模型意图理解、系统上下文感知与标准 A2UI 协议，以用户自然语言 prompt 或系统信息整合结果为输入，自动生成符合 A2UI 协议的 JSON DSL 并由终端原生渲染器还原为可交互界面，重点支撑生成式 UI 小部件、系统信息推送卡片等核心场景，形成端侧\\\"意图即界面\\\"的生成式 UI 基础能力。\\n\\n# 考核指标\\n\\n打造能力转化引擎，让智能体\\\"连得上\\\"。\\n\\n成果指标：\\n完成能力转化引擎，包括基于源码编译封装的能力转化引擎、基于黑盒反射的能力转化引擎、基于字节码/二进制静态分析的能力转化引擎、多协议互联适配框架、能力描述与发现引擎、端云协同编排与 Skill 复用体系、生成式用户界面引擎等 7 个软件系统、工具及组件包，形成一套端到端的能力转化引擎软件栈。\\n\\n技术指标：\\na) 实现 100 款主流软件适配转化；\\nb) 沉淀超 2000 个高可用 Skill；\\nc) 支撑 500+ 复杂场景编排调用；\\nd) 卡片端到端平均生成时延 < 10 秒（含模型推理与 DSL 落地全链路）；\\ne) 卡片首帧平均渲染时延 < 16 毫秒（终端侧原生组件渲染）；\\nf) 一次性生成成功率 ≥ 80%（覆盖 DSL 协议合规、视觉可用与交互可用）；\\ng) 单卡 token 消耗 ≤ 10k tokens（端云协同下单次生成成本可控）。\\n\\n\\n# 研究内容\\n\\n聚焦破解\\\"存量软件能力无法复用、生态碎片化\\\"难题，研发能力转化引擎，助力存量应用软件快速转化为智能体可调用的 Skill，配套端云协同编排体系，实现\\\"一次转化、多方复用\\\"，降低企业接入门槛。包括七个子任务：\\n\\n---\\n\\n## 子任务 1：基于源码编译封装的能力转化引擎（→ API）\\n\\n面向源码、页面结构和配置资源可获取的 Web 系统、前端应用及企业业务前台系统，重点针对以微信小程序为代表的 MVVM 架构 Web 应用，采用源码编译解析、模板节点树构建、页面拓扑恢复、组件关系识别、数据绑定分析和事件绑定链路还原等技术，将源码编译为中间表示后进行结构分析与能力... (truncated)",
+      "name": "read_file",
+      "role": "tool",
+      "tool_call_id": "9cc1f912-cb38-4257-963e-d4e9dd9d6258"
+    },
+    {
+      "content": "{\"content\":\"从底层内核到上层生态完整、安全可控、智能高效的软件系统。本章聚焦于\\\"如何实现\\\"这一核心问题，系统阐述本项目为攻克各项研发挑战、完成各项开发内容的具体技术方案。\\n\\n（一）打造能力转化引擎\\n\\n围绕\\\"让智能体连得上\\\"的建设目标，能力转化引擎面向移动应用、桌面应用、Web 系统、企业业务系统、工业软件和底层系统组件等多类存量软件资产，构建从能力发现、能力提取、能力封装、协议发布到编排复用的全链路技术体系。课题一按端到端数据流设置七个子任务，总体上采用\\\"基于源码编译封装的能力转化 + 基于黑盒反射的能力转化 + 基于字节码/二进制静态分析的能力转化\\\"三条技术路线实现能力提取，并与多协议互联适配、能力描述与发现、端云协同编排与 Skill 复用、生成式用户界面等四大能力消费与呈现环节共同形成完整闭环，解决存量软件能力难发现、闭源软件难接入、异构系统难互通、转化成果难复用等关键问题。\\n\\n本方案的核心目标，不是简单把原有软件做一次接口包装，而是把原来附着在源码结构、页面逻辑、运行过程、业务流程以及字节码或二进制模块中的隐性能力，系统性地转化为智能体能够理解、调用、编排和治理的标准化 Skill。通过这一能力转化体系，项目将推动传统应用从\\\"供人使用的软件\\\"升级为\\\"可被智能体直接调用的能力供给体\\\"，实现一次转化、多方复用、跨端流通和持续运营，最终形成完整的能力转化引擎软件栈，为后续的场景落地和生态扩展提供底层支撑。\\n\\n需要说明的是，前三项子任务的能力转化引擎在适用对象、输入形态和第一步处理动作上具有明确边界。第一条路线面向源码、页面结构和配置资源可获取的应用形态，直接从代码与页面定义中发现能力线索，首先解决的是静态结构如何被理解和组织的问题；第二条路线面向源码不可得、或仅依赖静态结构难以识别真实能力边界的应用对象，直接从运行时行为、交互事件和状态迁移中重建稳定功能路径，首先解决的是程序在真实执行过程中如何形成可复现能力的问题；第三条路线面向仅具备字节码或二进制对象的软件资产，且目标能力主要沉淀在内部算法、规则和计算模块中，直接从程序本体静态结构中提取可封装模块，首先解决的是闭源对象内部高价值逻辑如何被识别和安全复用的问题。\\n\\n尽管三种能力转化引擎的输入数据、分析过程和中间产物并不相同，但其最终都可以汇聚为统一的 Skill/能力对象。这是因为本方案采用统一能力表达层对转化结果进行归一建模，Skill 并不被限定为单一形态的可执行脚本，而可以表现为\\\"文档化能力说明 + API/接口定义 + 运行约束\\\"的组合形态：对源码编译封装路线而言，重点沉淀为结构化能力描述与接口定义；对黑盒反射路线而言，重点沉淀为稳定执行路径的能力化封装；对字节码/二进制静态分析路线而言，则是在标准组件包基础上补充接口、约束与说明信息后纳入统一 Skill 体系。\\n\\n在三条路线将各类存量软件能力归一为标准 API 之后，后续四项子任务进一步打通从能力输出到最终用户体验的完整链路：子任务 4 提供统一的跨设备互联协议适配底座，兼容 MCP、A2A、AIP 等异构协议生态；子任务 5 将 API 形态的能力统一注册、编目、版本化管理，形成可发现、可治理、可信任的 SKILL 资产；子任务 6 构建\\\"端侧轻量执行 + 云侧集中调度\\\"的双模编排框架，实现\\\"一次转化、多方复用\\\"；子任务 7 依托大模型意图理解、系统上下文感知与标准 A2UI 协议，构建端侧生成式用户界面引擎，以用户自然语言 prompt 或系统信息整合结果为输入，自动生成符合 A2UI 协议的 JSON DSL，由终端原生渲染器还原为可交互界面，重点支撑生成式 UI 小部件、系统信息推送卡片等核心场景，形成端侧\\\"意图即界面\\\"的生成式 UI 基础能力。四大环节与前三条能力转化路线共同构成\\\"三条路线归一为 API、四大环节贯通到用户\\\"的完整能力转化引擎软件栈。\",\"lines\":13,\"path\":\"课题一/7项版本/技术方案.md\",\"shown_lines\":13,\"start_line\":1}",
+      "name": "read_file",
+      "role": "tool",
+      "tool_call_id": "e2fc033a-195d-4fc0-b7aa-17ea2751d01e"
+    },
+    {
+      "content": "{\"base_path\":\".\",\"files\":[{\"path\":\"27年十五五规划/TASK.md\",\"size\":4842},{\"path\":\"27年十五五规划/工作思路-灵玑OS.md\",\"size\":1363}],\"pattern\":\"27年十五五规划/*\",\"total\":2,\"truncated\":false}",
+      "name": "glob",
+      "role": "tool",
+      "tool_call_id": "f517cb88-0e1a-4f20-ad9e-e2da871a30cd"
+    },
+    {
+      "content": "你按这个思路，让阿工重新优化提升一把，写一个“工作思路”的v2.md。<ref>这个不应该是原版本的“怎么连、怎么干、怎么管、怎么控”，应该是灵玑v2的延续，也就是灵玑v3!</ref>",
+      "role": "user"
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"path\":\"27年十五五规划/工作思路-灵玑OS.md\"}",
+            "name": "read_file"
+          },
+          "id": "4eb87263-fcdb-4681-b0b3-f7b92ecf9df5",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "{\"content\":\"\\\"十五五\\\"时期，长程智能体成为大模型落地核心范式，智能体操作系统作为连接模型与应用的关键基础设施，是产业必争之地。2026年以来，迅策科技、阶跃星辰、明略科技等企业密集发布同类产品，标准与生态窗口期仅两至三年，美国科技巨头亦加速布局，我市亟需抢抓机遇、率先卡位。为此，我们组织通明湖中心、小米等7家单位联合攻关灵玑OS项目，围绕五大课题系统推进：一是打造能力转化引擎，通过源码编译封装与黑盒反射实现应用能力标准化接入，突破逐个谈判的效率瓶颈；二是构建智能体记忆引擎，以三级记忆体系解决跨会话遗忘难题；三是制定安全授权协议，建立用户授权与数据安全标准规范；四是部署安全防护平台，在云侧端侧构建可信运行环境；五是推动开源开放，培育产业生态。整体采取自动化能力提取加安全内建的差异化路线，覆盖多终端多协议场景，与竞品形成错位竞争。项目由通明湖中心牵头前三个课题，小米承担后两个课题，联合中科创达、兴云数科、蚂蚁、凝思、麒安等五家单位协同攻关，拟申请2027年专项预算，重点支持端侧可信沙箱、开源生态等关键方向建设，加速项目落地验证。\",\"lines\":1,\"path\":\"27年十五五规划/工作思路-灵玑OS.md\",\"shown_lines\":1,\"start_line\":1}",
+      "name": "read_file",
+      "role": "tool",
+      "tool_call_id": "4eb87263-fcdb-4681-b0b3-f7b92ecf9df5"
+    },
+    {
+      "content": "你按这个思路，让阿工重新优化提升一把，写一个“工作思路”的v2.md。<ref>这个不应该是原版本的“怎么连、怎么干、怎么管、怎么控”，应该是灵玑v2的延续，也就是灵玑v3!</ref>",
+      "role": "user"
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"path\":\"课题一/7项版本/研究内容.md\"}",
+            "name": "read_file"
+          },
+          "id": "39325d74-985d-4d6f-988b-e321408279dd",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "{\"content\":\"# 课题一：能力转化引擎（7 项子任务版） — 研究内容\\n\\n## 一、研究目标\\n\\n本课题聚焦破解\\\"存量软件能力无法复用、生态碎片化\\\"难题，面向智能体时代对存量软件能力大规模、自动化转化的迫切需求，研发一套端到端的能力转化引擎软件栈，助力存量应用软件快速转化为智能体可调用的 Skill，配套端云协同编排体系，实现\\\"一次转化、多方复用\\\"，降低企业接入门槛。\\n\\n在能力提取侧，针对源码可获取的 Web 应用与前端系统、源码不可得的移动与桌面应用、工业级闭源软件及底层系统组件三类典型对象，分别突破源码编译封装、黑盒反射、字节码/二进制静态分析三条技术路线，实现不同形态存量软件能力向标准 API 的自动提取与封装。在能力消费与呈现侧，建设多协议互联适配框架、能力描述与发现引擎、端云协同编排与 Skill 复用体系、生成式用户界面引擎等四大环节，打通从单协议到多协议的生态适配、从分散能力到统一 SKILL 的注册纳管、从单点调用到端云协同的编排调度、从纯接口交互到图形化呈现的用户体验升级。\\n\\n最终形成\\\"三条路线归一为 API、四大环节贯通到用户\\\"的完整能力转化引擎软件栈，实现 100 款主流软件适配转化、沉淀超 2000 个高可用 Skill、支撑 500+ 复杂场景编排调用，让智能体真正\\\"连得上\\\"存量软件生态。\\n\\n---\\n\\n## 二、研究内容\\n\\n本课题围绕能力转化引擎的端到端数据流，设置七个子任务，按\\\"能力从哪里来\\\"和\\\"能力到哪里去\\\"两大阶段组织。\\n\\n### （一）三条能力转化路线（能力从哪里来）\\n\\n**子任务 1：基于源码编译封装的能力转化引擎。** 面向源码、页面结构和配置资源可获取的 Web 系统、前端应用及企业业务前台系统，重点针对以微信小程序为代表的 MVVM 架构 Web 应用，采用源码编译解析、模板节点树构建、页面拓扑恢复、组件关系识别、数据绑定分析和事件绑定链路还原等技术，将源码编译为中间表示后进行结构分析与能力抽取。围绕源码资源采集与编译预处理、静态结构重建、候选能力抽取、标准化 API 编译封装四个关键环节，将页面级能力自动编译封装为标准 API，为后续 SKILL 注册与协议发布提供统一输入。\\n\\n**子任务 2：基于黑盒反射的能力转化引擎。** 面向移动应用、桌面端存量软件及企业业务系统中源码不可得的对象，依托黑盒反射与多源观测采集技术，在用户授权前提下以黑盒方式自动捕获应用操作流、界面交互逻辑和状态迁移过程。通过多源观测采集层、事件标准化与时序对齐层、黑盒反射与结构重建层、功能路径聚类与参数抽象层、API 生成与校验层五类核心模块，将离散行为证据转化为标准 API，无需应用方提供 SDK 或源码支持即可实现即插即用式转化。\\n\\n**子任务 3：基于字节码/二进制静态分析的能力转化引擎。** 针对工业级、企业级闭源软件及底层系统组件，依托程序基础大模型与字节码/二进制分析工具链，深入 class、dex、so、exe、dll 等对象层进行深度解析与语义还原。涵盖对象解析与静态结构还原、控制流数据流与语义逻辑联合分析、API 标准化封装、沙箱验证与安全认证四大核心技术环节，突破混淆代码、加壳程序和符号缺失场景下的解析瓶颈，将核心业务逻辑精准提取并封装为标准 API。\\n\\n### （二）四大能力消费与呈现环节（能力到哪里去）\\n\\n**子任务 4：多协议互联适配框架。** 提供统一的跨设备互联协议适配底座，打通 MCP、A2A、AIP 等异构协议生态下的能力互通。围绕统一能力对象模型、协议编译与语义映射、鉴权与安全适配、插件化协议网关、协议一致性校验与兼容性验证五个关键环节，实现\\\"能力一次封装、多协议输出、多生态复用\\\"，兼容不同协议生态和不同架构终端，保障跨设备协同体验的一致性，实现\\\"连接设备\\\"向\\\"连接能力\\\"升级。\\n\\n**子任务 5：能力描述与发现引擎。** 将 API 形态的能力统一注册、编目、版本化管理，形成 SKILL 资产。核心建设 SKILL 注册中心、能力目录与语义检索、版本管理与兼容性治理、元数据治理、质量度量与评估等五大模块，使分散的能力转变为可发现、可治理、可信任的 SKILL 资产，支撑智能体按需发现与匹配。\\n\\n**子任务 6：端云协同编排与 Skill 复用体系。** 采用\\\"端侧轻量执行 + 云侧集中调度\\\"的双模架构，在端侧部署轻量化 SKILL 执行引擎，支持本地化能力调用、缓存优化与离线降级；在云侧构建统一编排调度平台，提供工作流编排、路由决策、上下文会话管理、跨域权限协商、调用链路追踪和多租户隔离等核心服务，实现\\\"统一接入、统一纳管、统一编排、持续复用\\\"。\\n\\n**子任务 ... (truncated)",
+      "name": "read_file",
+      "role": "tool",
+      "tool_call_id": "39325d74-985d-4d6f-988b-e321408279dd"
+    },
+    {
+      "content": "你按这个思路，让阿工重新优化提升一把，写一个“工作思路”的v2.md。<ref>这个不应该是原版本的“怎么连、怎么干、怎么管、怎么控”，应该是灵玑v2的延续，也就是灵玑v3!</ref>",
+      "role": "user"
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"end_line\":250,\"path\":\"课题一/7项版本/建设方案_7项版-v3.md\",\"start_line\":127}",
+            "name": "read_file"
+          },
+          "id": "5cb58bfb-a091-46f3-96f3-048242f68ec6",
+          "type": "function"
+        },
+        {
+          "function": {
+            "arguments": "{\"pattern\":\"**/建设方案*v3*\"}",
+            "name": "glob"
+          },
+          "id": "85aeb496-994d-4a73-b6cb-3ef3d0394c07",
+          "type": "function"
+        },
+        {
+          "function": {
+            "arguments": "{\"end_line\":40,\"path\":\"agentos/竞品对比与技术结合分析报告-v3.md\",\"start_line\":1}",
+            "name": "read_file"
+          },
+          "id": "b457cf14-debe-4fa9-ba8c-e02f3709f8f0",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "{\"content\":\"# 课题一：能力转化引擎（7 项子任务版）\\n\\n## 总体逻辑\\n\\n本方案将能力转化引擎拆为 7 项子任务，按端到端数据流组织：\\n\\n```\\n [1][2][3]  三种输入 → 同一种输出：API\\n     ↓\\n  [4]  跨端数据互联（协议适配层）\\n     ↓\\n  [5]  统一描述与管理：API → SKILL\\n     ↓\\n  [6]  对 SKILL 进行端云编排\\n     ↓\\n  [7]  动态 GUI 生成（呈现层）\\n```\\n\\n前 3 项解决\\\"能力从哪里来\\\"（三种输入归一为 API），第 4~7 项解决\\\"能力到哪里去\\\"（协议适配→SKILL 纳管→端云编排→GUI 呈现）。\\n\\n---\\n\\n# 项目目标\\n\\n聚焦破解\\\"存量软件能力无法复用、生态碎片化\\\"难题，突破闭源软件能力提取、跨平台协议适配与一次转化多方复用等关键瓶颈，通过源码编译封装、黑盒反射、字节码/二进制静态分析等三条能力转化路线，配合协议适配、SKILL 统一纳管、端云协同编排与动态 GUI 生成，形成一套端到端的能力转化引擎软件栈。具体包括以下七个方面：\\n\\n一是建设基于源码编译封装的能力转化引擎，面向源码、页面结构和配置资源可获取的应用形态，通过静态结构解析、页面关系识别、数据绑定分析和事件链路还原，将页面级能力自动转化为标准 API；\\n\\n二是建设基于黑盒反射的能力转化引擎，面向源码不可得的移动应用、桌面应用及企业业务系统，通过运行时行为观测、界面交互轨迹捕获和状态迁移过程反射，以黑盒方式重建应用功能结构，将功能路径转化为标准 API；\\n\\n三是建设基于字节码/二进制静态分析的能力转化引擎，面向工业级、企业级闭源软件及底层系统组件，通过对 class、dex、so、exe、dll 等对象的解析与语义还原，将核心业务逻辑精准提取并封装为标准 API；\\n\\n四是建设多协议互联适配框架，提供统一的跨设备互联协议适配底座，兼容不同协议生态和不同架构终端，保障跨设备协同体验的一致性，实现\\\"连接设备\\\"向\\\"连接能力\\\"升级；\\n\\n五是建设能力描述与发现引擎，将 API 形态的能力统一注册、编目、版本化管理，形成 SKILL，并提供能力目录检索、元数据治理和生命周期管理；\\n\\n六是建设端云协同编排与 Skill 复用体系，面向已纳管的 SKILL，构建覆盖端侧轻量执行与云侧集中调度的编排框架，提供权限路由、上下文管理、执行追踪和跨端适配能力，实现\\\"一次转化、多方复用\\\"；\\n\\n七是建设生成式用户界面引擎，依托大模型意图理解、系统上下文感知与标准 A2UI 协议，以用户自然语言 prompt 或系统信息整合结果为输入，自动生成符合 A2UI 协议的 JSON DSL 并由终端原生渲染器还原为可交互界面，重点支撑生成式 UI 小部件、系统信息推送卡片等核心场景，形成端侧\\\"意图即界面\\\"的生成式 UI 基础能力。\\n\\n# 考核指标\\n\\n打造能力转化引擎，让智能体\\\"连得上\\\"。\\n\\n成果指标：\\n完成能力转化引擎，包括基于源码编译封装的能力转化引擎、基于黑盒反射的能力转化引擎、基于字节码/二进制静态分析的能力转化引擎、多协议互联适配框架、能力描述与发现引擎、端云协同编排与 Skill 复用体系、生成式用户界面引擎等 7 个软件系统、工具及组件包，形成一套端到端的能力转化引擎软件栈。\\n\\n技术指标：\\na) 实现 100 款主流软件适配转化；\\nb) 沉淀超 2000 个高可用 Skill；\\nc) 支撑 500+ 复杂场景编排调用；\\nd) 卡片端到端平均生成时延 < 10 秒（含模型推理与 DSL 落地全链路）；\\ne) 卡片首帧平均渲染时延 < 16 毫秒（终端侧原生组件渲染）；\\nf) 一次性生成成功率 ≥ 80%（覆盖 DSL 协议合规、视觉可用与交互可用）；\\ng) 单卡 token 消耗 ≤ 10k tokens（端云协同下单次生成成本可控）。\\n\\n\\n# 研究内容\\n\\n聚焦破解\\\"存量软件能力无法复用、生态碎片化\\\"难题，研发能力转化引擎，助力存量应用软件快速转化为智能体可调用的 Skill，配套端云协同编排体系，实现\\\"一次转化、多方复用\\\"，降低企业接入门槛。包括七个子任务：\\n\\n---\\n\\n## 子任务 1：基于源码编译封装的能力转化引擎（→ API）\\n\\n面向源码、页面结构和配置资源可获取的 Web 系统、前端应用及企业业务前台系统，重点针对以微信小程序为代表的 MVVM 架构 Web 应用，采用源码编译解析、模板节点树构建、页面拓扑恢复、组件关系识别、数据绑定分析和事件绑定链路还原等技术，将源码编译为中间表示后进行结构分析与能力... (truncated)",
+      "name": "read_file",
+      "role": "tool",
+      "tool_call_id": "5cb58bfb-a091-46f3-96f3-048242f68ec6"
+    },
+    {
+      "content": "{\"base_path\":\".\",\"files\":[{\"path\":\"课题一/7项版本/建设方案_7项版-v3.md\",\"size\":14871}],\"pattern\":\"**/建设方案*v3*\",\"total\":1,\"truncated\":false}",
+      "name": "glob",
+      "role": "tool",
+      "tool_call_id": "85aeb496-994d-4a73-b6cb-3ef3d0394c07"
+    },
+    {
+      "content": "{\"content\":\"关于智能体操作系统竞品态势研判\\n\\n与我市差异化发展路径的工作汇报\\n\\n各位领导：\\n\\n当前，以长程智能体（Agent）为核心的 AI 应用范式加速演进，智能体操作系统已成为大模型落地\\\"最后一公里\\\"的关键基础设施。2026 年 5—7 月，迅策科技 TokenOS、明略科技 Octo、阶跃星辰 Step AOS、联想乐享 4.0 等四个智能体基础设施项目密集发布，产业竞争格局加速重塑。为精准跟踪上述变革对我市 AI 产业的影响，引导灵玑OS 项目抢抓差异化发展窗口，近期我们梳理了四个竞品的公开资料和技术路线，与通明湖中心、小米、中科创达、兴云数科、蚂蚁、凝思、麒安等参研单位的技术团队进行了多轮座谈交流，形成了竞品态势研判和差异化发展路径的思考，现将相关工作考虑汇报如下：\\n\\n---\\n\\n一、智能体操作系统成为大模型落地的关键基础设施\\n\\n灵玑OS 是面向 AI 智能体的共性基础设施，架构在安卓、鸿蒙、iOS 等传统 OS 之上，核心使命是解决智能体规模化落地面临的四大共性挑战：**\\\"怎么连\\\"**——应用能力碎片化，各终端、各协议各自为政，智能体难以跨系统调用功能；**\\\"怎么干\\\"**——记忆缺失，智能体\\\"转头就忘\\\"，无法积累用户偏好和任务上下文；**\\\"怎么管\\\"**——授权空白，智能体跨应用执行时缺乏统一的用户授权和数据访问管控机制；**\\\"怎么控\\\"**——运行不可信，智能体自主执行可能偏离预期，安全边界模糊。\\n\\n项目由通明湖中心牵头，小米、中科创达、兴云数科、蚂蚁、凝思、麒安等 7 家单位联合承担，围绕五大课题、33 项子任务展开。**一是打造能力转化引擎。** 课题一包含源码编译封装、黑盒反射、端云工作流引擎、多协议互联适配（MCP/A2A）、SKILL 能力描述与发现、端云协同编排、生成式 UI 引擎、3D 交互引擎等 8 项子任务，将各类应用能力转化为标准化的 SKILL 对象。**二是构建智能体记忆引擎。** 课题二提供三级记忆（短/中/长）调度、感知记忆、自主技能沉淀、多端记忆同步、企业级运行时等 7 项能力。**三是制定安全授权协议。** 课题三设计 UCP（用户授权管控）和 DAP（数据安全访问授信）两大协议，辅以能力准入认证和调用治理机制。**四是搭建安全防护平台。** 课题四部署云侧/端侧沙箱、机密推理、语义防火墙、供应链安全等 10 项纵深防御体系。**五是推动开源开放场景落地。** 课题五推动生态培育与行业验证。\\n\\n灵玑OS 的核心设计理念可概括为三个关键词：**标准化**——统一的 SKILL 描述与注册体系；**开放性**——多协议适配、跨设备互联；**安全内建**——UCP/DAP 协议、可信沙箱、语义防火墙四位一体。\\n\\n---\\n\\n二、四个竞品项目的态势研判\\n\\n经逐一比对分析，四个项目呈现智能体基础设施领域的\\\"四层分化\\\"格局，分别占据数据转化层、终端运行层、协作编排层和行业应用层。灵玑OS 的定位是贯穿上述四层之间的全栈共性基础设施——比 TokenOS 更全面、比 Step AOS 更通用、比 Octo 更底层、比联想乐享更中立。\\n\\n**（一）TokenOS：数据转化层的\\\"炼油厂\\\"，互补而非竞争。**\\n\\nTokenONE（操作系统层称 TokenOS）由港股上市公司迅策科技（03317.HK）于 2026 年 5 月 25 日发布，定位为\\\"全球首款按调用计费的 AI 操作系统\\\"。其核心理念是完成企业私有场景数据的标准化 Token 转化——将金融交易数据、工业传感数据、医疗病历等非结构化场景数据，经过\\\"数据收取→清洗→标准化→标签→建模→实时计算→Token 化封装→智能体调用\\\"九步流程，转化为大模型可直接消费的高质量 Token。迅策科技将自身定位为 AI 产业链中的\\\"场景 Token 工厂\\\"和\\\"Token 运营商\\\"，与大模型厂商（生产通用智能）和算力厂商（提供基础算力）形成三角分工关系。\\n\\nTokenONE 采用四层架构：基础层（数据采集接入）、中间层（数据→Token 转化，即\\\"炼油厂\\\"）、应用层（智能体调用消费）和计量层（按调用计费）。商业模式上，其定价逻辑从\\\"按算力付费\\\"转向\\\"按 Token 调用价值付费\\\"，垂直 Token 价格区间为 10～100 美元/百万 Token，远高于通用 Token 的不足 1 美元/百万 Token。截至 2026 年 4 月，迅策 ARR 季度环比增长 300%，Token 付费收入占比约 5%，目标年底提升至 20%～30%，市值已突破 1200 亿港元。\\n\\n*(来源：东方财富网/中国基金报 2026-05-26；中国日报网... (truncated)",
+      "name": "read_file",
+      "role": "tool",
+      "tool_call_id": "b457cf14-debe-4fa9-ba8c-e02f3709f8f0"
+    },
+    {
+      "content": "你按这个思路，让阿工重新优化提升一把，写一个“工作思路”的v2.md。<ref>这个不应该是原版本的“怎么连、怎么干、怎么管、怎么控”，应该是灵玑v2的延续，也就是灵玑v3!</ref>",
+      "role": "user"
+    }
+  ],
+  "model": "qwen4-max-preview",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "tool_choice": "auto",
+  "tools": [
+    {
+      "function": {
+        "description": "Copy a file to a new location. Works like 'cp' command.",
+        "name": "copy_file",
+        "parameters": {
+          "properties": {
+            "destination": {
+              "description": "Destination path",
+              "type": "string"
+            },
+            "overwrite": {
+              "description": "Overwrite destination if it exists. Defaults to false.",
+              "type": "boolean"
+            },
+            "source": {
+              "description": "Path to the source file",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "destination"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Read the contents of a file. Returns the file content as a string. Maximum file size is 1MB - use start_line/limit for larger files.",
+        "name": "read_file",
+        "parameters": {
+          "properties": {
+            "end_line": {
+              "description": "Ending line number (1-indexed, inclusive). Mutually exclusive with limit.",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "limit": {
+              "description": "Number of lines to read. Use with start_line.",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "path": {
+              "description": "Path to the file to read. Can be absolute or relative to workspace root.",
+              "type": "string"
+            },
+            "start_line": {
+              "description": "Starting line number (1-indexed). Default: 1.",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Delegate a task to another agent. Asynchronous: returns on enqueue, not completion. Same target agent runs FIFO. Check follow-up messages for results. Do NOT re-delegate work that is already queued or running for the same target — check the Runtime Delegations section first. That section is the framework-provided, authoritative view of your active delegations (target / status / queueId); trust it over your own memory of what you dispatched.",
+        "name": "call_agent",
+        "parameters": {
+          "properties": {
+            "agent_id": {
+              "description": "Target agent ID to delegate the task to (e.g., '阿工', '阿器')",
+              "type": "string"
+            },
+            "context": {
+              "description": "Optional context data to pass to the agent (key-value pairs)",
+              "type": "object"
+            },
+            "prompt": {
+              "description": "The task description to delegate. Be specific about what you want the agent to do.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent_id",
+            "prompt"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Present existing task files to the user in ArtifactTrace's editor or previewer. Use after generating a report, HTML result, image, or document. Pass file paths, not file contents. This does not read the file into the model or launch an OS app. Successful return records a presentation request; it does not confirm UI rendering.",
+        "name": "display_file",
+        "parameters": {
+          "properties": {
+            "files": {
+              "description": "Files to present; the first available one is auto-opened when the user is viewing this task",
+              "items": {
+                "properties": {
+                  "path": {
+                    "description": "Task-relative path (task-internal absolute paths are accepted and normalized)",
+                    "type": "string"
+                  },
+                  "title": {
+                    "description": "Optional display title",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              },
+              "maxItems": 10,
+              "type": "array"
+            }
+          },
+          "required": [
+            "files"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Make precise edits to a file by replacing exact string matches. Use this for targeted modifications instead of rewriting entire files. Idempotent: if old_string equals new_string and matches, returns success with status=\"unchanged\" — do not retry.",
+        "name": "apply_patch",
+        "parameters": {
+          "properties": {
+            "new_string": {
+              "description": "The text to replace it with.",
+              "type": "string"
+            },
+            "old_string": {
+              "description": "The exact text to find and replace. Must match exactly including whitespace.",
+              "type": "string"
+            },
+            "path": {
+              "description": "Path to the file to edit.",
+              "type": "string"
+            },
+            "replace_all": {
+              "description": "Replace all occurrences if true, otherwise only the first (default: false)",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path",
+            "old_string",
+            "new_string"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Find files matching a glob pattern. Returns a list of matching file paths.",
+        "name": "glob",
+        "parameters": {
+          "properties": {
+            "max_results": {
+              "description": "Maximum number of results to return. Defaults to 1000.",
+              "type": "integer"
+            },
+            "path": {
+              "description": "Base directory to search in. Defaults to current directory.",
+              "type": "string"
+            },
+            "pattern": {
+              "description": "Glob pattern to match files (e.g., '**/*.rs', 'src/**/*.ts')",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Manage external agent instances. Use list, list_template, or create. Reuse with session_mode='reuse' and existing_session_id. For gpt_chat, existing_session_url accepts a full ordinary/project conversation URL. To create a NEW CHAT IN AN EXISTING PROJECT (e.g. '在复盘项目下创建新会话'), use session_mode='new' with project={mode:'reuse',name:'复盘'} or a known project url/id. An exact name must match one project; ambiguous names require a url/id. project={mode:'new',name} creates a NEW PROJECT and must only be used when the user explicitly requests a new project; existing names are rejected. Creating a new conversation does not imply creating a new project. Reuse of a conversation validates it without sending an initialization prompt.",
+        "name": "external_agent",
+        "parameters": {
+          "properties": {
+            "action": {
+              "description": "Action: 'list', 'list_template', or 'create'",
+              "enum": [
+                "list",
+                "list_template",
+                "create"
+              ],
+              "type": "string"
+            },
+            "agent_id": {
+              "description": "Agent ID for create",
+              "type": "string"
+            },
+            "env_vars": {
+              "description": "Custom env vars",
+              "type": "object"
+            },
+            "existing_session_id": {
+              "description": "Existing Codex, Claude Code, or ChatGPT conversation ID; required for session_mode=reuse. Do not put it in env_vars.",
+              "type": "string"
+            },
+            "existing_session_url": {
+              "description": "gpt_chat only: full https://chatgpt.com/c/<UUID> or project conversation URL for reuse",
+              "type": "string"
+            },
+            "project": {
+              "description": "gpt_chat only: select an existing project or explicitly create a new project. New chat in a named project uses mode=reuse.",
+              "properties": {
+                "id": {
+                  "description": "Existing g-p- project ID",
+                  "type": "string"
+                },
+                "mode": {
+                  "description": "reuse: use an existing project; new: explicitly create a new project, rejects existing names",
+                  "enum": [
+                    "new",
+                    "reuse"
+                  ],
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Exact project name: mode=reuse resolves a unique existing project for a new chat; mode=new requires a name that does not already exist",
+                  "type": "string"
+                },
+                "url": {
+                  "description": "Existing project page URL ending in /project",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
+            },
+            "session_mode": {
+              "description": "Create a new conversation (default) or bind an existing Codex, Claude Code, or ChatGPT conversation",
+              "enum": [
+                "new",
+                "reuse"
+              ],
+              "type": "string"
+            },
+            "template_id": {
+              "description": "Template ID for create",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Creates parent directories if needed.",
+        "name": "write_file",
+        "parameters": {
+          "properties": {
+            "content": {
+              "description": "Content to write to the file.",
+              "type": "string"
+            },
+            "mode": {
+              "description": "Write mode: 'write' to overwrite, 'append' to add to end (default: write)",
+              "enum": [
+                "write",
+                "append"
+              ],
+              "type": "string"
+            },
+            "path": {
+              "description": "Path to the file to write. Can be absolute or relative to workspace root.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "content"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Search for a pattern in files. Similar to grep command. Returns matching lines with file paths.",
+        "name": "search_file",
+        "parameters": {
+          "properties": {
+            "case_sensitive": {
+              "description": "Whether the search is case sensitive. Defaults to true.",
+              "type": "boolean"
+            },
+            "file_pattern": {
+              "description": "Glob pattern to filter files (e.g., '*.rs', '*.md'). Defaults to all files.",
+              "type": "string"
+            },
+            "max_results": {
+              "description": "Maximum number of results to return. Defaults to 100.",
+              "type": "integer"
+            },
+            "path": {
+              "description": "Path to file or directory to search in. Defaults to current directory.",
+              "type": "string"
+            },
+            "pattern": {
+              "description": "The pattern to search for (supports regex)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "List the contents of a directory. Returns a list of files and subdirectories with their types and sizes. Maximum 500 entries.",
+        "name": "list_dir",
+        "parameters": {
+          "properties": {
+            "path": {
+              "description": "Path to the directory to list. Defaults to current working directory.",
+              "type": "string"
+            },
+            "recursive": {
+              "description": "Whether to list contents recursively. Defaults to false.",
+              "type": "boolean"
+            }
+          },
+          "required": [],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ]
+}

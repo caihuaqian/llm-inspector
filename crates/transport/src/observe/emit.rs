@@ -62,9 +62,7 @@ pub(crate) fn emit_llm_call(
                     cache_read_in_input: *cache_read_in_input,
                     stop_reason: stop_reason.clone(),
                     parser_errors: *parser_errors,
-                    content_preview: content_preview.clone(),
                     duration_ms: *duration_ms,
-                    conversation_key: conversation_key.clone(),
                     request_json,
                     response_json: resp_json,
                 });

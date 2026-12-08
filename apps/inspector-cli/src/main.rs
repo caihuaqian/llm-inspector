@@ -291,7 +291,7 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("调用 #{call_id} 不存在"))?;
             println!("{}", serde_json::to_string_pretty(&d)?);
             // blob 详情
-            if let Some(r) = &d.request_blob_ref {
+            if let Some(r) = &d.response_blob_ref {
                 if let Some(r) = r.strip_prefix("sha256:") {
                     let blob = base().join("blobs").join(r);
                     if blob.exists() {
