@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState } from 'react'
 import { Alert, Empty, Spin, Button, Table, Tag } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { DownloadOutlined, EyeOutlined } from '@ant-design/icons'
-import { protocolLabel, fmtTokens } from './display'
+import { useTranslation } from 'react-i18next'
+import i18n from './i18n'
+import { UNRECORDED_MODEL_KEY, currentIntlLocale, fmtTokens, modelLabel, protocolLabel } from './display'
 import { UsageCards } from './WorkspaceChrome'
 import { RangeFilterBar, civilCN, defaultRange, fmtRangeDay, type FilterDim, type Gran } from './RangeFilterBar'
 import { fetchStats, fetchModelSummary, fetchSummary } from './api'
@@ -59,7 +61,7 @@ function toBuckets(rows: StatsRow[]): Bucket[] {
       const label = r.bucket.includes(' ')
         ? r.bucket.slice(11)
         : /^\d{4}-\d{2}$/.test(r.bucket)
-          ? `${Number(r.bucket.slice(5))}月`
+          ? i18n.t('stats.monthLabel', { m: Number(r.bucket.slice(5)) })
           : /^\d{4}-\d{2}-\d{2}$/.test(r.bucket)
             ? r.bucket.slice(5)
             : r.bucket
@@ -87,6 +89,7 @@ function StackedBars({
   onToggle: (name: string) => void
   labelOf?: (name: string) => string
 }) {
+  const { t } = useTranslation()
   const [hover, setHover] = useState<number | null>(null)
   const W = 560, H = 240, PAD_L = 64, PAD_B = 34, PAD_T = 16
   const plotW = W - PAD_L - 10, plotH = H - PAD_T - PAD_B
@@ -109,7 +112,7 @@ function StackedBars({
         {legend.map(([name, color]) => (
           // 图例开关只控制图形可见性，不改范围卡片（47 号 B）
           <button key={name} className={`dash-legend-item ${hidden.has(name) ? 'muted' : ''}`}
-            onClick={() => onToggle(name)} title="点击显隐该系列">
+            onClick={() => onToggle(name)} title={t('stats.toggleSeriesTip')}>
             <span className="dash-swatch" style={{ background: color }} />{labelOf(name)}
           </button>
         ))}
@@ -173,6 +176,7 @@ function StackedBars({
 }
 
 export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number; onDrillDown: (model: string, from: number, to: number) => void }) {
+  const { t } = useTranslation()
   const [gran, setGran] = useState<Gran>('hour')
   const [dim, setDim] = useState<'provider' | 'model'>('provider')
   const today = civilCN(Date.now())
@@ -270,7 +274,7 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
     for (const m of selectedModels) if (!counts.has(m)) counts.set(m, 0)
     return [...counts.entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([name]) => ({ value: name, label: name }))
+      .map(([name]) => ({ value: name, label: modelLabel(name) }))
   }, [models, selectedModels])
 
   const filteredRows = useMemo(() => {
@@ -333,7 +337,7 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
     )
   }, [selSet, hit, dim, filteredProviders, filteredModels])
 
-  const t = filteredTotals
+  const totals = filteredTotals
   const empty = !loading && !error && buckets.length === 0
 
   // 模型维度的系列可能很多：Top8+其他（合计不漏）
@@ -348,7 +352,7 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
     const main = list.filter((s) => topModels.has(s.name))
     const rest = list.filter((s) => !topModels.has(s.name))
     const restSum = rest.reduce((a, s) => a + s.value, 0)
-    return restSum > 0 ? [...main, { name: '其他', value: restSum, color: '#8b95a7' }] : main
+    return restSum > 0 ? [...main, { name: t('common.other'), value: restSum, color: '#8b95a7' }] : main
   }
 
   const seriesForCalls = (b: Bucket) => foldOther(
@@ -362,7 +366,7 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
   const downloadCsv = () => {
     const lines = dim === 'provider'
       ? [
-          ['协议', '原始标识', '调用次数', '输入用量(逐行口径)', '输出用量', '缓存命中率%', '平均耗时ms'].join(','),
+          [t('stats.colProtocol'), t('stats.colRawId'), t('stats.colCalls'), t('stats.colInputCsv'), t('stats.colOutputCsv'), t('stats.colHitCsv'), t('stats.colDurationCsv')].join(','),
           ...filteredProviders.map((p) => {
             const pct = providerHitPctOf(p)
             return [
@@ -377,7 +381,7 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
           }),
         ]
       : [
-          ['模型', '协议', '调用次数', '输入用量(逐行口径)', '输出用量', '缓存命中率%', '平均耗时ms'].join(','),
+          [t('stats.colModel'), t('stats.colProtocol'), t('stats.colCalls'), t('stats.colInputCsv'), t('stats.colOutputCsv'), t('stats.colHitCsv'), t('stats.colDurationCsv')].join(','),
           ...filteredModels.map((m) => [
             JSON.stringify(m.model), m.providers, m.calls, m.hit_denom, m.output_tokens,
             m.hit_denom > 0 ? ((m.cache_read / m.hit_denom) * 100).toFixed(1) : '',
@@ -399,60 +403,60 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
     m.hit_denom > 0 ? (m.cache_read / m.hit_denom) * 100 : null
 
   const modelColumns: ColumnsType<ModelSummary> = [
-    { title: '模型', dataIndex: 'model', width: 200, render: (v: string) => v === '未记录模型' ? <Tag>未记录模型</Tag> : <span className="mono">{v}</span> },
-    { title: '协议', dataIndex: 'providers', width: 190, render: (v: string) => v.split(',').map((p) => protocolLabel(p.trim())).join('、') },
-    { title: '调用次数', dataIndex: 'calls', width: 100, sorter: (a, b) => a.calls - b.calls, align: 'right', render: (v: number) => v.toLocaleString() },
+    { title: t('stats.colModel'), dataIndex: 'model', width: 200, render: (v: string) => v === UNRECORDED_MODEL_KEY ? <Tag>{t('common.unrecordedModel')}</Tag> : <span className="mono">{v}</span> },
+    { title: t('stats.colProtocol'), dataIndex: 'providers', width: 190, render: (v: string) => v.split(',').map((p) => protocolLabel(p.trim())).join(t('stats.listSep')) },
+    { title: t('stats.colCalls'), dataIndex: 'calls', width: 100, sorter: (a, b) => a.calls - b.calls, align: 'right', render: (v: number) => v.toLocaleString() },
     {
-      title: '输入用量', key: 'input', width: 110, align: 'right',
+      title: t('stats.colInput'), key: 'input', width: 110, align: 'right',
       sorter: (a, b) => a.hit_denom - b.hit_denom,
-      onCell: () => ({ title: '含缓存读取与非缓存输入（逐行口径）' }),
+      onCell: () => ({ title: t('cards.inputUsageNote') }),
       render: (_, m) => fmtTok(m.hit_denom),
     },
-    { title: '输出用量', dataIndex: 'output_tokens', width: 110, sorter: (a, b) => a.output_tokens - b.output_tokens, align: 'right', render: fmtTok },
+    { title: t('stats.colOutput'), dataIndex: 'output_tokens', width: 110, sorter: (a, b) => a.output_tokens - b.output_tokens, align: 'right', render: fmtTok },
     {
-      title: '缓存命中', key: 'hit', width: 100, align: 'right',
+      title: t('stats.colHit'), key: 'hit', width: 100, align: 'right',
       sorter: (a, b) => (hitPctOf(a) ?? -1) - (hitPctOf(b) ?? -1),
-      onCell: (m) => ({ title: `缓存读取 ${fmtTok(m.cache_read)} / 输入分母 ${fmtTok(m.hit_denom)}（逐行口径）` }),
+      onCell: (m) => ({ title: t('cards.cacheHitNote', { num: fmtTok(m.cache_read), denom: fmtTok(m.hit_denom), mode: t('cards.modeRow') }) }),
       render: (_, m) => {
         const p = hitPctOf(m)
         return p === null ? '—' : <span className="mono">{p.toFixed(1)}%</span>
       },
     },
-    { title: '平均耗时', dataIndex: 'avg_duration_ms', width: 100, sorter: (a, b) => a.avg_duration_ms - b.avg_duration_ms, align: 'right', render: (v: number) => v ? `${(v / 1000).toFixed(1)}s` : '—' },
+    { title: t('stats.colAvgDuration'), dataIndex: 'avg_duration_ms', width: 100, sorter: (a, b) => a.avg_duration_ms - b.avg_duration_ms, align: 'right', render: (v: number) => v ? `${(v / 1000).toFixed(1)}s` : '—' },
     {
       title: '', key: 'act', width: 110,
       render: (_, m) => <Button size="small" icon={<EyeOutlined />}
-        onClick={() => onDrillDown(m.model, range[0], range[1])}>查看调用</Button>,
+        onClick={() => onDrillDown(m.model, range[0], range[1])}>{t('stats.viewCalls')}</Button>,
     },
   ]
 
   const providerColumns: ColumnsType<ProviderSummary> = [
     {
-      title: '协议', dataIndex: 'provider', width: 220,
+      title: t('stats.colProtocol'), dataIndex: 'provider', width: 220,
       render: (v: string) => protocolLabel(v),
     },
-    { title: '调用次数', dataIndex: 'calls', width: 110, sorter: (a, b) => a.calls - b.calls, align: 'right', render: (v: number) => v.toLocaleString() },
+    { title: t('stats.colCalls'), dataIndex: 'calls', width: 110, sorter: (a, b) => a.calls - b.calls, align: 'right', render: (v: number) => v.toLocaleString() },
     {
-      title: '输入用量', key: 'input', width: 120, align: 'right',
+      title: t('stats.colInput'), key: 'input', width: 120, align: 'right',
       sorter: (a, b) => providerDenomOf(a) - providerDenomOf(b),
-      onCell: (p) => ({ title: p.hit_denom !== undefined ? '含缓存读取与非缓存输入（逐行口径）' : '协议口径兜底，重启 serve 后切为逐行口径' }),
+      onCell: (p) => ({ title: p.hit_denom !== undefined ? t('cards.inputUsageNote') : t('stats.protocolFallbackTip') }),
       render: (_, p) => fmtTok(providerDenomOf(p)),
     },
-    { title: '输出用量', dataIndex: 'output_tokens', width: 110, sorter: (a, b) => a.output_tokens - b.output_tokens, align: 'right', render: fmtTok },
+    { title: t('stats.colOutput'), dataIndex: 'output_tokens', width: 110, sorter: (a, b) => a.output_tokens - b.output_tokens, align: 'right', render: fmtTok },
     {
-      title: '缓存命中', key: 'hit', width: 100, align: 'right',
+      title: t('stats.colHit'), key: 'hit', width: 100, align: 'right',
       sorter: (a, b) => (providerHitPctOf(a) ?? -1) - (providerHitPctOf(b) ?? -1),
       onCell: (p) => {
         const d = providerDenomOf(p)
-        const mode = p.hit_denom !== undefined ? '逐行口径' : '协议口径兜底，重启 serve 后切为逐行口径'
-        return { title: `缓存读取 ${fmtTok(p.cache_read)} / 输入分母 ${fmtTok(d)}（${mode}）` }
+        const mode = p.hit_denom !== undefined ? t('cards.modeRow') : t('stats.protocolFallbackTip')
+        return { title: t('cards.cacheHitNote', { num: fmtTok(p.cache_read), denom: fmtTok(d), mode }) }
       },
       render: (_, p) => {
         const pct = providerHitPctOf(p)
         return pct === null ? '—' : <span className="mono">{pct.toFixed(1)}%</span>
       },
     },
-    { title: '平均耗时', dataIndex: 'avg_duration_ms', width: 110, sorter: (a, b) => a.avg_duration_ms - b.avg_duration_ms, align: 'right', render: (v: number) => v ? `${(v / 1000).toFixed(1)}s` : '—' },
+    { title: t('stats.colAvgDuration'), dataIndex: 'avg_duration_ms', width: 110, sorter: (a, b) => a.avg_duration_ms - b.avg_duration_ms, align: 'right', render: (v: number) => v ? `${(v / 1000).toFixed(1)}s` : '—' },
   ]
 
   return (
@@ -473,30 +477,34 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
         modelOptions={modelOptions}
       />
       <UsageCards
-        calls={t?.calls ?? 0}
-        inputTokens={t?.input_tokens ?? 0}
-        outputTokens={t?.output_tokens ?? 0}
-        cacheRead={t?.cache_read ?? 0}
+        calls={totals?.calls ?? 0}
+        inputTokens={totals?.input_tokens ?? 0}
+        outputTokens={totals?.output_tokens ?? 0}
+        cacheRead={totals?.cache_read ?? 0}
         cacheHit={filteredHit}
         cacheHitNote={
           filteredHit && filteredHit.denom > 0
-            ? `缓存读取 ${fmtTok(filteredHit.num)} / 输入分母 ${fmtTok(filteredHit.denom)}（${selSet.size > 0 && dim === 'provider' && filteredProviders.some((p) => p.hit_denom === undefined) ? '协议口径兜底' : '逐行口径'}）`
-            : '该范围无用量数据'
+            ? t('cards.cacheHitNote', {
+                num: fmtTok(filteredHit.num),
+                denom: fmtTok(filteredHit.denom),
+                mode: selSet.size > 0 && dim === 'provider' && filteredProviders.some((p) => p.hit_denom === undefined) ? t('cards.modeProtocolFallback') : t('cards.modeRow'),
+              })
+            : t('common.noData')
         }
       />
       {loading ? <div className="dash-empty center"><Spin /></div>
-        : error ? <Alert type="warning" showIcon title="统计数据读取失败，请刷新重试。" />
-        : empty ? <div className="dash-empty"><Empty description="所选范围暂无统计记录" /></div> : (
+        : error ? <Alert type="warning" showIcon title={t('stats.readError')} />
+        : empty ? <div className="dash-empty"><Empty description={t('stats.empty')} /></div> : (
         <div className="dash-grid">
-          <StackedBars buckets={buckets} title={`调用次数（按${dim === 'model' ? '模型' : '协议'}）`}
+          <StackedBars buckets={buckets} title={dim === 'model' ? t('stats.chartCallsByModel') : t('stats.chartCallsByProvider')}
             valueFmt={(n) => String(Math.round(n))} seriesOf={seriesForCalls}
-            labelOf={dim === 'provider' ? protocolLabel : (n) => n}
+            labelOf={dim === 'provider' ? protocolLabel : modelLabel}
             hidden={hiddenSeries} onToggle={toggleSeries} />
-          <StackedBars buckets={buckets} title="Tokens（输入 / 输出 / 缓存读取）" valueFmt={fmtTok}
+          <StackedBars buckets={buckets} title={t('stats.chartTokens')} valueFmt={fmtTok}
             seriesOf={(b) => [
-              { name: '输入', value: b.inTok, color: '#1d45a8' },
-              { name: '输出', value: b.outTok, color: '#0398d5' },
-              { name: '缓存读取', value: b.cacheTok, color: '#277a60' },
+              { name: t('stats.seriesInput'), value: b.inTok, color: '#1d45a8' },
+              { name: t('stats.seriesOutput'), value: b.outTok, color: '#0398d5' },
+              { name: t('stats.seriesCacheRead'), value: b.cacheTok, color: '#277a60' },
             ]}
             hidden={hiddenSeries} onToggle={toggleSeries} />
         </div>
@@ -504,11 +512,11 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
       {!loading && !error && (
         <section className="dash-models">
           <div className="panel-heading">
-            <div className="panel-title"><h3>{dim === 'provider' ? '协议汇总' : '模型汇总'}</h3>
-              {loadedAt && <span className="cc-meta">最近加载 {new Date(loadedAt).toLocaleTimeString('zh-CN', { hour12: false })}</span>}
+            <div className="panel-title"><h3>{dim === 'provider' ? t('stats.summaryProvider') : t('stats.summaryModel')}</h3>
+              {loadedAt && <span className="cc-meta">{t('stats.loadedAt', { time: new Date(loadedAt).toLocaleTimeString(currentIntlLocale(), { hour12: false }) })}</span>}
             </div>
             <Button size="small" icon={<DownloadOutlined />} onClick={downloadCsv}
-              disabled={(dim === 'provider' ? filteredProviders.length : filteredModels.length) === 0}>下载 CSV</Button>
+              disabled={(dim === 'provider' ? filteredProviders.length : filteredModels.length) === 0}>{t('stats.downloadCsv')}</Button>
           </div>
           {dim === 'provider' ? (
             <Table<ProviderSummary> rowKey="provider" size="small" columns={providerColumns} dataSource={filteredProviders}
@@ -526,7 +534,7 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
                 const avgDur = sum.calls > 0 ? sum.durSum / sum.calls : 0
                 return <Table.Summary fixed>
                   <Table.Summary.Row>
-                    <Table.Summary.Cell index={0}><strong>合计（与上方卡片一致）</strong></Table.Summary.Cell>
+                    <Table.Summary.Cell index={0}><strong>{t('stats.totalSameAsCards')}</strong></Table.Summary.Cell>
                     <Table.Summary.Cell index={1} align="right"><strong>{sum.calls.toLocaleString()}</strong></Table.Summary.Cell>
                     <Table.Summary.Cell index={2} align="right"><strong>{fmtTok(sum.inUse)}</strong></Table.Summary.Cell>
                     <Table.Summary.Cell index={3} align="right"><strong>{fmtTok(sum.o)}</strong></Table.Summary.Cell>
@@ -550,7 +558,7 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
                 return <Table.Summary fixed>
                   <Table.Summary.Row>
                     <Table.Summary.Cell index={0}>
-                      <strong>{selSet.size > 0 && hasMixedProviderModel ? '合计（含跨协议模型）' : '合计（与上方卡片一致）'}</strong>
+                      <strong>{selSet.size > 0 && hasMixedProviderModel ? t('stats.totalMixedProviders') : t('stats.totalSameAsCards')}</strong>
                     </Table.Summary.Cell>
                     <Table.Summary.Cell index={1} />
                     <Table.Summary.Cell index={2} align="right"><strong>{sum.calls.toLocaleString()}</strong></Table.Summary.Cell>

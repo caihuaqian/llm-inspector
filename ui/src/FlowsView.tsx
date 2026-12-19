@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Alert, Table, Tag } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
+import { useTranslation } from 'react-i18next'
 import { fetchFlowStatus } from './api'
 import type { FlowBrief } from './api'
 import { processLabel } from './display'
@@ -33,6 +34,7 @@ function fmtAge(ms: number): { text: string; warn: boolean } {
 const CLOSED_KEEP = 100 // 已结束保留条数（防长时间监控无限增长）
 
 export function FlowsView() {
+  const { t } = useTranslation()
   const [rows, setRows] = useState<Row[]>([])
   const [status, setStatus] = useState<Awaited<ReturnType<typeof fetchFlowStatus>> | null>(null)
   const [error, setError] = useState(false)
@@ -87,7 +89,7 @@ export function FlowsView() {
 
   const columns: ColumnsType<Row> = [
     {
-      title: 'age', dataIndex: 'start_ms', width: 90,
+      title: t('flows.colAge'), dataIndex: 'start_ms', width: 90,
       render: (_, f) => {
         const end = f.state === 'closed' ? (f.closedAt ?? now) : now
         const a = fmtAge(Math.max(0, end - f.start_ms))
@@ -95,31 +97,31 @@ export function FlowsView() {
       },
       sorter: (a, b) => a.start_ms - b.start_ms, defaultSortOrder: 'ascend',
     },
-    { title: '流', key: 'flow', width: 90, render: (_, f) => <span className="mono">#{f.flow}·{f.req}</span> },
-    { title: '进程', dataIndex: 'process', width: 170, ellipsis: true, render: processLabel },
-    { title: '目标', dataIndex: 'dest', width: 190, ellipsis: true, render: (d: string) => <span className="mono">{d}</span> },
+    { title: t('flows.colFlow'), key: 'flow', width: 90, render: (_, f) => <span className="mono">#{f.flow}·{f.req}</span> },
+    { title: t('flows.colProcess'), dataIndex: 'process', width: 170, ellipsis: true, render: processLabel },
+    { title: t('flows.colDest'), dataIndex: 'dest', width: 190, ellipsis: true, render: (d: string) => <span className="mono">{d}</span> },
     {
-      title: '状态', dataIndex: 'state', width: 90,
+      title: t('flows.colStatus'), dataIndex: 'state', width: 90,
       render: (s: Row['state']) => s === 'response'
-        ? <Tag color="processing">响应中</Tag>
+        ? <Tag color="processing">{t('flows.stateResponse')}</Tag>
         : s === 'request'
-          ? <Tag>请求中</Tag>
-          : <Tag color="default">已结束</Tag>,
+          ? <Tag>{t('flows.stateRequest')}</Tag>
+          : <Tag color="default">{t('flows.stateClosed')}</Tag>,
     },
     { title: '↑', dataIndex: 'req_bytes', width: 75, align: 'right', render: fmtBytes },
     { title: '↓', dataIndex: 'resp_bytes', width: 75, align: 'right', render: fmtBytes },
-    { title: 'pid', dataIndex: 'pid', width: 75, render: (p: number | null) => <span className="mono">{p ?? '—'}</span> },
+    { title: t('flows.colPid'), dataIndex: 'pid', width: 75, render: (p: number | null) => <span className="mono">{p ?? '—'}</span> },
   ]
 
   return (
-    <div className="page-stack" aria-label="流观测">
+    <div className="page-stack" aria-label={t('flows.ariaLabel')}>
       <section className="dash-cards flows-cards">
         {[
-          ['流判定总数', v?.seen ?? '—', 'handleNewFlow 累计'],
-          ['已接管', v?.claimed ?? '—', '累计（含已结束）'],
-          ['直连放行', v?.passed ?? '—', '非目标进程'],
-          ['活流', openCount, `真实总数 ${status?.open_total ?? openCount}`],
-          ['本页已结束', closedCount, '前端记忆（刷新清空，≤100）'],
+          [t('flows.cardSeen'), v?.seen ?? '—', t('flows.cardSeenNote')],
+          [t('flows.cardClaimed'), v?.claimed ?? '—', t('flows.cardClaimedNote')],
+          [t('flows.cardPassed'), v?.passed ?? '—', t('flows.cardPassedNote')],
+          [t('flows.cardOpen'), openCount, t('flows.cardOpenNote', { count: status?.open_total ?? openCount })],
+          [t('flows.cardClosed'), closedCount, t('flows.cardClosedNote')],
         ].map(([label, value, note]) => (
           <div key={String(label)} className="dash-card">
             <span>{label}</span>
@@ -129,17 +131,17 @@ export function FlowsView() {
         ))}
       </section>
       {stale && <Alert type="warning" showIcon
-        title={`快照已 ${Math.round((now - (status?.ts_ms ?? 0)) / 1000)}s 未更新（扩展重启中或状态线程未跑）`} />}
-      {error && <Alert type="error" showIcon title="读取失败（serve 或扩展未运行）" />}
+        title={t('flows.staleAlert', { sec: Math.round((now - (status?.ts_ms ?? 0)) / 1000) })} />}
+      {error && <Alert type="error" showIcon title={t('flows.readError')} />}
       <section className="calls-panel flows-panel">
         {Object.keys(procCount).length > 0 && (
           <p className="flows-note">
-            进程分布：{Object.entries(procCount).sort((a, b) => b[1] - a[1]).map(([p, c]) => `${p}×${c}`).join(' · ')}
+            {t('flows.procDist', { list: Object.entries(procCount).sort((a, b) => b[1] - a[1]).map(([p, c]) => `${p}×${c}`).join(' · ') })}
           </p>
         )}
         <Table<Row> rowKey={f => `${f.flow}-${f.req}`} size="small" columns={columns}
           dataSource={rows} pagination={{ pageSize: 50, hideOnSinglePage: true }}
-          locale={{ emptyText: '暂无已接管流（判定放行的不进此表）' }} />
+          locale={{ emptyText: t('flows.empty') }} />
       </section>
     </div>
   )

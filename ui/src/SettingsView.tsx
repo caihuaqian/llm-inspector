@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, Input, Segmented, Spin, Switch, Tag, Tooltip } from 'antd'
 import { AimOutlined, AppstoreOutlined, DeleteOutlined, SaveOutlined, UndoOutlined } from '@ant-design/icons'
+import { useTranslation } from 'react-i18next'
 import { fetchRuntimeConfig, putRuntimeConfig } from './api'
 import { CaTrustSettingsCard } from './CaTrustSettingsCard'
 import { DialectPluginsCard } from './DialectPluginsCard'
@@ -29,8 +30,8 @@ const LINUX_PRESETS: { label: string; value: string }[] = [
   { label: '+at', value: '/at$' },
 ]
 
-const MODE_LABEL: Record<RuleMode, string> = {
-  name: '程序名', path: '路径正则', cmdline: '命令行正则', pid: 'PID',
+const MODE_LABEL_KEY: Record<RuleMode, 'settings.modeName' | 'settings.modePath' | 'settings.modeCmdline' | 'settings.modePid'> = {
+  name: 'settings.modeName', path: 'settings.modePath', cmdline: 'settings.modeCmdline', pid: 'settings.modePid',
 }
 
 /** 89 号：Linux 双模式（path=exe 真实路径 / cmdline=完整启动命令） */
@@ -43,13 +44,14 @@ function asRule(spec: FilterSpec): FilterRule {
 
 type UnknownMode = 'sample' | 'full' | 'off'
 
-const UNKNOWN_DESC: Record<UnknownMode, string> = {
-  sample: '日常采样：按类别/月配额保存请求响应样本（5 对/类）',
-  full: '开发录制：完整成对样本（每 host/会话上限 20 对，仅滤静态资源）',
-  off: '不记录：不新增样本；历史保留，网络转发不受影响',
+const UNKNOWN_DESC_KEY: Record<UnknownMode, 'settings.unknownSampleDesc' | 'settings.unknownFullDesc' | 'settings.unknownOffDesc'> = {
+  sample: 'settings.unknownSampleDesc',
+  full: 'settings.unknownFullDesc',
+  off: 'settings.unknownOffDesc',
 }
 
 export function SettingsView() {
+  const { t, i18n } = useTranslation()
   const [saved, setSaved] = useState<RuntimeConfig | null>(null)
   const [appliedVersion, setAppliedVersion] = useState<number | null>(null)
   const [appliedAt, setAppliedAt] = useState<number | null>(null)
@@ -71,7 +73,8 @@ export function SettingsView() {
   const [platform, setPlatform] = useState<Platform>('macos')
   const [routesRefreshKey, setRoutesRefreshKey] = useState(0)
   const isLinux = platform === 'linux'
-  const backendWord = isLinux ? '捕获后端' : '扩展进程'
+  const backendWord = isLinux ? t('settings.backendLinux') : t('settings.backendMacos')
+  const timeFmt = (ts: number) => new Date(ts).toLocaleTimeString(i18n.resolvedLanguage ?? 'zh-CN', { hour12: false })
   const pollTimer = useRef<number | null>(null)
 
   const load = useCallback(async () => {
@@ -91,11 +94,11 @@ export function SettingsView() {
         setDirty(false)
       }
     } catch {
-      setLoadError('读取配置失败——请确认本地 Inspector 服务（serve）已启动。')
+      setLoadError(t('settings.loadError'))
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [t])
 
   useEffect(() => { void load(); return () => { if (pollTimer.current) window.clearInterval(pollTimer.current) } }, [load])
 
@@ -109,7 +112,7 @@ export function SettingsView() {
         return m === 'name' || m === 'pid'
       })
       if (bad) {
-        setMessage({ kind: 'err', text: 'Linux 仅支持路径正则与命令行正则——请先迁移/删除标记为「旧」的规则。' })
+        setMessage({ kind: 'err', text: t('settings.linuxModeError') })
         return
       }
     }
@@ -125,11 +128,11 @@ export function SettingsView() {
     const r = await putRuntimeConfig(cfg)
     setSaving(false)
     if (!r.ok) {
-      setMessage({ kind: 'err', text: `保存失败：${r.error ?? '未知错误'}（编辑内容已保留）` })
+      setMessage({ kind: 'err', text: t('common.saveFailedKeepDraft', { error: r.error ?? t('common.unknownError') }) })
       return
     }
     setDirty(false)
-    setMessage({ kind: 'wait', text: `已保存——等待${backendWord}应用（约 2 秒）…` })
+    setMessage({ kind: 'wait', text: t('settings.savedWaiting', { backend: backendWord }) })
     setApplying(true)
     const deadline = Date.now() + 12_000
     if (pollTimer.current) window.clearInterval(pollTimer.current)
@@ -147,14 +150,14 @@ export function SettingsView() {
           pollTimer.current = null
           setApplying(false)
           if ((resp.applied?.version ?? -1) >= ver) {
-            setMessage({ kind: 'ok', text: `已生效（v${ver}，${new Date(resp.applied!.applied_at).toLocaleTimeString('zh-CN', { hour12: false })}）` })
+            setMessage({ kind: 'ok', text: t('settings.appliedMsg', { version: ver, time: timeFmt(resp.applied!.applied_at) }) })
           } else {
-            setMessage({ kind: 'err', text: `保存成功，但${backendWord}尚未回执（未运行或失联）——重启 capture 后自动应用。` })
+            setMessage({ kind: 'err', text: t('settings.appliedTimeout', { backend: backendWord }) })
           }
         }
       } catch { /* 轮询闪断：等下一轮 */ }
     }, 1500)
-  }, [saved, rules, unknown, redact, recordHost])
+  }, [saved, rules, unknown, redact, recordHost, dirty, isLinux, backendWord, t, i18n.resolvedLanguage])
 
   const revert = useCallback(() => { void load(); setMessage(null) }, [load])
 
@@ -193,19 +196,19 @@ export function SettingsView() {
   const statusLine = useMemo(() => {
     if (loadError) return <Alert type="warning" showIcon title={loadError} />
     if (appliedVersion === null) {
-      return <Alert type="info" showIcon title={`${backendWord}未回执（capture 未运行或刚启动）——此处保存的配置会在下次运行时应用。`} />
+      return <Alert type="info" showIcon title={t('settings.statusNoReceipt', { backend: backendWord })} />
     }
     return appliedMatch
-      ? <Alert type="success" showIcon title={<span>已生效 v{appliedVersion}{appliedAt ? ` · ${new Date(appliedAt).toLocaleTimeString('zh-CN', { hour12: false })}` : ''}</span>} />
-      : <Alert type="warning" showIcon title={`保存 v${saved?.version ?? '?'} / 已生效 v${appliedVersion}——存在未应用或未保存的变更。`} />
-  }, [appliedVersion, appliedAt, appliedMatch, saved, loadError])
+      ? <Alert type="success" showIcon title={<span>{t('settings.statusApplied', { version: appliedVersion })}{appliedAt ? ` · ${timeFmt(appliedAt)}` : ''}</span>} />
+      : <Alert type="warning" showIcon title={t('settings.statusMismatch', { saved: saved?.version ?? '?', applied: appliedVersion })} />
+  }, [appliedVersion, appliedAt, appliedMatch, saved, loadError, backendWord, t, i18n.resolvedLanguage])
 
   if (loading) return <div className="dash-empty center"><Spin /></div>
 
   return (
     <div className="settings">
       <div className="settings-head">
-        <span className="cc-meta">保存 → {backendWord} ≤2 秒应用 → 回执核对生效；全程不停 capture</span>
+        <span className="cc-meta">{t('settings.headNote', { backend: backendWord })}</span>
       </div>
       {statusLine}
       {message && <Alert type={message.kind === 'ok' ? 'success' : message.kind === 'err' ? 'error' : 'info'} showIcon title={message.text} />}
@@ -214,19 +217,19 @@ export function SettingsView() {
 
       <section className="cc-section">
         <header className="cc-section-head">
-          <span className="cc-section-toggle"><AimOutlined /> 监听目标</span>
-          <span className="cc-meta">接管对之后新建的连接生效（每条连接建立时定死）；已接管连接的新请求按最新规则决定是否观测</span>
+          <span className="cc-section-toggle"><AimOutlined /> {t('settings.targetsTitle')}</span>
+          <span className="cc-meta">{t('settings.targetsMeta')}</span>
         </header>
         <div className="settings-body">
           {isLinux
             ? <p className="cc-hint">
-                <b>路径正则</b>：匹配可执行程序真实路径 <code>/proc/&lt;pid&gt;/exe</code>（二进制工具推荐，如 <code>/at$</code>、<code>^/opt/agent/</code>）；
-                <b>命令行正则</b>：匹配完整启动命令与参数（Python / Node 等脚本推荐，如 <code>agent/run\.py</code>）。空列表 = 不接管任何新连接。
+                <b>{t('settings.modePath')}</b>{t('settings.targetsLinuxHintPrefix')}<code>/proc/&lt;pid&gt;/exe</code>{t('settings.targetsLinuxHintMid')}<code>/at$</code>, <code>^/opt/agent/</code>);
+                {' '}<b>{t('settings.modeCmdline')}</b>{t('settings.targetsLinuxHintCmd')}<code>agent/run\.py</code>{t('settings.targetsEmptyTail')}
               </p>
             : <p className="cc-hint">
-                <b>程序名</b>：可执行文件名完全相等（加 <code>at</code> 就只抓叫 at 的程序，不误伤）；
-                <b>路径正则</b>：完整路径按正则匹配（字面量 = 子串，如 <code>artifacttrace</code>；正则如 <code>^/Applications/Slack</code>）；
-                <b>PID</b>：进程号精确。空列表 = 不接管任何新连接。
+                <b>{t('settings.modeName')}</b>{t('settings.targetsMacHintName')}<code>at</code>{t('settings.targetsMacHintNameEnd')}
+                <b>{t('settings.modePath')}</b>{t('settings.targetsMacHintPath')}<code>artifacttrace</code> / <code>^/Applications/Slack</code>{t('settings.targetsMacHintPathEnd')}
+                <b>{t('settings.modePid')}</b>{t('settings.targetsMacHintPid')}
               </p>}
           <div className="rule-list">
             {rules.map((r, i) => {
@@ -236,33 +239,33 @@ export function SettingsView() {
               const stale = isLinux && (rule.mode === 'name' || rule.mode === 'pid')
               return (
                 <div key={i} className="rule-row">
-                  <Tooltip title={stale ? 'Linux 已不支持该模式——保存前请迁移或删除（89 号双模式：路径正则 / 命令行正则）' : undefined}>
-                    <Tag variant="filled" color={stale ? 'red' : rule.exclude ? 'red' : 'blue'}>{MODE_LABEL[rule.mode]}{legacy || stale ? '·旧' : ''}</Tag>
+                  <Tooltip title={stale ? t('settings.staleLinuxTip') : undefined}>
+                    <Tag variant="filled" color={stale ? 'red' : rule.exclude ? 'red' : 'blue'}>{t(MODE_LABEL_KEY[rule.mode])}{legacy || stale ? t('settings.legacySuffix') : ''}</Tag>
                   </Tooltip>
                   <code className="rule-value mono">{rule.value}</code>
                   {isLinux && rule.mode === 'name' && (
-                    <Tooltip title={`迁移为等价的路径正则 /(${rule.value}|${rule.value}.exe)$（保留排除位）`}>
-                      <Button size="small" onClick={() => migrateName(i)}>迁移</Button>
+                    <Tooltip title={t('settings.migrateTip', { value: rule.value })}>
+                      <Button size="small" onClick={() => migrateName(i)}>{t('settings.migrate')}</Button>
                     </Tooltip>
                   )}
-                  <Tooltip title={rule.exclude ? '改为纳入' : '改为排除'}><Button size="small" onClick={() => toggleExclude(i)}>{rule.exclude ? '纳入' : '排除'}</Button></Tooltip>
-                  <Tooltip title="删除"><Button size="small" danger icon={<DeleteOutlined />} onClick={() => removeRule(i)} /></Tooltip>
+                  <Tooltip title={rule.exclude ? t('settings.includeTip') : t('settings.excludeTip')}><Button size="small" onClick={() => toggleExclude(i)}>{rule.exclude ? t('settings.include') : t('settings.exclude')}</Button></Tooltip>
+                  <Tooltip title={t('common.delete')}><Button size="small" danger icon={<DeleteOutlined />} onClick={() => removeRule(i)} /></Tooltip>
                 </div>
               )
             })}
-            {rules.length === 0 && <p className="cc-hint">（空——不接管任何新连接）</p>}
+            {rules.length === 0 && <p className="cc-hint">{t('settings.rulesEmpty')}</p>}
           </div>
           <div className="rule-add">
             <Segmented value={newMode} onChange={(v) => setNewMode(v as RuleMode)}
               options={isLinux
-                ? [{ label: '路径正则', value: 'path' }, { label: '命令行正则', value: 'cmdline' }]
-                : [{ label: '程序名', value: 'name' }, { label: '路径正则', value: 'path' }, { label: 'PID', value: 'pid' }]} />
+                ? [{ label: t('settings.modePath'), value: 'path' }, { label: t('settings.modeCmdline'), value: 'cmdline' }]
+                : [{ label: t('settings.modeName'), value: 'name' }, { label: t('settings.modePath'), value: 'path' }, { label: t('settings.modePid'), value: 'pid' }]} />
             <Input className="rule-input" placeholder={isLinux
-              ? (newMode === 'cmdline' ? '如 agent/run\\.py 或 node.*app\\.js（匹配 ps -ef 启动命令与参数）' : '如 /at$ 或 ^/opt/agent/（匹配可执行程序真实路径）')
-              : (newMode === 'name' ? '如 at / codex' : newMode === 'path' ? '如 artifacttrace 或 ^/Users/…' : '如 12345')}
+              ? (newMode === 'cmdline' ? t('settings.placeholderCmdline') : t('settings.placeholderLinuxPath'))
+              : (newMode === 'name' ? t('settings.placeholderName') : newMode === 'path' ? t('settings.placeholderMacPath') : t('settings.placeholderPid'))}
               value={newRule} onChange={(e) => setNewRule(e.target.value)}
               onPressEnter={() => addRule(newMode, newRule)} />
-            <Button onClick={() => addRule(newMode, newRule)}>添加</Button>
+            <Button onClick={() => addRule(newMode, newRule)}>{t('common.add')}</Button>
             {isLinux
               ? LINUX_PRESETS.filter((p) => !rules.some((r) => asRule(r).mode === 'path' && asRule(r).value === p.value)).map((p) => (
                   <Button key={p.label} size="small" type="dashed" onClick={() => addRule('path', p.value)}>{p.label}</Button>
@@ -288,35 +291,35 @@ export function SettingsView() {
 
       <section className="cc-section">
         <header className="cc-section-head">
-          <span className="cc-section-toggle"><AppstoreOutlined /> 未识别流量记录</span>
-          <span className="cc-meta">对之后到达的请求生效；同一请求固定一份策略</span>
+          <span className="cc-section-toggle"><AppstoreOutlined /> {t('settings.unknownTitle')}</span>
+          <span className="cc-meta">{t('settings.unknownMeta')}</span>
         </header>
         <div className="settings-body">
           <Segmented value={unknown} onChange={(v) => { setUnknown(v as UnknownMode); setDirty(true) }}
             options={[
-              { label: '日常采样 · SAMPLE', value: 'sample' },
-              { label: '开发录制 · FULL', value: 'full' },
-              { label: '不记录 · NONE', value: 'off' },
+              { label: t('settings.unknownSampleOpt'), value: 'sample' },
+              { label: t('settings.unknownFullOpt'), value: 'full' },
+              { label: t('settings.unknownOffOpt'), value: 'off' },
             ]} />
-          <p className="cc-hint">{UNKNOWN_DESC[unknown]}</p>
+          <p className="cc-hint">{t(UNKNOWN_DESC_KEY[unknown])}</p>
           <div className="settings-row">
-            <span className="settings-label">FULL 收窄 host（可选）</span>
-            <Input className="rule-input" placeholder="如 api.example.com（留空 = 全部）" value={recordHost}
+            <span className="settings-label">{t('settings.recordHostLabel')}</span>
+            <Input className="rule-input" placeholder={t('settings.recordHostPlaceholder')} value={recordHost}
               onChange={(e) => { setRecordHost(e.target.value); setDirty(true) }} disabled={unknown !== 'full'} />
           </div>
           <div className="settings-row">
-            <span className="settings-label">Header 脱敏（export --redact 同款；落盘原样，导出时脱敏）</span>
+            <span className="settings-label">{t('settings.redactLabel')}</span>
             <Switch size="small" checked={redact} onChange={(v) => { setRedact(v); setDirty(true) }} />
           </div>
-          <p className="cc-hint">已识别 LLM 调用不受此档影响（始终完整记录）；切换不清理历史、不重置配额。</p>
+          <p className="cc-hint">{t('settings.unknownFootnote')}</p>
         </div>
       </section>
 
       <div className="settings-actions">
         <Button type="primary" icon={<SaveOutlined />} loading={saving || applying} disabled={!dirty}
-          onClick={() => void save()}>保存并应用</Button>
-        <Button icon={<UndoOutlined />} disabled={!dirty} onClick={revert}>撤销修改</Button>
-        {dirty && <span className="cc-meta">有未保存的修改</span>}
+          onClick={() => void save()}>{t('common.saveAndApply')}</Button>
+        <Button icon={<UndoOutlined />} disabled={!dirty} onClick={revert}>{t('common.revertChanges')}</Button>
+        {dirty && <span className="cc-meta">{t('common.unsavedChanges')}</span>}
       </div>
     </div>
   )

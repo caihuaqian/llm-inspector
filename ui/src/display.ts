@@ -1,10 +1,15 @@
+import i18n, { normalizeLocale } from './i18n'
+
+/** 后端占位值（SQLite / API 约定的原始字符串，展示层通过 modelLabel 翻译） */
+export const UNRECORDED_MODEL_KEY = '未记录模型'
+
 export const PROVIDERS: Record<string, { name: string; protocol: string; tone: string }> = {
   AnthropicMessages: { name: 'Anthropic', protocol: 'Messages', tone: 'anthropic' },
   OpenAiResponses: { name: 'OpenAI', protocol: 'Responses', tone: 'openai' },
   OpenAiChatCompletions: { name: 'OpenAI', protocol: 'Chat Completions', tone: 'openai' },
-  LlmGeneric: { name: 'LLM', protocol: '待定协议', tone: 'generic' },
+  LlmGeneric: { name: 'LLM', protocol: 'pending', tone: 'generic' },
   Gemini: { name: 'Gemini', protocol: 'generateContent', tone: 'gemini' },
-  Unknown: { name: 'Unknown', protocol: '未识别协议', tone: 'unknown' },
+  Unknown: { name: 'Unknown', protocol: 'unknown', tone: 'unknown' },
   // 100 号：方言的行——库里存的供应商名是方言自己声明的（网页版 Gemini 存的是 google）
   WebGemini: { name: 'Gemini', protocol: 'Web', tone: 'gemini' },
   google: { name: 'Gemini', protocol: 'Web', tone: 'gemini' },
@@ -36,22 +41,25 @@ export function stopReasonLabel(
 ): { label: string; kind: string } {
   const v = (raw ?? '').trim()
   if (!v) {
-    if (completeness === 'Pending') return { label: '未完成', kind: 'pending' }
-    if (completeness === 'Complete') return { label: '中断', kind: 'interrupted' }
-    return { label: '—', kind: 'pending' }
+    if (completeness === 'Pending') return { label: i18n.t('stopReason.pending'), kind: 'pending' }
+    if (completeness === 'Complete') return { label: i18n.t('stopReason.interrupted'), kind: 'interrupted' }
+    return { label: i18n.t('common.none'), kind: 'pending' }
   }
-  if (/^(tool_use|tool_calls|function_call)$/i.test(v)) return { label: '工具调用', kind: 'tool' }
-  if (/^(max_tokens|maxtokens|length|incomplete)$/i.test(v)) return { label: '长度截断', kind: 'length' }
-  if (/^(interrupted)$/i.test(v)) return { label: '中断', kind: 'interrupted' }
+  if (/^(tool_use|tool_calls|function_call)$/i.test(v)) return { label: i18n.t('stopReason.tool'), kind: 'tool' }
+  if (/^(max_tokens|maxtokens|length|incomplete)$/i.test(v)) return { label: i18n.t('stopReason.length'), kind: 'length' }
+  if (/^(interrupted)$/i.test(v)) return { label: i18n.t('stopReason.interrupted'), kind: 'interrupted' }
   // done / end_turn / completed / stop / STOP / stop_sequence / idle / superseded → 已完成
   if (/^(end_turn|completed|stop|stop_sequence|done|idle|superseded)$/i.test(v)) {
-    return { label: '已完成', kind: 'done' }
+    return { label: i18n.t('stopReason.done'), kind: 'done' }
   }
   return { label: v, kind: 'done' } // 未知原生值原样展示
 }
 
 export function providerInfo(provider: string) {
-  return PROVIDERS[provider] ?? { name: provider, protocol: provider, tone: 'generic' }
+  const base = PROVIDERS[provider] ?? { name: provider, protocol: provider, tone: 'generic' }
+  if (provider === 'LlmGeneric') return { ...base, protocol: i18n.t('protocol.pendingProtocol') }
+  if (provider === 'Unknown') return { ...base, protocol: i18n.t('protocol.unknownProtocol') }
+  return base
 }
 
 /** 统计筛选器 / 汇总表 / 图例用的区分性协议名（避免把 Responses 与 Chat 都压成 "OpenAI"，
@@ -63,14 +71,18 @@ export function protocolLabel(provider: string): string {
     case 'OpenAiChatCompletions': return 'OpenAI Chat'
     case 'Gemini': return 'Gemini API'
     case 'WebGemini':
-    case 'google': return 'Gemini Web（方言）'
-    case 'openai-web': return 'ChatGPT Web（方言）'
-    case 'LlmGeneric': return 'LLM 待定协议'
+    case 'google': return i18n.t('protocol.geminiWebDialect')
+    case 'openai-web': return i18n.t('protocol.chatgptWebDialect')
+    case 'LlmGeneric': return i18n.t('protocol.genericLabel')
     default: {
       const info = providerInfo(provider)
       return info.name === info.protocol ? info.name : `${info.name} ${info.protocol}`
     }
   }
+}
+
+export function modelLabel(model: string): string {
+  return model === UNRECORDED_MODEL_KEY ? i18n.t('common.unrecordedModel') : model
 }
 
 export function fmtTokens(n?: number): string {
@@ -81,12 +93,16 @@ export function fmtTokens(n?: number): string {
   return v.toLocaleString()
 }
 
+export function currentIntlLocale(): string {
+  return normalizeLocale(i18n.resolvedLanguage ?? i18n.language)
+}
+
 export function timeLabel(ms: number): string {
-  return new Date(ms).toLocaleTimeString('zh-CN', { hour12: false })
+  return new Date(ms).toLocaleTimeString(currentIntlLocale(), { hour12: false })
 }
 
 export function dateLabel(ms: number): string {
-  return new Date(ms).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })
+  return new Date(ms).toLocaleDateString(currentIntlLocale(), { month: '2-digit', day: '2-digit' })
 }
 
 export function durationLabel(ms: number): string {
@@ -95,5 +111,5 @@ export function durationLabel(ms: number): string {
 }
 
 export function processLabel(name: string | null): string {
-  return name?.split(/[\\/]/).pop() || '未识别进程'
+  return name?.split(/[\\/]/).pop() || i18n.t('common.unidentifiedProcess')
 }

@@ -1,6 +1,9 @@
+import { Segmented } from 'antd'
 import {
-  AppstoreOutlined, BarChartOutlined, DatabaseOutlined, DesktopOutlined, SettingOutlined,
+  AppstoreOutlined, BarChartOutlined, DatabaseOutlined, DesktopOutlined, GlobalOutlined, SettingOutlined,
 } from '@ant-design/icons'
+import { useTranslation } from 'react-i18next'
+import { normalizeLocale, type AppLocale } from './i18n'
 import { fmtTokens } from './display'
 
 export type WorkspaceView = 'calls' | 'dash' | 'settings' | 'flows'
@@ -8,45 +11,63 @@ export type WorkspaceView = 'calls' | 'dash' | 'settings' | 'flows'
 export function Sidebar({ view, onChange }: {
   view: WorkspaceView; onChange: (view: WorkspaceView) => void
 }) {
+  const { t, i18n } = useTranslation()
+  const locale = normalizeLocale(i18n.resolvedLanguage ?? i18n.language)
   return (
     <aside className="sidebar">
-      <a className="brand" href="#" onClick={(e) => { e.preventDefault(); onChange('calls') }} aria-label="LLM Inspector 首页">
+      <a className="brand" href="#" onClick={(e) => { e.preventDefault(); onChange('calls') }} aria-label={t('nav.brandHome')}>
         <img src="/logo-primary.png" alt="" className="brand-icon" />
-        <span><strong>LLM Inspector</strong><small>每一次调用，清晰可见</small></span>
+        <span><strong>LLM Inspector</strong><small>{t('nav.brandTagline')}</small></span>
       </a>
-      <div className="nav-section-label">工作空间</div>
-      <nav className="navigation" aria-label="主导航">
+      <div className="nav-section-label">{t('nav.workspace')}</div>
+      <nav className="navigation" aria-label={t('nav.mainNav')}>
         <button className={view === 'calls' ? 'nav-item active' : 'nav-item'}
-          aria-label="调用记录"
+          aria-label={t('nav.calls')}
           aria-current={view === 'calls' ? 'page' : undefined} onClick={() => onChange('calls')}>
-          <AppstoreOutlined /><span>调用记录</span>
+          <AppstoreOutlined /><span>{t('nav.calls')}</span>
         </button>
         <button className={view === 'dash' ? 'nav-item active' : 'nav-item'}
-          aria-label="用量统计"
+          aria-label={t('nav.stats')}
           aria-current={view === 'dash' ? 'page' : undefined} onClick={() => onChange('dash')}>
-          <BarChartOutlined /><span>用量统计</span>
+          <BarChartOutlined /><span>{t('nav.stats')}</span>
         </button>
         <button className={view === 'flows' ? 'nav-item active' : 'nav-item'}
           aria-current={view === 'flows' ? 'page' : undefined} onClick={() => onChange('flows')}>
-          <span className="nav-icon">◎</span><span>流观测</span>
+          <span className="nav-icon">◎</span><span>{t('nav.flows')}</span>
         </button>
         <button className={view === 'settings' ? 'nav-item active' : 'nav-item'}
-          aria-label="运行设置"
+          aria-label={t('nav.settings')}
           aria-current={view === 'settings' ? 'page' : undefined} onClick={() => onChange('settings')}>
-          <SettingOutlined /><span>运行设置</span>
+          <SettingOutlined /><span>{t('nav.settings')}</span>
         </button>
       </nav>
       <div className="sidebar-bottom">
-        <div className="workspace-note"><DatabaseOutlined /><div><strong>数据留在本机</strong><p>本地记录 · 随时查看</p></div></div>
-        <div className="workspace-id"><DesktopOutlined /><span>本地工作空间</span><span className="local-label">LOCAL</span></div>
+        <div className="workspace-id" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <GlobalOutlined /><span>{t('nav.language')}</span>
+          </span>
+          <Segmented
+            size="small"
+            aria-label={t('nav.language')}
+            value={locale}
+            onChange={(v) => { void i18n.changeLanguage(v as AppLocale) }}
+            options={[
+              { label: '中文', value: 'zh-CN' },
+              { label: 'EN', value: 'en-US' },
+            ]}
+          />
+        </div>
+        <div className="workspace-note"><DatabaseOutlined /><div><strong>{t('nav.dataLocalTitle')}</strong><p>{t('nav.dataLocalDesc')}</p></div></div>
+        <div className="workspace-id"><DesktopOutlined /><span>{t('nav.localWorkspace')}</span><span className="local-label">LOCAL</span></div>
       </div>
     </aside>
   )
 }
 
 export function ConnectionStatus({ live }: { live: boolean }) {
+  const { t } = useTranslation()
   return <span className={`connection-status ${live ? 'connected' : ''}`} role="status">
-    <span className="connection-dot" />{live ? '实时连接' : '连接已断开'}
+    <span className="connection-dot" />{live ? t('nav.liveConnected') : t('nav.liveDisconnected')}
   </span>
 }
 
@@ -64,23 +85,24 @@ export interface UsageCardsProps {
 export function UsageCards({
   calls, inputTokens, outputTokens, cacheRead, cacheHit, cacheHitNote,
 }: UsageCardsProps) {
+  const { t } = useTranslation()
   // 按逐行口径 hit_denom 计算总输入，避免把 OpenAI/Gemini 已含在 input_tokens 里的 cache_read 重复相加
   const totalIn = cacheHit ? cacheHit.denom : inputTokens + cacheRead
   const hit = cacheHit ?? (totalIn > 0 ? { num: cacheRead, denom: totalIn } : null)
   const hitPct = hit && hit.denom > 0 ? (hit.num / hit.denom) * 100 : null
   const note = cacheHitNote ?? (
     hit && hit.denom > 0
-      ? `缓存读取 ${fmtTokens(hit.num)} / 输入分母 ${fmtTokens(hit.denom)}（逐行口径）`
-      : '该范围无用量数据'
+      ? t('cards.cacheHitNote', { num: fmtTokens(hit.num), denom: fmtTokens(hit.denom), mode: t('cards.modeRow') })
+      : t('common.noData')
   )
   const cards: Array<[string, string, string?]> = [
-    ['LLM 调用', fmtTokens(calls)],
-    ['输入用量', fmtTokens(totalIn), '含缓存读取与非缓存输入（逐行口径）'],
-    ['输出用量', fmtTokens(outputTokens)],
-    ['缓存命中', hitPct === null ? '—' : `${hitPct.toFixed(1)}%`, note],
+    [t('cards.llmCalls'), fmtTokens(calls)],
+    [t('cards.inputUsage'), fmtTokens(totalIn), t('cards.inputUsageNote')],
+    [t('cards.outputUsage'), fmtTokens(outputTokens)],
+    [t('cards.cacheHit'), hitPct === null ? t('common.none') : `${hitPct.toFixed(1)}%`, note],
   ]
   return (
-    <section className="dash-cards" aria-label="所选范围 LLM 用量">
+    <section className="dash-cards" aria-label={t('cards.ariaLabel')}>
       {cards.map(([label, v, sub]) => (
         <div key={label} className="dash-card">
           <span>{label}</span>

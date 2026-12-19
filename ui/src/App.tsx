@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, Input, Segmented } from 'antd'
 import { AppstoreOutlined, BarChartOutlined, ReloadOutlined, SafetyCertificateOutlined, SearchOutlined } from '@ant-design/icons'
+import { useTranslation } from 'react-i18next'
 import { fetchCalls, fetchCallsCount, fetchDetail, fetchModelSummary, fetchStats, fetchSummary, fetchBlob, fetchCallContent, subscribeCalls } from './api'
 
 /** 每批拉取条数（20/页 × 5 页） */
@@ -30,16 +31,13 @@ function pageSlice(rows: CallRow[], page: number, size = 20): CallRow[] {
   return rows.slice((page - 1) * size, page * size)
 }
 
-const CALLS_GRAN_LABEL: Record<Gran, string> = {
-  hour: '当日', day: '当月', week: '当年', month: '当年',
-}
 import type { CallRow, CallDetail, ModelSummary, ProviderSummary, CallContent, RangeStats } from './types'
 import { CallTable } from './CallTable'
 import { CallDetailDrawer } from './CallDetailDrawer'
 import { ConnectionStatus, Sidebar, UsageCards } from './WorkspaceChrome'
 import type { WorkspaceView } from './WorkspaceChrome'
-import { RangeFilterBar, civilCN, defaultRange, granLabelCN, type FilterDim, type Gran } from './RangeFilterBar'
-import { protocolLabel } from './display'
+import { RangeFilterBar, civilCN, defaultRange, type FilterDim, type Gran } from './RangeFilterBar'
+import { UNRECORDED_MODEL_KEY, currentIntlLocale, fmtTokens, modelLabel, protocolLabel } from './display'
 import { Dashboard } from './Dashboard'
 import { SettingsView } from './SettingsView'
 import { GenericCallsTable, UnknownSamplesTable } from './GenericUnknownTables'
@@ -47,6 +45,7 @@ import { FlowsView } from './FlowsView'
 import './App.css'
 
 export default function App() {
+  const { t } = useTranslation()
   const [calls, setCalls] = useState<CallRow[]>([])
   /** calls 镜像（SSE 回调里判断"重推更新 vs 新行"用，避开 setState updater 副作用） */
   const callsRef = useRef<CallRow[]>([])
@@ -162,7 +161,7 @@ export default function App() {
       ])
       const ignoredByServer = !drill && (
         (activeProviders.length > 0 && c.some((r) => !activeProviders.includes(r.provider))) ||
-        (activeModels.length > 0 && c.some((r) => !activeModels.includes(r.model || '未记录模型')))
+        (activeModels.length > 0 && c.some((r) => !activeModels.includes(r.model || UNRECORDED_MODEL_KEY)))
       )
       setFilterFallback(ignoredByServer)
       setCalls(c)
@@ -177,12 +176,12 @@ export default function App() {
       }
       setError('')
     } catch {
-      setError('暂时无法读取记录，请确认本地 Inspector 服务已启动后重试。')
+      setError(t('calls.readError'))
     } finally {
       setLoading(false)
       setRefreshing(false)
     }
-  }, [drill, debouncedQ, effectiveFrom, effectiveTo, gran, dim, activeModels, activeProviders])
+  }, [drill, debouncedQ, effectiveFrom, effectiveTo, gran, dim, activeModels, activeProviders, t])
 
   const manualRefresh = useCallback(() => {
     void refresh()
@@ -284,18 +283,18 @@ export default function App() {
       const data = await fetchDetail(id)
       const [content, response] = await Promise.all([
         fetchCallContent(id).catch(() => null),
-        data.response_blob_ref ? fetchBlob(data.response_blob_ref).catch(() => '响应体读取失败，请稍后重试。') : '',
+        data.response_blob_ref ? fetchBlob(data.response_blob_ref).catch(() => t('calls.respReadError')) : '',
       ])
       if (current !== detailRequest.current) return
       setDetail(data)
       setCallContent(content)
       setRespJson(response)
     } catch {
-      if (current === detailRequest.current) setDetailError('调用详情读取失败，请关闭后重试。')
+      if (current === detailRequest.current) setDetailError(t('calls.detailReadError'))
     } finally {
       if (current === detailRequest.current) setDetailLoading(false)
     }
-  }, [])
+  }, [t])
 
   const activeSel = dim === 'provider' ? selectedProviders : selectedModels
   const activeSelSet = useMemo(() => new Set(activeSel), [activeSel])
@@ -332,8 +331,12 @@ export default function App() {
         totals,
         hit: { num: hitNum, denom: hitDenom },
         hitNote: hitDenom > 0
-          ? `缓存读取 ${(hitNum >= 1e6 ? (hitNum / 1e6).toFixed(1) + 'M' : hitNum >= 1e3 ? (hitNum / 1e3).toFixed(1) + 'k' : hitNum)} / 输入分母 ${(hitDenom >= 1e6 ? (hitDenom / 1e6).toFixed(1) + 'M' : hitDenom >= 1e3 ? (hitDenom / 1e3).toFixed(1) + 'k' : hitDenom)}（${hasDenom ? '逐行口径' : '协议口径兜底'}）`
-          : '该范围无用量数据',
+          ? t('cards.cacheHitNote', {
+              num: fmtTokens(hitNum),
+              denom: fmtTokens(hitDenom),
+              mode: hasDenom ? t('cards.modeRow') : t('cards.modeProtocolFallback'),
+            })
+          : t('common.noData'),
       }
     }
     const pickedRows = (rangeStats?.rows ?? []).filter((r) => r.series !== '__none' && activeSelSet.has(r.series))
@@ -349,7 +352,7 @@ export default function App() {
       { num: 0, denom: 0 },
     )
     return { totals, hit, hitNote: undefined as string | undefined }
-  }, [summary, cacheHit, dim, activeSelSet, rangeStats, rangeModels])
+  }, [summary, cacheHit, dim, activeSelSet, rangeStats, rangeModels, t])
 
   const totals = cardData.totals
 
@@ -361,7 +364,7 @@ export default function App() {
       if (activeSelSet.size > 0) {
         if (dim === 'provider' && !activeSelSet.has(call.provider)) return false
         if (dim === 'model') {
-          const m = call.model || '未记录模型'
+          const m = call.model || UNRECORDED_MODEL_KEY
           if (!activeSelSet.has(m)) return false
         }
       }
@@ -391,7 +394,7 @@ export default function App() {
     for (const m of selectedModels) if (!counts.has(m)) counts.set(m, 0)
     return [...counts.entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([name]) => ({ value: name, label: name }))
+      .map(([name]) => ({ value: name, label: modelLabel(name) }))
   }, [rangeModels, selectedModels])
 
   return (
@@ -399,9 +402,9 @@ export default function App() {
       <Sidebar view={view} onChange={changeView} />
       <div className="workspace">
         <header className="workspace-topbar">
-          <div className="breadcrumb"><span>工作空间</span><span className="breadcrumb-divider">/</span><strong>{view === 'calls' ? '调用记录' : view === 'dash' ? '用量统计' : view === 'flows' ? '流观测' : '运行设置'}</strong></div>
+          <div className="breadcrumb"><span>{t('nav.workspace')}</span><span className="breadcrumb-divider">/</span><strong>{view === 'calls' ? t('nav.calls') : view === 'dash' ? t('nav.stats') : view === 'flows' ? t('nav.flows') : t('nav.settings')}</strong></div>
           <div className="topbar-status">
-            <span className="local-only"><SafetyCertificateOutlined />仅本机</span>
+            <span className="local-only"><SafetyCertificateOutlined />{t('nav.localOnly')}</span>
             <ConnectionStatus live={live} />
             {(view === 'calls' || view === 'dash') && (
               <Button
@@ -411,8 +414,8 @@ export default function App() {
                 shape="circle"
                 icon={<ReloadOutlined />}
                 loading={refreshing}
-                aria-label="刷新数据"
-                title="刷新数据"
+                aria-label={t('common.refreshData')}
+                title={t('common.refreshData')}
                 onClick={manualRefresh}
               />
             )}
@@ -444,26 +447,26 @@ export default function App() {
               cacheHit={cardData.hit}
               cacheHitNote={cardData.hitNote}
             />
-            <section className="calls-panel" aria-label="调用列表">
-            <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>{drill ? '模型筛选' : (CALLS_GRAN_LABEL[gran] || granLabelCN(gran))} 调用</h2><span className="count-badge" title={filtered ? '筛选匹配数' : undefined}>{drill || debouncedQ ? drillTotal : totals.calls}</span></div>
-              <span className="panel-hint">点击记录查看详情</span></div>
+            <section className="calls-panel" aria-label={t('calls.panelAria')}>
+            <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>{drill ? t('calls.modelFilterPrefix') : gran === 'hour' ? t('calls.headingHour') : gran === 'day' ? t('calls.headingDay') : t('calls.headingYear')}</h2><span className="count-badge" title={filtered ? t('calls.matchCountTitle') : undefined}>{drill || debouncedQ ? drillTotal : totals.calls}</span></div>
+              <span className="panel-hint">{t('calls.clickHint')}</span></div>
             {drill && (
               <Alert className="drill-banner" type="info" showIcon closable onClose={clearDrill}
-                title={`模型筛选：${drill.model} · ${new Date(drill.from).toLocaleDateString('zh-CN')} ~ ${new Date(drill.to).toLocaleDateString('zh-CN')}（服务端筛选，共 ${drillTotal} 条）`} />
+                title={t('calls.drillBanner', { model: modelLabel(drill.model), from: new Date(drill.from).toLocaleDateString(currentIntlLocale()), to: new Date(drill.to).toLocaleDateString(currentIntlLocale()), total: drillTotal })} />
             )}
             <div className="list-toolbar">
               {listMode === 'llm' && (
-                <Input className="call-search" aria-label="搜索调用" prefix={<SearchOutlined />} placeholder="搜索模型、进程或协议…" allowClear value={query} onChange={(event) => setQuery(event.target.value)} />
+                <Input className="call-search" aria-label={t('calls.searchAria')} prefix={<SearchOutlined />} placeholder={t('calls.searchPlaceholder')} allowClear value={query} onChange={(event) => setQuery(event.target.value)} />
               )}
               <div className="list-filters">
-                <Segmented aria-label="记录范围" value={listMode} onChange={(value) => {
+                <Segmented aria-label={t('calls.recordScopeAria')} value={listMode} onChange={(value) => {
                   setListMode(value as typeof listMode)
                   setOnlyLlm(value !== 'all' ? true : false)
                 }}
                   options={[
-                    { label: 'LLM 调用', value: 'llm' },
-                    { label: '未识别 LLM', value: 'generic' },
-                    { label: 'Unknown', value: 'unknown' },
+                    { label: t('calls.tabLlm'), value: 'llm' },
+                    { label: t('calls.tabGeneric'), value: 'generic' },
+                    { label: t('calls.tabUnknown'), value: 'unknown' },
                   ]} />
               </div>
             </div>
@@ -472,19 +475,19 @@ export default function App() {
             {listMode === 'llm' && <>
             {filterFallback && (
               <Alert className="drill-banner" type="info" showIcon
-                title={`当前后台 inspector serve 为旧版本，暂不支持服务端协议/多模型筛选；仅展示了最近 80 条记录中的匹配项（${visibleCalls.length} 条），重启 serve 后可查看全部 ${totals.calls} 条。`} />
+                title={t('calls.fallbackBanner', { shown: visibleCalls.length, total: totals.calls })} />
             )}
             <CallTable calls={pageSlice(visibleCalls, page)} loading={loading} onOpen={(id) => void openDetail(id)}
                 page={page} total={filterFallback ? visibleCalls.length : (drill || debouncedQ || activeModels.length > 0 || activeProviders.length > 0) ? drillTotal : totals.calls} onPageChange={changePageSync} />
             {!loading && visibleCalls.length === 0 && !error && listMode === 'llm' && !filterFallback && (
-              <p className="capture-hint">{filtered ? '当前筛选暂无记录。' : '启动 capture 后发起一次模型调用，记录会自动出现在这里。'}</p>
+              <p className="capture-hint">{filtered ? t('calls.emptyFiltered') : t('calls.emptyIdle')}</p>
             )}
             </>}
-            <div className="panel-footer"><span><span className={live ? 'footer-dot connected' : 'footer-dot'} />{live ? '新调用自动更新' : '等待实时连接'}</span>
-              <span>时间为本地时间 · 用量单位为 tokens</span></div>
+            <div className="panel-footer"><span><span className={live ? 'footer-dot connected' : 'footer-dot'} />{live ? t('calls.liveAutoUpdate') : t('calls.liveWaiting')}</span>
+              <span>{t('common.localTime')}</span></div>
           </section>
           </div>}
-          <footer className="workspace-footer"><span>LLM Inspector</span><span><BarChartOutlined />观察调用，理解上下文。</span></footer>
+          <footer className="workspace-footer"><span>LLM Inspector</span><span><BarChartOutlined />{t('nav.footerTagline')}</span></footer>
         </main>
       </div>
       <CallDetailDrawer open={detailOpen} detail={detail} loading={detailLoading} error={detailError} content={callContent} response={respJson}

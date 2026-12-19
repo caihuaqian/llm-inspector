@@ -4,6 +4,8 @@ import {
   ApiOutlined, CodeOutlined, DeleteOutlined, EditOutlined,
   ReloadOutlined, UndoOutlined, UploadOutlined,
 } from '@ant-design/icons'
+import { useTranslation } from 'react-i18next'
+import i18n from './i18n'
 import {
   deleteDialect, fetchDialects, fetchDialectSource, fetchRoutes,
   importDialectZip, putRoutes, reloadDialect,
@@ -31,15 +33,15 @@ interface RouteDraft {
 }
 
 function summarizeMatch(r: RouteRule | undefined): string {
-  if (!r) return '未绑定路由'
+  if (!r) return i18n.t('dialects.unboundRoute')
   const m = r.match
   const parts: string[] = []
-  parts.push(m.methods?.length ? m.methods.join(' ').toUpperCase() : '任意方法')
-  parts.push(m.hosts?.length ? m.hosts.join(', ') : '任意域名')
-  if (m.path) parts.push(`路径 = ${m.path}`)
-  if (m.path_prefix) parts.push(`前缀 ${m.path_prefix}`)
-  if (m.path_suffix?.length) parts.push(`结尾 ${m.path_suffix.join(' / ')}`)
-  if (m.path_contains?.length) parts.push(`包含 ${m.path_contains.join(' / ')}`)
+  parts.push(m.methods?.length ? m.methods.join(' ').toUpperCase() : i18n.t('common.requestMethodAny'))
+  parts.push(m.hosts?.length ? m.hosts.join(', ') : i18n.t('common.hostAny'))
+  if (m.path) parts.push(i18n.t('common.pathEq', { value: m.path }))
+  if (m.path_prefix) parts.push(i18n.t('common.pathPrefix', { value: m.path_prefix }))
+  if (m.path_suffix?.length) parts.push(i18n.t('common.pathSuffix', { value: m.path_suffix.join(' / ') }))
+  if (m.path_contains?.length) parts.push(i18n.t('common.pathContains', { value: m.path_contains.join(' / ') }))
   return parts.join(' · ')
 }
 
@@ -116,6 +118,7 @@ export function DialectPluginsCard({
   refreshKey?: number
   onRoutesChanged?: () => void
 }) {
+  const { t } = useTranslation()
   const [dialects, setDialects] = useState<DialectPluginItem[]>([])
   const [dialectsDir, setDialectsDir] = useState('')
   const [importing, setImporting] = useState(false)
@@ -154,12 +157,15 @@ export function DialectPluginsCard({
     const res = await importDialectZip(file)
     setImporting(false)
     if (!res.ok) {
-      setMessage({ kind: 'err', text: `导入失败：${res.error ?? '未知错误'}` })
+      setMessage({ kind: 'err', text: t('dialects.importFailed', { error: res.error ?? t('common.unknownError') }) })
       return
     }
     setMessage({
       kind: 'ok',
-      text: `${res.upgraded ? '已升级' : '已导入'}方言「${res.name ?? res.id}」${res.version ? ` v${res.version}` : ''}，约 2 秒内热生效`,
+      text: t(res.upgraded ? 'dialects.upgradedOk' : 'dialects.importedOk', {
+        name: res.name ?? res.id,
+        version: res.version ? ` v${res.version}` : '',
+      }),
     })
     await load()
     onRoutesChanged?.()
@@ -173,17 +179,17 @@ export function DialectPluginsCard({
       const resp = await fetchRoutes()
       const saved = resp.saved
       if (!saved) {
-        setMessage({ kind: 'err', text: '尚未生成 routes.json，请先启动一次捕获服务' })
+        setMessage({ kind: 'err', text: t('dialects.noRoutesFile') })
         return
       }
       const target = `dialect:${d.id}`
       const nextRoutes = saved.routes.map((r) => (r.target === target ? { ...r, enabled } : r))
       const put = await putRoutes({ ...saved, routes: nextRoutes })
       if (!put.ok) {
-        setMessage({ kind: 'err', text: `切换失败：${put.error}` })
+        setMessage({ kind: 'err', text: t('dialects.toggleFailed', { error: put.error ?? t('common.unknownError') }) })
         return
       }
-      setMessage({ kind: 'wait', text: `已${enabled ? '启用' : '停用'} ${d.name}，等待宿主生效…` })
+      setMessage({ kind: 'wait', text: t(enabled ? 'dialects.enabledWaiting' : 'dialects.disabledWaiting', { name: d.name }) })
       await load()
       onRoutesChanged?.()
       scheduleRefresh()
@@ -200,7 +206,7 @@ export function DialectPluginsCard({
       const resp = await fetchRoutes()
       const saved = resp.saved
       if (!saved) {
-        setMessage({ kind: 'err', text: '读取 routes.json 失败' })
+        setMessage({ kind: 'err', text: t('dialects.readRoutesFailed') })
         return
       }
       const target = `dialect:${editDraft.dialect.id}`
@@ -217,11 +223,11 @@ export function DialectPluginsCard({
       }
       const put = await putRoutes({ ...saved, routes: nextRoutes })
       if (!put.ok) {
-        setMessage({ kind: 'err', text: `保存路由失败：${put.error}` })
+        setMessage({ kind: 'err', text: t('dialects.saveRouteFailed', { error: put.error ?? t('common.unknownError') }) })
         return
       }
       setEditDraft(null)
-      setMessage({ kind: 'ok', text: `已更新「${editDraft.dialect.name}」的路由配置，约 2 秒内热生效` })
+      setMessage({ kind: 'ok', text: t('dialects.saveRouteOk', { name: editDraft.dialect.name }) })
       await load()
       onRoutesChanged?.()
       scheduleRefresh()
@@ -235,8 +241,8 @@ export function DialectPluginsCard({
     const r = await reloadDialect(d.id)
     setBusyId(null)
     setMessage(r.ok
-      ? { kind: 'wait', text: `已请求重载 ${d.name}——在途会话按原版本收尾…` }
-      : { kind: 'err', text: `重载失败：${r.error}` })
+      ? { kind: 'wait', text: t('dialects.reloadWaiting', { name: d.name }) }
+      : { kind: 'err', text: t('dialects.reloadFailed', { error: r.error ?? t('common.unknownError') }) })
     if (r.ok) scheduleRefresh()
   }
 
@@ -245,10 +251,10 @@ export function DialectPluginsCard({
     const r = await deleteDialect(d.id)
     setBusyId(null)
     if (!r.ok) {
-      setMessage({ kind: 'err', text: `卸载失败：${r.error}` })
+      setMessage({ kind: 'err', text: t('dialects.deleteFailed', { error: r.error ?? t('common.unknownError') }) })
       return
     }
-    setMessage({ kind: 'ok', text: `已卸载方言「${d.name}」并清理关联路由` })
+    setMessage({ kind: 'ok', text: t('dialects.deleteOk', { name: d.name }) })
     await load()
     onRoutesChanged?.()
     scheduleRefresh()
@@ -263,15 +269,15 @@ export function DialectPluginsCard({
         manifest: resp.manifest ? JSON.stringify(resp.manifest, null, 2) : '',
       })
     } catch (e) {
-      setMessage({ kind: 'err', text: `读取源码失败：${e instanceof Error ? e.message : String(e)}` })
+      setMessage({ kind: 'err', text: t('dialects.readSourceFailed', { error: e instanceof Error ? e.message : String(e) }) })
     }
   }
 
   return (
     <section className="cc-section">
       <header className="cc-section-head">
-        <span className="cc-section-toggle"><ApiOutlined /> 方言插件（Dialects）</span>
-        <span className="cc-meta">独立 .zip 插件包，按需导入与配置；不随官方主程序内置</span>
+        <span className="cc-section-toggle"><ApiOutlined /> {t('dialects.title')}</span>
+        <span className="cc-meta">{t('dialects.meta')}</span>
       </header>
       <div className="settings-body">
         <input
@@ -289,9 +295,9 @@ export function DialectPluginsCard({
             loading={importing}
             onClick={() => fileInputRef.current?.click()}
           >
-            导入方言包（.zip）
+            {t('dialects.importBtn')}
           </Button>
-          {dialectsDir && <span className="cc-meta mono">目录：{dialectsDir}</span>}
+          {dialectsDir && <span className="cc-meta mono">{t('dialects.dirLabel', { dir: dialectsDir })}</span>}
         </div>
 
         {message && (
@@ -308,7 +314,7 @@ export function DialectPluginsCard({
             const firstRoute = d.routes[0]
             return (
               <div key={d.id} className="rule-row" style={{ flexWrap: 'wrap', rowGap: 6 }}>
-                <Tooltip title={d.routes.length === 0 ? '尚未绑定路由，请先点配置' : (d.enabled ? '停用方言' : '启用方言')}>
+                <Tooltip title={d.routes.length === 0 ? t('dialects.switchTipUnbound') : (d.enabled ? t('dialects.switchTipDisable') : t('dialects.switchTipEnable'))}>
                   <Switch
                     size="small"
                     checked={d.enabled}
@@ -320,32 +326,32 @@ export function DialectPluginsCard({
                 {d.version && <Tag variant="filled" color="gold">v{d.version}</Tag>}
                 <code className="mono cc-meta">{d.id}</code>
                 {!d.has_script ? (
-                  <Tag variant="filled" color="red">文件不存在</Tag>
+                  <Tag variant="filled" color="red">{t('dialects.statusMissing')}</Tag>
                 ) : d.error ? (
-                  <Tooltip title={d.error}><Tag variant="filled" color="red">装载失败</Tag></Tooltip>
+                  <Tooltip title={d.error}><Tag variant="filled" color="red">{t('dialects.statusLoadFailed')}</Tag></Tooltip>
                 ) : d.loaded ? (
-                  <Tag variant="filled" color="green">已装载</Tag>
+                  <Tag variant="filled" color="green">{t('dialects.statusLoaded')}</Tag>
                 ) : (
-                  <Tag variant="filled">{d.enabled ? '待生效' : '已停用'}</Tag>
+                  <Tag variant="filled">{d.enabled ? t('dialects.statusPending') : t('dialects.statusDisabled')}</Tag>
                 )}
                 <code className="rule-value mono">{summarizeMatch(firstRoute)}</code>
-                <Button size="small" icon={<EditOutlined />} onClick={() => setEditDraft(toDraft(d, firstRoute))}>配置</Button>
+                <Button size="small" icon={<EditOutlined />} onClick={() => setEditDraft(toDraft(d, firstRoute))}>{t('common.edit')}</Button>
                 {d.has_script && (
-                  <Button size="small" icon={<CodeOutlined />} onClick={() => void onViewSource(d)}>源码</Button>
+                  <Button size="small" icon={<CodeOutlined />} onClick={() => void onViewSource(d)}>{t('dialects.btnSource')}</Button>
                 )}
                 {d.has_script && d.enabled && (
-                  <Button size="small" icon={<ReloadOutlined />} loading={busyId === d.id} onClick={() => void onReload(d)}>重载</Button>
+                  <Button size="small" icon={<ReloadOutlined />} loading={busyId === d.id} onClick={() => void onReload(d)}>{t('dialects.btnReload')}</Button>
                 )}
                 <Popconfirm
-                  title={`卸载方言「${d.name}」？`}
-                  description="将删除本机脚本并移除其关联路由。"
+                  title={t('dialects.uninstallTitle', { name: d.name })}
+                  description={t('dialects.uninstallDesc')}
                   onConfirm={() => void onDelete(d)}
                 >
                   <Button size="small" danger icon={<DeleteOutlined />} loading={busyId === d.id} />
                 </Popconfirm>
                 {(d.description || d.author) && (
                   <div className="cc-meta" style={{ flexBasis: '100%', paddingLeft: 38 }}>
-                    {d.description}{d.author ? ` · 作者：${d.author}` : ''}
+                    {d.description}{d.author ? t('dialects.authorSuffix', { author: d.author }) : ''}
                   </div>
                 )}
               </div>
@@ -353,7 +359,7 @@ export function DialectPluginsCard({
           })}
           {dialects.length === 0 && (
             <p className="cc-hint">
-              暂未安装方言插件。点击上方「导入方言包（.zip）」加载生态开发者提供的协议解析器；内置标准 LLM API 无需安装方言。
+              {t('dialects.emptyHint')}
             </p>
           )}
         </div>
@@ -361,9 +367,9 @@ export function DialectPluginsCard({
 
       <Modal
         open={editDraft !== null}
-        title={editDraft ? `配置方言路由 · ${editDraft.dialect.name} (${editDraft.dialect.id})` : ''}
-        okText="保存并应用"
-        cancelText="取消"
+        title={editDraft ? t('dialects.modalConfigTitle', { name: editDraft.dialect.name, id: editDraft.dialect.id }) : ''}
+        okText={t('common.saveAndApply')}
+        cancelText={t('common.cancel')}
         confirmLoading={savingRoute}
         onOk={() => void onSaveRoute()}
         onCancel={() => setEditDraft(null)}
@@ -372,17 +378,17 @@ export function DialectPluginsCard({
         {editDraft && (
           <div className="settings-body" style={{ padding: '4px 0' }}>
             <div className="settings-row" style={{ alignItems: 'flex-start' }}>
-              <span className="settings-label">匹配域名（hosts，每行一个，留空=任意）</span>
+              <span className="settings-label">{t('dialects.fieldHosts')}</span>
               <Input.TextArea
                 className="mono"
                 rows={3}
                 value={editDraft.hosts}
-                placeholder="如 chatgpt.com 或内网反代域名"
+                placeholder={t('dialects.fieldHostsPlaceholder')}
                 onChange={(e) => setEditDraft({ ...editDraft, hosts: e.target.value })}
               />
             </div>
             <div className="settings-row">
-              <span className="settings-label">HTTP 方法</span>
+              <span className="settings-label">{t('dialects.fieldMethods')}</span>
               <Checkbox.Group
                 options={['POST', 'GET']}
                 value={editDraft.methods}
@@ -390,7 +396,7 @@ export function DialectPluginsCard({
               />
             </div>
             <div className="settings-row">
-              <span className="settings-label">路径条件</span>
+              <span className="settings-label">{t('dialects.fieldPath')}</span>
               <div style={{ display: 'flex', gap: 8, flex: 1 }}>
                 <Select
                   size="small"
@@ -398,10 +404,10 @@ export function DialectPluginsCard({
                   value={editDraft.pathMode}
                   onChange={(v) => setEditDraft({ ...editDraft, pathMode: v })}
                   options={[
-                    { label: '精确路径', value: 'path' },
-                    { label: '路径前缀', value: 'path_prefix' },
-                    { label: '路径后缀', value: 'path_suffix' },
-                    { label: '路径包含', value: 'path_contains' },
+                    { label: t('dialects.pathModeExact'), value: 'path' },
+                    { label: t('dialects.pathModePrefix'), value: 'path_prefix' },
+                    { label: t('dialects.pathModeSuffix'), value: 'path_suffix' },
+                    { label: t('dialects.pathModeContains'), value: 'path_contains' },
                   ]}
                 />
                 <Input
@@ -414,32 +420,32 @@ export function DialectPluginsCard({
               </div>
             </div>
             <div className="settings-row">
-              <span className="settings-label">会话键（conversation_key）</span>
+              <span className="settings-label">{t('dialects.fieldConvKey')}</span>
               <Input
                 size="small"
                 className="mono"
                 value={editDraft.conversationKey}
-                placeholder="flow 或 query:gsessionid"
+                placeholder="flow / query:gsessionid"
                 onChange={(e) => setEditDraft({ ...editDraft, conversationKey: e.target.value })}
               />
             </div>
             <div className="settings-row">
-              <span className="settings-label">来源标识（source）</span>
+              <span className="settings-label">{t('dialects.fieldSource')}</span>
               <Input
                 size="small"
                 className="mono"
                 value={editDraft.source}
-                placeholder="如 chatgpt.com"
+                placeholder={t('dialects.fieldSourcePlaceholder')}
                 onChange={(e) => setEditDraft({ ...editDraft, source: e.target.value })}
               />
             </div>
             <div className="settings-row">
-              <span className="settings-label">提供方名（provider）</span>
+              <span className="settings-label">{t('dialects.fieldProvider')}</span>
               <Input
                 size="small"
                 className="mono"
                 value={editDraft.provider}
-                placeholder="如 openai-web"
+                placeholder={t('dialects.fieldProviderPlaceholder')}
                 onChange={(e) => setEditDraft({ ...editDraft, provider: e.target.value })}
               />
             </div>
@@ -453,7 +459,7 @@ export function DialectPluginsCard({
                     if (reset) setEditDraft(reset)
                   }}
                 >
-                  恢复插件默认路由
+                  {t('dialects.restoreDefault')}
                 </Button>
               </div>
             )}
@@ -463,7 +469,7 @@ export function DialectPluginsCard({
 
       <Modal
         open={sourceModal !== null}
-        title={sourceModal ? `方言源码（只读）· ${sourceModal.id}.js` : ''}
+        title={sourceModal ? t('dialects.modalSourceTitle', { id: sourceModal.id }) : ''}
         footer={null}
         onCancel={() => setSourceModal(null)}
         width={760}

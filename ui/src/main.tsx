@@ -2,13 +2,19 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { ConfigProvider } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
+import enUS from 'antd/locale/en_US'
+import { useTranslation } from 'react-i18next'
+import './i18n'
+import { normalizeLocale } from './i18n'
 import App from './App'
 import './index.css'
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
+function Root() {
+  const { i18n } = useTranslation()
+  const locale = normalizeLocale(i18n.resolvedLanguage ?? i18n.language)
+  return (
     <ConfigProvider
-      locale={zhCN}
+      locale={locale === 'en-US' ? enUS : zhCN}
       theme={{
         token: {
           colorBgBase: '#ffffff',
@@ -40,5 +46,11 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
     >
       <App />
     </ConfigProvider>
+  )
+}
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <Root />
   </React.StrictMode>,
 )

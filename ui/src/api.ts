@@ -1,3 +1,5 @@
+import i18n from './i18n'
+import { UNRECORDED_MODEL_KEY } from './display'
 import type {
   CallRow, CallDetail, CaTrustResp, DialectSourceResp, DialectsResp, MitmBypassConfig,
   MitmBypassResp, ModelSummaryResp, ProviderSummary, RangeStats, RoutesConfig, RoutesResp,
@@ -31,7 +33,7 @@ function appendCallQuery(params: URLSearchParams, q: CallQuery) {
   if (q.q) params.set('q', q.q)
   if (q.models && q.models.length > 0) {
     // 单选模型优先走旧版 serve 也支持的 model= 参数，避免未重启 serve 时过滤失效
-    if (q.models.length === 1 && !q.model && q.models[0] !== '未记录模型') {
+    if (q.models.length === 1 && !q.model && q.models[0] !== UNRECORDED_MODEL_KEY) {
       params.set('model', q.models[0])
     } else {
       params.set('models', q.models.join(','))
@@ -232,7 +234,7 @@ export async function putRuntimeConfig(cfg: RuntimeConfig): Promise<{ ok: boolea
     return { ok: false, error: detail || `HTTP ${r.status}` }
   } catch (e) {
     // 网络/CORS 预检失败等——如实返回错误（不让按钮卡 loading）
-    return { ok: false, error: `请求未到达 serve：${e instanceof Error ? e.message : String(e)}` }
+    return { ok: false, error: i18n.t('errors.notReachedServe', { error: e instanceof Error ? e.message : String(e) }) }
   }
 }
 
@@ -252,7 +254,7 @@ async function send(method: 'PUT' | 'POST', path: string, body?: unknown): Promi
     const detail = await r.text().catch(() => '')
     return { ok: false, error: detail || `HTTP ${r.status}` }
   } catch (e) {
-    return { ok: false, error: `请求未到达 serve：${e instanceof Error ? e.message : String(e)}` }
+    return { ok: false, error: i18n.t('errors.notReachedServe', { error: e instanceof Error ? e.message : String(e) }) }
   }
 }
 
@@ -297,7 +299,7 @@ export async function importDialectZip(file: File): Promise<{
     if (r.ok) return { ok: true, ...data }
     return { ok: false, error: data.error || `HTTP ${r.status}` }
   } catch (e) {
-    return { ok: false, error: `上传失败：${e instanceof Error ? e.message : String(e)}` }
+    return { ok: false, error: i18n.t('errors.uploadFailed', { error: e instanceof Error ? e.message : String(e) }) }
   }
 }
 
@@ -308,7 +310,7 @@ export async function deleteDialect(id: string): Promise<{ ok: boolean; error?: 
     const data = await r.json().catch(() => ({}))
     return { ok: false, error: data.error || `HTTP ${r.status}` }
   } catch (e) {
-    return { ok: false, error: `请求失败：${e instanceof Error ? e.message : String(e)}` }
+    return { ok: false, error: i18n.t('errors.requestFailed', { error: e instanceof Error ? e.message : String(e) }) }
   }
 }
 
@@ -339,7 +341,7 @@ export async function setSystemCaTrust(trusted: boolean): Promise<{ ok: boolean;
     if (r.ok) return { ok: true, data: json as CaTrustResp }
     return { ok: false, error: json.error || `HTTP ${r.status}` }
   } catch (e) {
-    return { ok: false, error: `请求失败：${e instanceof Error ? e.message : String(e)}` }
+    return { ok: false, error: i18n.t('errors.requestFailed', { error: e instanceof Error ? e.message : String(e) }) }
   }
 }
 
@@ -354,6 +356,6 @@ export async function setNodeCaEnv(enabled: boolean): Promise<{ ok: boolean; dat
     if (r.ok) return { ok: true, data: json as CaTrustResp }
     return { ok: false, error: json.error || `HTTP ${r.status}` }
   } catch (e) {
-    return { ok: false, error: `请求失败：${e instanceof Error ? e.message : String(e)}` }
+    return { ok: false, error: i18n.t('errors.requestFailed', { error: e instanceof Error ? e.message : String(e) }) }
   }
 }

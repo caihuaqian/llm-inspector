@@ -1,6 +1,8 @@
 import type { ReactNode } from 'react'
 import { Button, DatePicker, Segmented, Select } from 'antd'
 import dayjs from 'dayjs'
+import { useTranslation } from 'react-i18next'
+import i18n from './i18n'
 
 /**
  * #stats 与 #calls 复用的北京时间（UTC+8）范围 + 维度 + 多选过滤器控制栏。
@@ -58,7 +60,7 @@ export function fmtRangeDay(ms: number): string {
 }
 
 export function granLabelCN(g: Gran): string {
-  return g === 'hour' ? '当日' : g === 'day' ? '当月' : '当年'
+  return g === 'hour' ? i18n.t('range.granHour') : g === 'day' ? i18n.t('range.granDay') : i18n.t('range.granYear')
 }
 
 export interface RangeFilterBarProps {
@@ -83,6 +85,7 @@ export function RangeFilterBar({
   selectedProviders, onProvidersChange, providerOptions,
   selectedModels, onModelsChange, modelOptions, extra,
 }: RangeFilterBarProps) {
+  const { t } = useTranslation()
   const today = civilCN(Date.now())
   return (
     <div className="dash-controls">
@@ -90,18 +93,18 @@ export function RangeFilterBar({
         value={gran}
         onChange={(v) => onGranChange(v as Gran)}
         options={[
-          { label: '小时', value: 'hour' },
-          { label: '天', value: 'day' },
-          { label: '周', value: 'week' },
-          { label: '月', value: 'month' },
+          { label: t('range.hour'), value: 'hour' },
+          { label: t('range.day'), value: 'day' },
+          { label: t('range.week'), value: 'week' },
+          { label: t('range.month'), value: 'month' },
         ]}
       />
       <Segmented
         value={dim}
         onChange={(v) => onDimChange(v as FilterDim)}
         options={[
-          { label: '按模型', value: 'model' },
-          { label: '按协议', value: 'provider' },
+          { label: t('range.byModel'), value: 'model' },
+          { label: t('range.byProvider'), value: 'provider' },
         ]}
       />
       {dim === 'provider' ? (
@@ -111,7 +114,7 @@ export function RangeFilterBar({
           allowClear
           maxTagCount={1}
           popupMatchSelectWidth={false}
-          placeholder="全部协议"
+          placeholder={t('range.allProviders')}
           value={selectedProviders}
           onChange={onProvidersChange}
           options={providerOptions}
@@ -125,7 +128,7 @@ export function RangeFilterBar({
           showSearch
           maxTagCount={1}
           popupMatchSelectWidth={false}
-          placeholder="全部模型"
+          placeholder={t('range.allModels')}
           value={selectedModels}
           onChange={onModelsChange}
           options={modelOptions}
@@ -138,9 +141,9 @@ export function RangeFilterBar({
         onChange={(d) => { if (d) onGotoDay(d.year(), d.month() + 1, d.date()) }}
         disabledDate={(cur) => cur.isAfter(dayjs(), 'day')}
       />
-      <Button size="small" onClick={() => onGotoDay(today.y, today.m, today.d)}>今天</Button>
+      <Button size="small" onClick={() => onGotoDay(today.y, today.m, today.d)}>{t('range.today')}</Button>
       <span className="dash-range mono">
-        {fmtRangeDay(range[0])} ~ {fmtRangeDay(range[1])}（北京时间的{granLabelCN(gran)}）
+        {t('range.rangeNote', { from: fmtRangeDay(range[0]), to: fmtRangeDay(range[1]), gran: granLabelCN(gran) })}
       </span>
       {extra}
     </div>

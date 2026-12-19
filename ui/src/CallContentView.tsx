@@ -8,6 +8,8 @@ import {
 } from '@ant-design/icons'
 import type { CallContent, DeltaItem, PrevPointer } from './types'
 import type { CallDetail } from './types'
+import { useTranslation } from 'react-i18next'
+import i18n from './i18n'
 import { fetchCallContent } from './api'
 import { fmtTokens } from './display'
 
@@ -20,34 +22,38 @@ import { fmtTokens } from './display'
 
 // ――― 类型元数据（图标 / 标签 / 色） ―――
 
-interface TypeMeta { label: string; color: string; icon: React.ReactNode }
+interface TypeMeta { labelKey: string; color: string; icon: React.ReactNode }
 
 const TYPE_META: Record<string, TypeMeta> = {
-  sy_: { label: 'System', color: 'purple', icon: <SettingOutlined /> },
-  tl_: { label: '工具定义', color: 'cyan', icon: <ToolOutlined /> },
-  ur_: { label: '用户', color: 'blue', icon: <UserOutlined /> },
-  tr_: { label: '工具结果', color: 'orange', icon: <FileDoneOutlined /> },
-  tc_: { label: '工具调用', color: 'geekblue', icon: <FunctionOutlined /> },
-  rs_: { label: '助手', color: 'green', icon: <RobotOutlined /> },
-  th_: { label: '思维链', color: 'magenta', icon: <BulbOutlined /> },
-  rw_: { label: '原始', color: 'default', icon: <FileDoneOutlined /> },
-  gf_: { label: '生成文件', color: 'gold', icon: <FileDoneOutlined /> },
+  sy_: { labelKey: 'content.typeSy', color: 'purple', icon: <SettingOutlined /> },
+  tl_: { labelKey: 'content.typeTl', color: 'cyan', icon: <ToolOutlined /> },
+  ur_: { labelKey: 'content.typeUr', color: 'blue', icon: <UserOutlined /> },
+  tr_: { labelKey: 'content.typeTr', color: 'orange', icon: <FileDoneOutlined /> },
+  tc_: { labelKey: 'content.typeTc', color: 'geekblue', icon: <FunctionOutlined /> },
+  rs_: { labelKey: 'content.typeRs', color: 'green', icon: <RobotOutlined /> },
+  th_: { labelKey: 'content.typeTh', color: 'magenta', icon: <BulbOutlined /> },
+  rw_: { labelKey: 'content.typeRw', color: 'default', icon: <FileDoneOutlined /> },
+  gf_: { labelKey: 'content.typeGf', color: 'gold', icon: <FileDoneOutlined /> },
 }
 
-const typeMeta = (t: string): TypeMeta =>
-  TYPE_META[t] ?? { label: t, color: 'default', icon: <FileDoneOutlined /> }
+const typeMeta = (t: string): { label: string; color: string; icon: React.ReactNode } => {
+  const m = TYPE_META[t]
+  return m
+    ? { label: i18n.t(m.labelKey as 'content.typeSy'), color: m.color, icon: m.icon }
+    : { label: t, color: 'default', icon: <FileDoneOutlined /> }
+}
 
 /** 类型过滤选项（多选组合；空选 = 全部）——按使用频率排序 */
-const TYPE_FILTERS: { value: string; label: string }[] = [
-  { value: 'ur_', label: '用户' },
-  { value: 'rs_', label: '大模型回复' },
-  { value: 'th_', label: '思维链' },
-  { value: 'tc_', label: '工具调用' },
-  { value: 'tr_', label: '工具结果' },
-  { value: 'sy_', label: 'System' },
-  { value: 'tl_', label: '工具定义' },
-  { value: 'rw_', label: '原始' },
-  { value: 'gf_', label: '生成文件' },
+const TYPE_FILTER_KEYS: Array<{ value: string; labelKey: 'content.typeUr' | 'content.typeRsFilter' | 'content.typeTh' | 'content.typeTc' | 'content.typeTr' | 'content.typeSy' | 'content.typeTl' | 'content.typeRw' | 'content.typeGf' }> = [
+  { value: 'ur_', labelKey: 'content.typeUr' },
+  { value: 'rs_', labelKey: 'content.typeRsFilter' },
+  { value: 'th_', labelKey: 'content.typeTh' },
+  { value: 'tc_', labelKey: 'content.typeTc' },
+  { value: 'tr_', labelKey: 'content.typeTr' },
+  { value: 'sy_', labelKey: 'content.typeSy' },
+  { value: 'tl_', labelKey: 'content.typeTl' },
+  { value: 'rw_', labelKey: 'content.typeRw' },
+  { value: 'gf_', labelKey: 'content.typeGf' },
 ]
 
 // ――― 长文本折叠 ―――
@@ -55,6 +61,7 @@ const TYPE_FILTERS: { value: string; label: string }[] = [
 const LONG = 400
 
 function LongText({ text, tone }: { text: string; tone?: 'think' }) {
+  const { t } = useTranslation()
   const [open, setOpen] = useState(false)
   const fold = !open && text.length > LONG
   return (
@@ -72,7 +79,7 @@ function LongText({ text, tone }: { text: string; tone?: 'think' }) {
       </pre>
       {text.length > LONG && (
         <Button type="link" size="small" onClick={() => setOpen(!open)}>
-          {open ? '收起' : `展开全文（${text.length.toLocaleString()} 字符）`}
+          {open ? t('content.showLess') : t('content.showMore', { count: text.length.toLocaleString() })}
         </Button>
       )}
     </div>
@@ -93,6 +100,7 @@ function itemMeta(item: DeltaItem): string {
 }
 
 function ItemView({ item }: { item: DeltaItem }) {
+  const { t } = useTranslation()
   const meta = typeMeta(item.type)
   let content = item.content
   if (item.type === 'gf_') {
@@ -121,12 +129,12 @@ function ItemView({ item }: { item: DeltaItem }) {
         <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>{meta.icon}&nbsp;{meta.label}</Tag>
         {name && <span className="lis-item-name mono">{name}</span>}
         {item.source === 'response' && (
-          <Tooltip title="来自本调用响应的映射（64 号：读时算，不落库）">
-            <Tag style={{ marginInlineEnd: 0 }} color="success">本轮回答</Tag>
+          <Tooltip title={t('content.responseBadgeTip')}>
+            <Tag style={{ marginInlineEnd: 0 }} color="success">{t('content.responseBadge')}</Tag>
           </Tooltip>
         )}
         <span style={{ flex: 1 }} />
-        <Tooltip title="复制内容">
+        <Tooltip title={t('content.copyContent')}>
           <Button type="text" size="small" icon={<CopyOutlined />}
                   onClick={() => void navigator.clipboard?.writeText(item.type === 'gf_' ? content : item.content)} />
         </Tooltip>
@@ -178,7 +186,7 @@ function groupItems(items: DeltaItem[]): QAGroups {
 
 /** prevTurn 全是 sy_/tl_ → 标签"上下文"（链根调用的 system/工具定义） */
 function prevTurnLabel(items: DeltaItem[]): string {
-  return items.every(i => i.type === 'sy_' || i.type === 'tl_') ? '上下文 · System / 工具' : '回答上一轮（回显）'
+  return items.every(i => i.type === 'sy_' || i.type === 'tl_') ? i18n.t('content.prevContext') : i18n.t('content.prevEcho')
 }
 
 // ――― 分组卡片 ―――
@@ -187,6 +195,7 @@ function Section({ title, icon, count, defaultCollapsed, accent, children }: {
   title: string; icon: React.ReactNode; count: number
   defaultCollapsed?: boolean; accent: string; children: React.ReactNode
 }) {
+  const { t } = useTranslation()
   const [open, setOpen] = useState(!defaultCollapsed)
   return (
     <section style={{ marginBottom: 10, borderRadius: 10, border: '1px solid rgba(0,0,0,.08)', overflow: 'hidden' }}>
@@ -200,7 +209,7 @@ function Section({ title, icon, count, defaultCollapsed, accent, children }: {
         }}>
         <span style={{ color: accent, fontSize: 14 }}>{icon}</span>
         <strong style={{ fontSize: 13 }}>{title}</strong>
-        {count > 0 && <span style={{ fontSize: 12, color: '#888' }}>{count} 项</span>}
+        {count > 0 && <span style={{ fontSize: 12, color: '#888' }}>{t('common.items', { count })}</span>}
         <span style={{ flex: 1 }} />
         <span style={{ fontSize: 11, color: '#999', transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .15s' }}>
           <CaretRightOutlined />
@@ -225,6 +234,7 @@ function fmtTime(tsMs: number): string {
 function QaBody({ items, match }: {
   items: DeltaItem[]; match: (i: DeltaItem) => boolean
 }) {
+  const { t } = useTranslation()
   const g = useMemo(() => groupItems(items), [items])
   const prevTurn = g.prevTurn.filter(match)
   const hasUser = !!g.user && match(g.user)
@@ -232,7 +242,7 @@ function QaBody({ items, match }: {
   const showPrevTurn = prevTurn.length > 0
   // 空分组不渲染壳（类型过滤/搜索可能筛空——外层有"无匹配"提示兜底）
   const showCurrent = current.length > 0
-  if (items.length === 0) return <p style={{ color: '#999', margin: '4px 0' }}>（无 delta 内容）</p>
+  if (items.length === 0) return <p style={{ color: '#999', margin: '4px 0' }}>{t('content.noDelta')}</p>
   return <>
     {showPrevTurn && (
       <Section title={prevTurnLabel(g.prevTurn)} icon={<ClockCircleOutlined />}
@@ -241,12 +251,12 @@ function QaBody({ items, match }: {
       </Section>
     )}
     {hasUser && g.user && (
-      <Section title="用户提问" icon={<UserOutlined />} count={1} accent="#1677ff">
+      <Section title={t('content.userPrompt')} icon={<UserOutlined />} count={1} accent="#1677ff">
         <ItemView item={g.user} />
       </Section>
     )}
     {showCurrent && (
-      <Section title="本轮 · 工具执行与回答" icon={<RobotOutlined />}
+      <Section title={t('content.thisTurn')} icon={<RobotOutlined />}
                count={g.current.length} accent="#52c41a">
         {current.map((item, i) => <ItemView key={`cur-${i}`} item={item} />)}
       </Section>
@@ -278,10 +288,10 @@ function usageBadge(u: { input_tokens?: number; output_tokens?: number; cache_re
   const totalIn = input + cache
   const hit = totalIn > 0 ? (cache / totalIn) * 100 : null
   return (
-    <Tooltip title={`输入用量 = 新读 ${fmtTokens(input)} + 缓存读取 ${fmtTokens(cache)}；命中 = 缓存读取 / 输入用量`}>
+    <Tooltip title={i18n.t('content.usageTip', { input: fmtTokens(input), cache: fmtTokens(cache) })}>
       <span className="mono" style={{ fontSize: 11.5, color: '#8c8c8c' }}>
         ↑{fmtTokens(totalIn)} ↓{fmtTokens(output)}
-        {hit !== null && ` · 命中${hit.toFixed(2)}%`}
+        {hit !== null && ` · ${i18n.t('content.usageHit', { pct: hit.toFixed(2) })}`}
       </span>
     </Tooltip>
   )
@@ -290,6 +300,7 @@ function usageBadge(u: { input_tokens?: number; output_tokens?: number; cache_re
 function ChainNodeView({ node, match, onOpenCall }: {
   node: ChainNode; match: (i: DeltaItem) => boolean; onOpenCall?: (id: number) => void
 }) {
+  const { t } = useTranslation()
   const { current, items } = node
   // 搜索无命中 → 上文节点整组隐藏（本调用节点保留，页面不致空）
   if (!current && items.length > 0 && !items.some(match)) return null
@@ -313,16 +324,16 @@ function ChainNodeView({ node, match, onOpenCall }: {
           {node.label} <span className="mono">#{node.rowId}</span>
           {node.model && <> · {node.model}</>}
           {node.tsMs !== undefined && <> · {fmtTime(node.tsMs)}</>}
-          {' '}· {node.itemCount} 项
+          {' '}· {t('common.items', { count: node.itemCount })}
         </span>
         {node.via === 'chain_m1' && (
-          <Tooltip title="K=1 去尾挂载：父节点末项（被改写前的工具结果）已隐藏；点「详情」可见全量">
-            <Tag color="volcano" style={{ marginInlineEnd: 0 }}>K=1 · 尾项已隐藏</Tag>
+          <Tooltip title={t('content.chainM1Tip')}>
+            <Tag color="volcano" style={{ marginInlineEnd: 0 }}>{t('content.chainM1Tag')}</Tag>
           </Tooltip>
         )}
         {node.via === 'prefix' && (
-          <Tooltip title="前缀挂载（68 号）：本调用与父节点在更早的前缀处分叉，父节点尾部（重排/改写的部分）已隐藏；点「详情」可见全量">
-            <Tag color="orange" style={{ marginInlineEnd: 0 }}>前缀挂载 · 尾部已隐藏</Tag>
+          <Tooltip title={t('content.prefixTip')}>
+            <Tag color="orange" style={{ marginInlineEnd: 0 }}>{t('content.prefixTag')}</Tag>
           </Tooltip>
         )}
         {node.usage && usageBadge(node.usage)}
@@ -330,7 +341,7 @@ function ChainNodeView({ node, match, onOpenCall }: {
         {!current && onOpenCall && (
           <Button type="link" size="small" icon={<ExportOutlined />}
                   onClick={e => { e.stopPropagation(); onOpenCall(node.rowId) }}>
-            详情
+            {t('common.details')}
           </Button>
         )}
       </div>
@@ -348,6 +359,7 @@ export function CallContentView({ detail, content, onOpenCall }: {
   content: CallContent | null
   onOpenCall: (id: number) => void
 }) {
+  const { t } = useTranslation()
   const [needle, setNeedle] = useState('')
   const [typeFilter, setTypeFilter] = useState<string[]>([])
   // 65 号回溯状态
@@ -395,7 +407,7 @@ export function CallContentView({ detail, content, onOpenCall }: {
         : [{ row: target, items }, ...gs])
       setNextPrev(prevContent.prev)
     } catch {
-      setWalkError('上文读取失败，请重试。')
+      setWalkError(t('content.walkError'))
     } finally {
       walkingRef.current = false
       setWalking(false)
@@ -421,29 +433,31 @@ export function CallContentView({ detail, content, onOpenCall }: {
   }, {} as Record<string, number>)
 
   if (items.length === 0) {
-    return <Empty description="本调用无 delta 内容（可能是首轮完整请求或异常路径）"
+    return <Empty description={t('content.emptyDelta')}
                  image={Empty.PRESENTED_IMAGE_SIMPLE} />
   }
+
+  const typeFilters = TYPE_FILTER_KEYS.map((item) => ({ value: item.value, label: t(item.labelKey) }))
 
   return (
     <div>
       {/* 工具栏 */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12, flexWrap: 'wrap' }}>
         <Input prefix={<SearchOutlined />} allowClear
-               placeholder="在本轮内容中搜索…（含已加载上文）"
+               placeholder={t('content.searchPlaceholder')}
                style={{ maxWidth: 260 }}
                value={needle} onChange={e => setNeedle(e.target.value)} />
         <Select mode="multiple" size="small" allowClear
                 value={typeFilter} onChange={setTypeFilter}
-                options={TYPE_FILTERS} style={{ minWidth: 150, maxWidth: 340 }}
-                maxTagCount="responsive" placeholder="全部类型"
+                options={typeFilters} style={{ minWidth: 150, maxWidth: 340 }}
+                maxTagCount="responsive" placeholder={t('content.allTypes')}
                 popupMatchSelectWidth={false} />
         <span style={{ fontSize: 12, color: '#888' }}>
-          本调用 {items.length} 项
-          ({Object.entries(typeCount).map(([t, c]) => `${typeMeta(t).label}×${c}`).join(' ')})
+          {t('content.callItemCount', { count: items.length })}
+          ({Object.entries(typeCount).map(([tp, c]) => `${typeMeta(tp).label}×${c}`).join(' ')})
         </span>
         {(typeFilter.length > 0 || n) && (
-          <span style={{ fontSize: 12, color: '#1677ff' }}>匹配 {matchedTotal} 项</span>
+          <span style={{ fontSize: 12, color: '#1677ff' }}>{t('content.matchedCount', { count: matchedTotal })}</span>
         )}
       </div>
 
@@ -452,15 +466,15 @@ export function CallContentView({ detail, content, onOpenCall }: {
         <Button block style={{ marginBottom: 10, borderStyle: 'dashed' }} loading={walking}
                 icon={<UpOutlined />}
                 onClick={() => void loadPrev()}>
-          加载上一节点 · #{nextPrev.row_id}{nextPrev.model ? ` · ${nextPrev.model}` : ''} · {nextPrev.item_count} 项
+          {t('content.loadPrev', { id: nextPrev.row_id, model: nextPrev.model ? ` · ${nextPrev.model}` : '', count: nextPrev.item_count })}
         </Button>
       ) : groups.length > 0 ? (
         <p style={{ textAlign: 'center', color: '#999', fontSize: 12, marginBottom: 10 }}>
-          已到链首（共回溯 {groups.length} 节点）
+          {t('content.chainRootReached', { count: groups.length })}
         </p>
       ) : (
         <p style={{ textAlign: 'center', color: '#bbb', fontSize: 12, marginBottom: 10 }}>
-          <DownOutlined style={{ marginRight: 4 }} />链首调用 · 更早的对话不在此链上
+          <DownOutlined style={{ marginRight: 4 }} />{t('content.chainRoot')}
         </p>
       )}
       {walkError && <p style={{ color: '#cf1322', fontSize: 12, marginBottom: 8 }}>{walkError}</p>}
@@ -469,7 +483,7 @@ export function CallContentView({ detail, content, onOpenCall }: {
       {groups.map(g => (
         <ChainNodeView key={g.row.row_id} match={match} onOpenCall={onOpenCall}
           node={{
-            label: '上文', rowId: g.row.row_id, model: g.row.model, tsMs: g.row.ts_ms,
+            label: t('content.nodePrev'), rowId: g.row.row_id, model: g.row.model, tsMs: g.row.ts_ms,
             itemCount: g.items.length, via: g.row.via, items: g.items,
             usage: {
               input_tokens: g.row.input_tokens, output_tokens: g.row.output_tokens,
@@ -479,10 +493,10 @@ export function CallContentView({ detail, content, onOpenCall }: {
       ))}
       <ChainNodeView match={match}
         node={{
-          label: '本调用', rowId: detail.id, model: detail.model, tsMs: detail.ts_ms,
+          label: t('content.nodeCurrent'), rowId: detail.id, model: detail.model, tsMs: detail.ts_ms,
           itemCount: items.length, current: true, items,
         }} />
-      {matchedTotal === 0 && <p style={{ color: '#888' }}>无匹配。</p>}
+      {matchedTotal === 0 && <p style={{ color: '#888' }}>{t('content.noMatch')}</p>}
     </div>
   )
 }

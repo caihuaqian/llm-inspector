@@ -4,6 +4,8 @@ import {
   ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, PartitionOutlined,
   PlusOutlined, ReloadOutlined, SaveOutlined, UndoOutlined,
 } from '@ant-design/icons'
+import { useTranslation } from 'react-i18next'
+import i18n from './i18n'
 import { fetchRoutes, putRoutes, reloadDialect, resetRoutes } from './api'
 import type { AppliedDialect, RouteRule, RouteTarget, RoutesConfig } from './types'
 
@@ -27,11 +29,11 @@ function asList(t: RouteTarget): string[] {
 
 function targetView(t: RouteTarget): { text: string; color: string; dialect: string | null } {
   const [first, ...rest] = asList(t)
-  if (first === 'ignore') return { text: '忽略', color: 'default', dialect: null }
-  if (first === 'auto') return { text: '自动 · 按请求体', color: 'purple', dialect: null }
+  if (first === 'ignore') return { text: i18n.t('routes.targetIgnore'), color: 'default', dialect: null }
+  if (first === 'auto') return { text: i18n.t('routes.targetAuto'), color: 'purple', dialect: null }
   if (first.startsWith('dialect:')) {
     const id = first.slice('dialect:'.length)
-    return { text: `方言 ${id}`, color: 'gold', dialect: id }
+    return { text: i18n.t('routes.targetDialect', { id }), color: 'gold', dialect: id }
   }
   const names = [first, ...rest].map((p) => PROTOCOL[p]?.name ?? p)
   return { text: names.join(' / '), color: PROTOCOL[first]?.color ?? 'default', dialect: null }
@@ -41,29 +43,30 @@ function targetView(t: RouteTarget): { text: string; color: string; dialect: str
 function matchText(r: RouteRule): string {
   const m = r.match
   const parts: string[] = []
-  parts.push(m.methods?.length ? m.methods.join(' ').toUpperCase() : '任意方法')
-  parts.push(m.hosts?.length ? m.hosts.join(', ') : '任意域名')
-  if (m.path) parts.push(`路径 = ${m.path}`)
-  if (m.path_prefix) parts.push(`前缀 ${m.path_prefix}`)
-  if (m.path_suffix?.length) parts.push(`结尾 ${m.path_suffix.join(' / ')}`)
-  if (m.path_contains?.length) parts.push(`包含 ${m.path_contains.join(' / ')}`)
+  parts.push(m.methods?.length ? m.methods.join(' ').toUpperCase() : i18n.t('common.requestMethodAny'))
+  parts.push(m.hosts?.length ? m.hosts.join(', ') : i18n.t('common.hostAny'))
+  if (m.path) parts.push(i18n.t('common.pathEq', { value: m.path }))
+  if (m.path_prefix) parts.push(i18n.t('common.pathPrefix', { value: m.path_prefix }))
+  if (m.path_suffix?.length) parts.push(i18n.t('common.pathSuffix', { value: m.path_suffix.join(' / ') }))
+  if (m.path_contains?.length) parts.push(i18n.t('common.pathContains', { value: m.path_contains.join(' / ') }))
   return parts.join(' · ')
 }
 
 function DialectStatus({ d, onReload }: { d: AppliedDialect | undefined; onReload: () => void }) {
-  if (!d) return <Tooltip title="dialects/ 目录里没有这个脚本"><Tag variant="filled" color="red">文件不存在</Tag></Tooltip>
-  if (d.error) return <Tooltip title={d.error}><Tag variant="filled" color="red">装载失败</Tag></Tooltip>
+  const { t } = useTranslation()
+  if (!d) return <Tooltip title={t('routes.statusMissingTip')}><Tag variant="filled" color="red">{t('dialects.statusMissing')}</Tag></Tooltip>
+  if (d.error) return <Tooltip title={d.error}><Tag variant="filled" color="red">{t('dialects.statusLoadFailed')}</Tag></Tooltip>
   if (d.loaded) {
     return (
       <>
-        <Tag variant="filled" color="green">已装载</Tag>
-        <Tooltip title="换掉这个方言的引擎（源码没变也换）；在途会话按原版本收尾">
-          <Button size="small" icon={<ReloadOutlined />} onClick={onReload}>重载 JS</Button>
+        <Tag variant="filled" color="green">{t('dialects.statusLoaded')}</Tag>
+        <Tooltip title={t('routes.reloadJsTip')}>
+          <Button size="small" icon={<ReloadOutlined />} onClick={onReload}>{t('routes.reloadJs')}</Button>
         </Tooltip>
       </>
     )
   }
-  return <Tag variant="filled">未装载</Tag>
+  return <Tag variant="filled">{t('routes.statusUnloaded')}</Tag>
 }
 
 export function RoutesSettingsCard({
@@ -73,6 +76,7 @@ export function RoutesSettingsCard({
   refreshKey?: number
   onRoutesChanged?: () => void
 }) {
+  const { t } = useTranslation()
   const [saved, setSaved] = useState<RoutesConfig | null>(null)
   const [appliedVersion, setAppliedVersion] = useState<number | null>(null)
   const [dialects, setDialects] = useState<AppliedDialect[]>([])
@@ -91,9 +95,9 @@ export function RoutesSettingsCard({
       if (resp.saved) setDraft(resp.saved.routes)
       setShowJson(false)
     } catch {
-      setMessage({ kind: 'err', text: '读取路由表失败——请确认本地 Inspector 服务（serve）已启动。' })
+      setMessage({ kind: 'err', text: t('routes.loadError') })
     }
-  }, [])
+  }, [t])
 
   useEffect(() => { void load() }, [load, refreshKey])
 
@@ -125,23 +129,23 @@ export function RoutesSettingsCard({
     const r = await putRoutes({ ...saved, routes: draft })
     setBusy(false)
     if (!r.ok) {
-      setMessage({ kind: 'err', text: `保存失败：${r.error ?? '未知错误'}（编辑内容已保留）` })
+      setMessage({ kind: 'err', text: t('common.saveFailedKeepDraft', { error: r.error ?? t('common.unknownError') }) })
       return
     }
     await load()
     onRoutesChanged?.()
-    setMessage({ kind: 'wait', text: '已保存——等待宿主应用（约 2 秒）…' })
+    setMessage({ kind: 'wait', text: t('common.savedWaitingHost') })
     window.setTimeout(() => { void load(); onRoutesChanged?.() }, 2500)
   }
 
   const applyJson = () => {
     try {
       const parsed = JSON.parse(json) as { routes?: RouteRule[] }
-      if (!Array.isArray(parsed.routes)) throw new Error('缺 routes 数组')
+      if (!Array.isArray(parsed.routes)) throw new Error(t('routes.jsonMissingRoutes'))
       update(() => parsed.routes!)
       setMessage(null)
     } catch (e) {
-      setMessage({ kind: 'err', text: `JSON 不合法：${e instanceof Error ? e.message : String(e)}` })
+      setMessage({ kind: 'err', text: t('common.jsonInvalid', { error: e instanceof Error ? e.message : String(e) }) })
     }
   }
 
@@ -149,88 +153,87 @@ export function RoutesSettingsCard({
     setBusy(true)
     const r = await resetRoutes()
     setBusy(false)
-    setMessage(r.ok ? { kind: 'ok', text: '已恢复默认规则' } : { kind: 'err', text: `恢复失败：${r.error}` })
+    setMessage(r.ok ? { kind: 'ok', text: t('routes.resetOk') } : { kind: 'err', text: t('routes.resetFailed', { error: r.error ?? t('common.unknownError') }) })
     if (r.ok) { await load(); onRoutesChanged?.() }
   }
 
   const doReload = async (id: string) => {
     const r = await reloadDialect(id)
     setMessage(r.ok
-      ? { kind: 'wait', text: `已请求重载 ${id}——在途会话按原版本收尾…` }
-      : { kind: 'err', text: `重载请求失败：${r.error}` })
+      ? { kind: 'wait', text: t('routes.reloadWaiting', { id }) }
+      : { kind: 'err', text: t('routes.reloadFailed', { error: r.error ?? t('common.unknownError') }) })
     if (r.ok) window.setTimeout(() => { void load() }, 2500)
   }
 
   return (
     <section className="cc-section">
       <header className="cc-section-head">
-        <span className="cc-section-toggle"><PartitionOutlined /> 协议分流路由（routes.json）</span>
-        <span className="cc-meta">自上而下、首条命中为准；开关就是路由与方言的启停。改路由不惊动系统扩展</span>
+        <span className="cc-section-toggle"><PartitionOutlined /> {t('routes.title')}</span>
+        <span className="cc-meta">{t('routes.meta')}</span>
       </header>
       <div className="settings-body">
         {message && <Alert className="drill-banner" type={message.kind === 'ok' ? 'success' : message.kind === 'err' ? 'error' : 'info'} showIcon title={message.text} />}
-        {appliedVersion === null && <p className="cc-hint">宿主尚未回执（capture 未运行或刚启动）——这里保存的路由会在下次运行时应用。</p>}
-        {applied && <p className="cc-meta">已生效 v{appliedVersion}</p>}
+        {appliedVersion === null && <p className="cc-hint">{t('common.hostNoReceiptHint')}</p>}
+        {applied && <p className="cc-meta">{t('common.appliedVersion', { version: appliedVersion })}</p>}
         {unbound.length > 0 && (
           <p className="cc-hint">
-            发现尚未绑定路由的脚本：
+            {t('routes.unboundFound')}
             {unbound.map((d) => (
               <span key={d.id} style={{ marginRight: 12 }}>
                 <code className="mono">{d.id}.js</code>{' '}
-                <Button size="small" icon={<PlusOutlined />} onClick={() => addFor(d.id)}>添加路由</Button>
+                <Button size="small" icon={<PlusOutlined />} onClick={() => addFor(d.id)}>{t('routes.addRoute')}</Button>
               </span>
             ))}
           </p>
         )}
         <div className="rule-list">
           {draft.map((r, i) => {
-            const t = targetView(r.target)
+            const tv = targetView(r.target)
             return (
               <div key={r.id} className="rule-row">
                 <span className="cc-meta">{i + 1}</span>
-                <Tooltip title={r.enabled ? '停用后这条规则不参与匹配；方言路由的引擎随之退休' : '启用'}>
+                <Tooltip title={r.enabled ? t('routes.disableTip') : t('routes.enableTip')}>
                   <Switch size="small" checked={r.enabled} onChange={(v) => toggle(i, v)} />
                 </Tooltip>
-                <Tag variant="filled" color={t.color}>{t.text}</Tag>
+                <Tag variant="filled" color={tv.color}>{tv.text}</Tag>
                 <Tooltip title={r.id}>
                   <code className="rule-value mono">{matchText(r)}</code>
                 </Tooltip>
                 {r.note && <span className="cc-meta">{r.note}</span>}
-                {t.dialect && <DialectStatus d={dialectOf(t.dialect)} onReload={() => void doReload(t.dialect!)} />}
-                <Tooltip title="上移（更先匹配）"><Button size="small" icon={<ArrowUpOutlined />} disabled={i === 0} onClick={() => move(i, -1)} /></Tooltip>
-                <Tooltip title="下移"><Button size="small" icon={<ArrowDownOutlined />} disabled={i === draft.length - 1} onClick={() => move(i, 1)} /></Tooltip>
-                <Tooltip title="删除"><Button size="small" danger icon={<DeleteOutlined />} onClick={() => remove(i)} /></Tooltip>
+                {tv.dialect && <DialectStatus d={dialectOf(tv.dialect)} onReload={() => void doReload(tv.dialect!)} />}
+                <Tooltip title={t('routes.moveUpTip')}><Button size="small" icon={<ArrowUpOutlined />} disabled={i === 0} onClick={() => move(i, -1)} /></Tooltip>
+                <Tooltip title={t('routes.moveDownTip')}><Button size="small" icon={<ArrowDownOutlined />} disabled={i === draft.length - 1} onClick={() => move(i, 1)} /></Tooltip>
+                <Tooltip title={t('common.delete')}><Button size="small" danger icon={<DeleteOutlined />} onClick={() => remove(i)} /></Tooltip>
               </div>
             )
           })}
-          {draft.length === 0 && <p className="cc-hint">（空——所有请求都不会被识别）</p>}
+          {draft.length === 0 && <p className="cc-hint">{t('routes.emptyRules')}</p>}
         </div>
         <div className="settings-row">
-          <span className="settings-label">编辑 JSON 源码（增删规则、换反代域名、企业多态网关）</span>
+          <span className="settings-label">{t('routes.jsonLabel')}</span>
           <Button size="small" onClick={() => { setJson(JSON.stringify({ routes: draft }, null, 2)); setShowJson(!showJson) }}>
-            {showJson ? '收起' : '展开'}
+            {showJson ? t('common.collapse') : t('common.expand')}
           </Button>
         </div>
         {showJson && (
           <>
             <Input.TextArea className="mono" rows={12} value={json} onChange={(e) => setJson(e.target.value)} />
             <div className="settings-actions">
-              <Button size="small" onClick={applyJson}>应用到上表</Button>
-              <Button size="small" onClick={() => setJson(JSON.stringify({ routes: draft }, null, 2))}>还原编辑</Button>
+              <Button size="small" onClick={applyJson}>{t('common.applyToTable')}</Button>
+              <Button size="small" onClick={() => setJson(JSON.stringify({ routes: draft }, null, 2))}>{t('common.restoreDraft')}</Button>
             </div>
           </>
         )}
         <p className="cc-hint">
-          目标可写：<code>ignore</code> / <code>auto</code> / <code>dialect:&lt;文件名&gt;</code> / <code>anthropic-messages</code> · <code>openai-responses</code> · <code>openai-chat</code> · <code>gemini</code>（或它们的数组）。
-          自动档按请求体形状判协议；判出来的结果不会回写这张表。
+          {t('routes.targetHintPrefix')}<code>ignore</code> / <code>auto</code> / <code>dialect:&lt;id&gt;</code> / <code>anthropic-messages</code> · <code>openai-responses</code> · <code>openai-chat</code> · <code>gemini</code>{t('routes.targetHintEnd')}
         </p>
         <div className="settings-actions">
-          <Button type="primary" icon={<SaveOutlined />} loading={busy} disabled={!dirty || !saved} onClick={() => void save()}>保存并应用</Button>
-          <Button icon={<UndoOutlined />} disabled={!dirty} onClick={() => { setDraft(saved?.routes ?? []); setMessage(null) }}>撤销修改</Button>
-          <Popconfirm title="恢复默认规则？你自己加的规则会被移除。" onConfirm={() => void reset()}>
-            <Button icon={<ReloadOutlined />}>恢复默认规则</Button>
+          <Button type="primary" icon={<SaveOutlined />} loading={busy} disabled={!dirty || !saved} onClick={() => void save()}>{t('common.saveAndApply')}</Button>
+          <Button icon={<UndoOutlined />} disabled={!dirty} onClick={() => { setDraft(saved?.routes ?? []); setMessage(null) }}>{t('common.revertChanges')}</Button>
+          <Popconfirm title={t('routes.resetConfirm')} onConfirm={() => void reset()}>
+            <Button icon={<ReloadOutlined />}>{t('routes.resetBtn')}</Button>
           </Popconfirm>
-          {dirty && <span className="cc-meta">有未保存的修改</span>}
+          {dirty && <span className="cc-meta">{t('common.unsavedChanges')}</span>}
         </div>
       </div>
     </section>

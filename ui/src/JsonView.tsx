@@ -1,6 +1,7 @@
 import { useMemo, useState, useCallback } from 'react'
 import { Input, Button, Tooltip } from 'antd'
 import { SearchOutlined, CopyOutlined } from '@ant-design/icons'
+import { useTranslation } from 'react-i18next'
 
 /**
  * 交互式 JSON 树：
@@ -41,6 +42,7 @@ function strMatches(text: string, q: string): boolean {
 }
 
 function Node({ k, v, path, collapsed, toggle, query, matches }: NodeProps) {
+  const { t } = useTranslation()
   const isObj = v !== null && typeof v === 'object'
   const isCollapsed = collapsed.has(path)
   // 搜索时：命中路径强制展开
@@ -59,7 +61,7 @@ function Node({ k, v, path, collapsed, toggle, query, matches }: NodeProps) {
         <div className="jrow" data-m={strMatches(v, query) || strMatches(k ?? '', query) ? 1 : undefined}>
           {keyNode}
           <span className="js">
-            "{highlight(tooLong ? v.slice(0, 150) + ` …（共 ${v.length} 字符，` : v, query)}{tooLong && <a onClick={() => toggle(path)}>展开）</a>}
+            "{highlight(tooLong ? v.slice(0, 150) + t('json.longTruncated', { count: v.length }) : v, query)}{tooLong && <a onClick={() => toggle(path)}>{t('json.longExpand')}</a>}
             {tooLong ? '' : '"'}
           </span>
         </div>
@@ -84,7 +86,7 @@ function Node({ k, v, path, collapsed, toggle, query, matches }: NodeProps) {
   return (
     <div className="jnode">
       <div className="jrow" role="button" tabIndex={0} aria-expanded={!!open}
-        aria-label={`${open ? '折叠' : '展开'} ${k ?? '根节点'}`}
+        aria-label={`${open ? t('json.toggleFold') : t('json.toggleExpand')} ${k ?? t('json.rootNode')}`}
         data-m={anyHit || selfHit ? 1 : undefined} onClick={() => toggle(path)} style={{ cursor: 'pointer' }}
         onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle(path) } }}>
         <span className="jtoggle">{open ? '▾' : '▸'}</span>
@@ -92,7 +94,7 @@ function Node({ k, v, path, collapsed, toggle, query, matches }: NodeProps) {
         {!open && (
           <span className="jdim">
             {isArr ? `[${count}]` : `{${count}}`}
-            {anyHit && <span className="jhit"> · 命中</span>}
+            {anyHit && <span className="jhit"> · {t('json.hit')}</span>}
           </span>
         )}
       </div>
@@ -155,6 +157,7 @@ function defaultCollapsed(v: Json, path: string, depth: number, out: Set<string>
 }
 
 export function JsonView({ text, name }: { text: string; name: string }) {
+  const { t } = useTranslation()
   const data = useMemo<Json | null>(() => {
     try { return JSON.parse(text) } catch { return null }
   }, [text])
@@ -218,19 +221,19 @@ export function JsonView({ text, name }: { text: string; name: string }) {
         <Input
           size="small" allowClear
           prefix={<SearchOutlined />}
-          placeholder={`搜索 ${name} 关键字…`}
-          aria-label={`搜索 ${name} 关键字`}
+          placeholder={t('json.searchPlaceholder', { name })}
+          aria-label={t('json.searchAria', { name })}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onPressEnter={() => setSearchTick((t) => t + 1)}
           style={{ width: 220 }}
         />
-        {query && <span className="jhit-count">{matches.size} 处匹配</span>}
+        {query && <span className="jhit-count">{t('json.matchCount', { count: matches.size })}</span>}
         <span className="jspacer" />
-        <Tooltip title="智能折叠（长数组收起、长文本截断）"><Button size="small" onClick={smartCollapse}>智能</Button></Tooltip>
-        <Tooltip title="全部展开"><Button size="small" onClick={expandAll}>展开</Button></Tooltip>
-        <Tooltip title="全部折叠"><Button size="small" onClick={collapseAll}>折叠</Button></Tooltip>
-        <Tooltip title="复制原始 JSON"><Button aria-label="复制原始 JSON" size="small" icon={<CopyOutlined />} onClick={() => navigator.clipboard?.writeText(text)} /></Tooltip>
+        <Tooltip title={t('json.smartTip')}><Button size="small" onClick={smartCollapse}>{t('json.smart')}</Button></Tooltip>
+        <Tooltip title={t('json.expandAllTip')}><Button size="small" onClick={expandAll}>{t('json.expandAll')}</Button></Tooltip>
+        <Tooltip title={t('json.collapseAllTip')}><Button size="small" onClick={collapseAll}>{t('json.collapseAll')}</Button></Tooltip>
+        <Tooltip title={t('json.copyRaw')}><Button aria-label={t('json.copyRaw')} size="small" icon={<CopyOutlined />} onClick={() => navigator.clipboard?.writeText(text)} /></Tooltip>
       </div>
       <div className="jtree">
         <Node k={null} v={data} path="" collapsed={effectiveCollapsed} toggle={toggle} query={query} matches={matches} />

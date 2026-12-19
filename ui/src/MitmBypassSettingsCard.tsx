@@ -4,6 +4,8 @@ import {
   ClearOutlined, DeleteOutlined, PlusOutlined, ReloadOutlined,
   SafetyOutlined, SaveOutlined, UndoOutlined,
 } from '@ant-design/icons'
+import { useTranslation } from 'react-i18next'
+import i18n from './i18n'
 import { clearAutoMitmBypass, fetchMitmBypass, putMitmBypass } from './api'
 import type { AutoTrippedSnapshot, BypassRule, BypassRuleSpec, MitmBypassConfig } from './types'
 
@@ -112,22 +114,23 @@ function shortProcessLabel(proc: string): string {
 
 function formatRemaining(expiresAtMs: number): string {
   const remSec = Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000))
-  if (remSec === 0) return '已到期'
-  if (remSec < 60) return `剩 ${remSec}s`
+  if (remSec === 0) return i18n.t('bypass.remainingExpired')
+  if (remSec < 60) return i18n.t('bypass.remainingSec', { s: remSec })
   const min = Math.floor(remSec / 60)
   const sec = remSec % 60
-  return sec === 0 ? `剩 ${min}m` : `剩 ${min}m${sec}s`
+  return sec === 0 ? i18n.t('bypass.remainingMin', { m: min }) : i18n.t('bypass.remainingMinSec', { m: min, s: sec })
 }
 
 function formatTime(tsMs: number): string {
   try {
-    return new Date(tsMs).toLocaleTimeString('zh-CN', { hour12: false })
+    return new Date(tsMs).toLocaleTimeString(i18n.resolvedLanguage ?? 'zh-CN', { hour12: false })
   } catch {
     return ''
   }
 }
 
 export function MitmBypassSettingsCard() {
+  const { t } = useTranslation()
   const [saved, setSaved] = useState<MitmBypassConfig | null>(null)
   const [appliedVersion, setAppliedVersion] = useState<number | null>(null)
   const [appliedAt, setAppliedAt] = useState<number | null>(null)
@@ -164,9 +167,9 @@ export function MitmBypassSettingsCard() {
       setDraftRules(resp.saved?.rules ?? [])
       setShowJson(false)
     } catch {
-      setMessage({ kind: 'err', text: '读取 TLS 绕过配置失败——请确认本地 Inspector 服务（serve）已启动。' })
+      setMessage({ kind: 'err', text: t('bypass.loadError') })
     }
-  }, [])
+  }, [t])
 
   useEffect(() => {
     void load()
@@ -195,7 +198,7 @@ export function MitmBypassSettingsCard() {
     if (portText) {
       const parsed = Number(portText)
       if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-        setMessage({ kind: 'err', text: '端口必须是 1–65535 的整数。' })
+        setMessage({ kind: 'err', text: t('bypass.invalidPort') })
         return
       }
       port = parsed
@@ -209,7 +212,7 @@ export function MitmBypassSettingsCard() {
         }
       : host
     if (draftRules.some((r) => sameRule(r, spec))) {
-      setMessage({ kind: 'err', text: '已存在相同的绕过规则。' })
+      setMessage({ kind: 'err', text: t('bypass.dupRule') })
       return
     }
     setDraftRules((prev) => [...prev, spec])
@@ -233,14 +236,14 @@ export function MitmBypassSettingsCard() {
 
   const promoteToStatic = (item: AutoTrippedSnapshot) => {
     const spec: BypassRuleSpec = item.process
-      ? { host: item.host, process: item.process, enabled: true, note: '由自动熔断转入' }
+      ? { host: item.host, process: item.process, enabled: true, note: t('bypass.promotedNote') }
       : item.host
     if (draftRules.some((r) => sameRule(r, spec))) {
-      setMessage({ kind: 'ok', text: `${item.host} 已在静态绕过列表里。` })
+      setMessage({ kind: 'ok', text: t('bypass.alreadyStatic', { host: item.host }) })
       return
     }
     setDraftRules((prev) => [...prev, spec])
-    setMessage({ kind: 'wait', text: `已将 ${item.host} 移入静态待保存列表——点击「保存并应用」后永久生效。` })
+    setMessage({ kind: 'wait', text: t('bypass.movedToStatic', { host: item.host }) })
   }
 
   const save = async () => {
@@ -252,11 +255,11 @@ export function MitmBypassSettingsCard() {
     })
     setBusy(false)
     if (!r.ok) {
-      setMessage({ kind: 'err', text: `保存失败：${r.error ?? '未知错误'}（编辑内容已保留）` })
+      setMessage({ kind: 'err', text: t('common.saveFailedKeepDraft', { error: r.error ?? t('common.unknownError') }) })
       return
     }
     await load()
-    setMessage({ kind: 'wait', text: '已保存——等待宿主应用（约 2 秒）…' })
+    setMessage({ kind: 'wait', text: t('common.savedWaitingHost') })
     window.setTimeout(() => { void refreshReceiptOnly() }, 2500)
   }
 
@@ -265,20 +268,20 @@ export function MitmBypassSettingsCard() {
     const r = await clearAutoMitmBypass()
     setBusy(false)
     setMessage(r.ok
-      ? { kind: 'wait', text: '已请求清空自动熔断表——宿主 ≤2 秒内生效…' }
-      : { kind: 'err', text: `清空失败：${r.error}` })
+      ? { kind: 'wait', text: t('bypass.clearWaiting') }
+      : { kind: 'err', text: t('bypass.clearFailed', { error: r.error ?? t('common.unknownError') }) })
     if (r.ok) window.setTimeout(() => { void refreshReceiptOnly() }, 2500)
   }
 
   const applyJson = () => {
     try {
       const parsed = JSON.parse(json) as Partial<MitmBypassConfig>
-      if (!Array.isArray(parsed.rules)) throw new Error('缺 rules 数组')
+      if (!Array.isArray(parsed.rules)) throw new Error(t('bypass.jsonMissingRules'))
       setDraftRules(parsed.rules)
       if (typeof parsed.auto_bypass === 'boolean') setDraftAuto(parsed.auto_bypass)
       setMessage(null)
     } catch (e) {
-      setMessage({ kind: 'err', text: `JSON 不合法：${e instanceof Error ? e.message : String(e)}` })
+      setMessage({ kind: 'err', text: t('common.jsonInvalid', { error: e instanceof Error ? e.message : String(e) }) })
     }
   }
 
@@ -287,8 +290,8 @@ export function MitmBypassSettingsCard() {
   return (
     <section className="cc-section">
       <header className="cc-section-head">
-        <span className="cc-section-toggle"><SafetyOutlined /> TLS 免解密绕过（mitm-bypass.json）</span>
-        <span className="cc-meta">读完 ClientHello 后匹配 SNI / 进程；命中走盲隧道原样透传，不惊动系统扩展</span>
+        <span className="cc-section-toggle"><SafetyOutlined /> {t('bypass.title')}</span>
+        <span className="cc-meta">{t('bypass.meta')}</span>
       </header>
       <div className="settings-body">
         {message && (
@@ -301,15 +304,15 @@ export function MitmBypassSettingsCard() {
         )}
 
         <div className="settings-row">
-          <span className="settings-label">证书拒签自动熔断旁路（推荐开启；不修改静态规则）</span>
+          <span className="settings-label">{t('bypass.autoLabel')}</span>
           <Switch size="small" checked={draftAuto} onChange={(v) => { setDraftAuto(v); setMessage(null) }} />
-          {applied && <span className="cc-meta">已生效 v{appliedVersion}</span>}
-          {appliedVersion === null && <span className="cc-meta">宿主尚未回执</span>}
+          {applied && <span className="cc-meta">{t('common.appliedVersion', { version: appliedVersion })}</span>}
+          {appliedVersion === null && <span className="cc-meta">{t('common.hostNoReceipt')}</span>}
         </div>
 
         <div className="bypass-subgroup">
           <div className="bypass-subhead">
-            <span className="settings-label">静态绕过规则（{draftRules.length} 条）</span>
+            <span className="settings-label">{t('bypass.staticHead', { count: draftRules.length })}</span>
           </div>
           {draftRules.map((spec, i) => {
             const r = asDetailed(spec)
@@ -317,7 +320,7 @@ export function MitmBypassSettingsCard() {
             return (
               <div key={key} className="bypass-item">
                 <div className="bypass-item-main">
-                  <Tooltip title={r.enabled ? '停用后恢复 MITM 解密' : '启用免解密透传'}>
+                  <Tooltip title={r.enabled ? t('bypass.ruleDisableTip') : t('bypass.ruleEnableTip')}>
                     <Switch size="small" checked={r.enabled} onChange={(v) => toggleRule(i, v)} />
                   </Tooltip>
                   <code className="bypass-host mono">{r.host}</code>
@@ -332,7 +335,7 @@ export function MitmBypassSettingsCard() {
                   {r.note && <span className="cc-meta">{r.note}</span>}
                 </div>
                 <div className="bypass-item-side">
-                  <Tooltip title="删除">
+                  <Tooltip title={t('common.delete')}>
                     <Button size="small" danger icon={<DeleteOutlined />} onClick={() => removeRule(i)} />
                   </Tooltip>
                 </div>
@@ -340,55 +343,55 @@ export function MitmBypassSettingsCard() {
             )
           })}
           {draftRules.length === 0 && (
-            <p className="cc-hint">（空——仅在自动熔断触发或非 HTTP ALPN 时走盲隧道）</p>
+            <p className="cc-hint">{t('bypass.rulesEmpty')}</p>
           )}
           <div className="bypass-add-bar">
             <Input
               className="bypass-add-host"
-              placeholder="域名模式，如 *.tgalileo.com 或 .icloud.com"
+              placeholder={t('bypass.hostPlaceholder')}
               value={newHost}
               onChange={(e) => setNewHost(e.target.value)}
               onPressEnter={addRule}
             />
             <Input
               className="bypass-add-proc"
-              placeholder="进程限定（可选）"
+              placeholder={t('bypass.procPlaceholder')}
               value={newProcess}
               onChange={(e) => setNewProcess(e.target.value)}
               onPressEnter={addRule}
             />
             <Input
               className="bypass-add-port"
-              placeholder="端口"
+              placeholder={t('bypass.portPlaceholder')}
               value={newPort}
               onChange={(e) => setNewPort(e.target.value)}
               onPressEnter={addRule}
             />
-            <Button icon={<PlusOutlined />} onClick={addRule}>添加</Button>
+            <Button icon={<PlusOutlined />} onClick={addRule}>{t('common.add')}</Button>
           </div>
         </div>
 
         <div className="bypass-subgroup">
           <div className="bypass-subhead">
             <span className="settings-label">
-              当前自动熔断（{visibleAutoTripped.length} 项）
+              {t('bypass.autoHead', { count: visibleAutoTripped.length })}
             </span>
-            {hiddenCount > 0 && <span className="cc-meta">已归入静态 {hiddenCount} 项</span>}
-            {appliedAt !== null && <span className="cc-meta">回执 {formatTime(appliedAt)}</span>}
+            {hiddenCount > 0 && <span className="cc-meta">{t('bypass.hiddenStatic', { count: hiddenCount })}</span>}
+            {appliedAt !== null && <span className="cc-meta">{t('bypass.receiptTime', { time: formatTime(appliedAt) })}</span>}
             <div className="bypass-subhead-actions">
               <Button size="small" icon={<ReloadOutlined />} onClick={() => void refreshReceiptOnly()}>
-                刷新
+                {t('common.refresh')}
               </Button>
-              <Popconfirm title="清空所有运行态自动熔断条目？后续连接将重新尝试 MITM。" onConfirm={() => void clearAuto()}>
+              <Popconfirm title={t('bypass.clearConfirm')} onConfirm={() => void clearAuto()}>
                 <Button size="small" icon={<ClearOutlined />} disabled={autoTripped.length === 0 && appliedVersion === null}>
-                  清空自动熔断
+                  {t('bypass.clearBtn')}
                 </Button>
               </Popconfirm>
             </div>
           </div>
           {visibleAutoTripped.length === 0 ? (
             <p className="cc-hint">
-              {hiddenCount > 0 ? '当前自动熔断条目均已加入静态绕过规则。' : '当前没有处于熔断窗口的主机。'}
+              {hiddenCount > 0 ? t('bypass.autoAllStatic') : t('bypass.autoEmpty')}
             </p>
           ) : (
             visibleAutoTripped.map((item) => (
@@ -396,7 +399,7 @@ export function MitmBypassSettingsCard() {
                 <div className="bypass-auto-top">
                   <div className="bypass-item-main">
                     <Tag variant="filled" color={item.state === 'open' ? 'orange' : 'gold'} className="bypass-tag">
-                      {item.state === 'open' ? '熔断中' : '半开探测'}
+                      {item.state === 'open' ? t('bypass.stateOpen') : t('bypass.stateHalfOpen')}
                     </Tag>
                     <code className="bypass-host mono">{item.host}</code>
                     {item.process && (
@@ -408,15 +411,15 @@ export function MitmBypassSettingsCard() {
                     )}
                   </div>
                   <div className="bypass-item-side">
-                    <Button size="small" onClick={() => promoteToStatic(item)}>加入静态</Button>
+                    <Button size="small" onClick={() => promoteToStatic(item)}>{t('bypass.addToStatic')}</Button>
                   </div>
                 </div>
                 <div className="bypass-auto-meta">
-                  <Tooltip title={`ClientHello 结构指纹：${item.ch_fp}`}>
+                  <Tooltip title={`ClientHello fingerprint: ${item.ch_fp}`}>
                     <code className="mono">fp:{item.ch_fp.slice(0, 8)}</code>
                   </Tooltip>
-                  <span>放行 {item.bypassed_flows} 次</span>
-                  <span>熔断 {item.trips} 轮</span>
+                  <span>{t('bypass.bypassedFlows', { count: item.bypassed_flows })}</span>
+                  <span>{t('bypass.trips', { count: item.trips })}</span>
                   <span>{formatRemaining(item.expires_at_ms)}</span>
                   <Tooltip title={item.reason}>
                     <span className="bypass-auto-reason">{item.reason}</span>
@@ -429,23 +432,22 @@ export function MitmBypassSettingsCard() {
 
         <div className="bypass-subgroup">
           <div className="bypass-subhead">
-            <span className="settings-label">编辑 JSON 源码（mitm-bypass.json）</span>
+            <span className="settings-label">{t('bypass.jsonLabel')}</span>
             <Button size="small" onClick={() => { setJson(dumpJson()); setShowJson(!showJson) }}>
-              {showJson ? '收起' : '展开'}
+              {showJson ? t('common.collapse') : t('common.expand')}
             </Button>
           </div>
           {showJson && (
             <>
               <Input.TextArea className="mono" rows={8} value={json} onChange={(e) => setJson(e.target.value)} />
               <div className="settings-actions">
-                <Button size="small" onClick={applyJson}>应用到上表</Button>
-                <Button size="small" onClick={() => setJson(dumpJson())}>还原编辑</Button>
+                <Button size="small" onClick={applyJson}>{t('common.applyToTable')}</Button>
+                <Button size="small" onClick={() => setJson(dumpJson())}>{t('common.restoreDraft')}</Button>
               </div>
             </>
           )}
           <p className="cc-hint">
-            支持精确域名（<code>example.com</code>）、子域通配（<code>*.tgalileo.com</code>）、含根域通配（<code>.icloud.com</code>）和多段通配（<code>*.cos.*.myqcloud.com</code>）。
-            绕过连接不会产出明文 HTTP 观测事件。
+            {t('bypass.hintPrefix')}<code>example.com</code>{t('bypass.hintMid1')}<code>*.tgalileo.com</code>{t('bypass.hintMid2')}<code>.icloud.com</code>{t('bypass.hintMid3')}<code>*.cos.*.myqcloud.com</code>{t('bypass.hintEnd')}
           </p>
         </div>
 
@@ -457,16 +459,16 @@ export function MitmBypassSettingsCard() {
             disabled={!dirty}
             onClick={() => void save()}
           >
-            保存并应用
+            {t('common.saveAndApply')}
           </Button>
           <Button
             icon={<UndoOutlined />}
             disabled={!dirty}
             onClick={() => { setDraftAuto(baselineAuto); setDraftRules(baselineRules); setMessage(null) }}
           >
-            撤销修改
+            {t('common.revertChanges')}
           </Button>
-          {dirty && <span className="cc-meta">有未保存的修改</span>}
+          {dirty && <span className="cc-meta">{t('common.unsavedChanges')}</span>}
         </div>
       </div>
     </section>

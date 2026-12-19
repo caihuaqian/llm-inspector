@@ -1,99 +1,135 @@
-![LLM Inspector · 操作系统级透明 LLM 观测器](./docs/images/readme-banner.png)
+# LLM Inspector
 
-**看清 Agent 把什么发给了模型，调用了哪些工具，Token 又花在了哪里。**
+**English** · [简体中文](./README.zh-CN.md)　|　[Download for macOS](#record-your-first-call) · [Releases (Gitee)](https://gitee.com/tlaic/llm-inspector/releases) · [Changelog](./CHANGELOG.en.md) · [Privacy and permissions](#scope-privacy-and-uninstall)
 
-LLM Inspector（LIS）把命令行智能体、IDE 和浏览器里的模型调用放进同一份本地记录。选中要观察的进程，就能从一次请求读到模型回复，沿着上下文查看工具调用和结果。无需修改应用的 Base URL、配置应用代理、接入 SDK 或安装浏览器扩展。
+**Review web chats and coding agent calls in one local view.**
 
-[下载 macOS 版](https://gitee.com/tlaic/llm-inspector/releases) · [更新日志](./CHANGELOG.md) · [记录第一次调用](#记录第一次调用) · [接入网页对话](#接入网页对话) · [工作原理](#工作原理) · [从源码构建](#从源码构建)
+What did Codex send back to the model after a test failed? Open the call to see the command, the test output, and the reply. In the same list, you can revisit new ChatGPT and Gemini web conversations as separate records.
 
-## 一次提问背后发生了什么？
+![LLM Inspector · OS-level observability for LLM calls](./docs/images/readme-banner-en.png)
 
-假设你让编程助手「找出失败的测试并修好它」。界面上只看到一句提问和一段总结，中间可能发生了多次模型调用。
+LLM Inspector (LIS) captures traffic by process. You don’t need to change the app’s base URL, configure an in-app proxy, integrate an SDK, or install a browser extension. macOS requires network extension approval and local CA trust for HTTPS inspection. Starting with 0.30.7, install web chat plugins **in LIS**.
 
-| 想知道什么 | 在 LLM Inspector 里怎么看 |
+[Record your first call](#record-your-first-call) · [Web chat dialects](#web-chat-dialects) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
+
+## What can I inspect?
+
+![Calls from Codex, Claude Code, ChatGPT Web, and Gemini Web in the same local view](./docs/images/overview-en.png)
+
+*Development UI with sample data. The web examples use dialects. Each row represents a separate call.*
+
+| Start with | What to look for |
 | --- | --- |
-| 模型看到了哪些代码和指令？ | 打开 **调用记录 → 内容**，按类型筛选 System、用户消息、工具定义和工具结果，在已加载的上下文里搜索文件名。 |
-| 哪一步让 Agent 改变了做法？ | 展开上文，对照模型发出的工具调用、下一次请求带回的测试输出和最终回答。 |
-| 为什么这一小时输入量突然变大？ | 在 **用量统计** 里按模型或协议查看趋势，从汇总打开对应的调用记录，比较输入、输出和缓存读取量。 |
-| 浏览器里的对话也能一起看吗？ | 导入对应的[方言插件](#接入网页对话)，新产生的网页对话就能与标准 API 调用一起查看。 |
+| [Claude Code, Codex, or an IDE](#record-your-first-call) | In **Calls**, open a request. Filter by system instructions, user messages, tool definitions, or results. Search the loaded context for a filename. |
+| [ChatGPT Web or Gemini Web](#web-chat-dialects) | Start a new chat and ask a follow-up. Check that both turns appear in the conversation. |
+| A spike in token usage | In **Usage**, group by model or protocol. Open the calls behind a peak and compare input, output, and cache reads. |
 
-LIS 能看到的是应用与模型服务之间传输的内容。只在本地执行、没有发回模型的命令输出，不会出现在调用记录里。
+<details>
+<summary>Open example call #36 · Why did the free shipping test fail?</summary>
 
-## 平台支持
+The agent ran <code>cargo test --test cart</code>. In the next model request, the tool result shows that the cart charged $5 when the test expected $0. Search for <code>cart.rs</code> to see the exact failure the model received.
 
-| 平台 | 目前进度 |
+![Sample call showing a test command, the failed assertion, and the model’s explanation](./docs/images/calls-en.png)
+
+</details>
+
+LIS sees what travels between the app and the service. It can’t show command output that stays on your machine or context added only on the server. Some web APIs omit token counts. A zero or dash may mean usage is unknown.
+
+## Platform support
+
+| Platform | Status |
 | --- | --- |
-| [macOS](./docs/03-runtime-macos.md) | **当前发行平台**。macOS 12 及以上，支持 Apple Silicon 和 Intel。 |
-| [Linux](./docs/04-runtime-linux.md) | 实验阶段。已有 ARM64 上的 eBPF 捕获实现，面向开发者验证。 |
-| [Windows](./docs/05-runtime-windows.md) | 规划中，尚无可用安装包。 |
+| [macOS](./docs/03-runtime-macos.md) | **Current release** · macOS 12 or later, Apple Silicon and Intel |
+| [Linux](./docs/04-runtime-linux.md) | **Experimental** · ARM64 eBPF capture available for developer testing |
+| [Windows](./docs/05-runtime-windows.md) | **Planned** · No installer yet |
 
-## 记录第一次调用
+## Record your first call
 
-以下步骤适用于 macOS，界面名称以仓库中的 0.30.7 版为准。建议先选一个命令行工具，用不含敏感信息的问题试跑。
+**Choose the right files.** On [Releases (Gitee)](https://gitee.com/tlaic/llm-inspector/releases), look for a DMG under your chosen version. For 0.30.7, the DMG covers standard APIs. For web chats, also get the matching [dialect ZIP](#web-chat-dialects). The repository source ZIP is neither an installer nor a plugin.
 
-1. **安装应用。** 从 [Gitee Releases](https://gitee.com/tlaic/llm-inspector/releases) 下载对应的 DMG。Apple Silicon 选 `arm64`，Intel 选 `x86_64`。将 `LLM-Inspector.app` 拖入 `/Applications`，再从应用程序目录打开。
-2. **允许系统接管连接。** 按 macOS 提示批准 LLM Inspector 的网络扩展和 VPN 配置。这里用的是本机透明代理，目标应用仍使用原来的服务地址。
-3. **授权查看 HTTPS 内容。** 在 **运行设置 → 根证书与运行时信任** 中开启「系统根证书（登录钥匙串）」。此操作会改变当前用户的证书信任设置，请先了解[记录范围与隐私](#记录范围与隐私)。
-4. **选择监听目标。** 在 **运行设置 → 监听目标** 中添加实际发起请求的程序名（如 `codex`），点击「保存并应用」。也可按路径正则或 PID 选择。空列表不接管任何新连接。
-5. **验证结果。** 让目标应用新建连接，发送一句「只回复 OK」。打开 **调用记录 → LLM 调用**，点开新记录，核对进程、模型、请求内容和回复。
+If you only see source archives, use the previous release below or [build from source](#build-from-source).
 
-监听规则可以在线调整，无需重启 LIS。已建立的直连不会中途转入观测。如果应用一直复用旧连接，可重开目标应用再试。
+**Previous release (0.30.6)** · [Apple Silicon](https://gitee.com/tlaic/llm-inspector/releases/download/0.30.6/LLM-Inspector-0.30.6-macos-arm64.dmg) · [Intel](https://gitee.com/tlaic/llm-inspector/releases/download/0.30.6/LLM-Inspector-0.30.6-macos-x86_64.dmg) · [SHA256SUMS](https://gitee.com/tlaic/llm-inspector/releases/download/0.30.6/SHA256SUMS). This version bundled the web parsers and predates the CA and dialect settings below. Follow its [release instructions](https://gitee.com/tlaic/llm-inspector/releases#release-0.30.6).
 
-部分 Node / Electron 应用使用独立的证书信任设置。需要时开启「Node / Electron 桌面应用兼容」，再重开目标应用。终端里的 Node 工具可按同一卡片提示设置 `NODE_EXTRA_CA_CERTS`。
+### First run on macOS with 0.30.7
 
-## 接入网页对话
+Start with one CLI tool and a prompt that contains no sensitive information.
 
-**标准 API 开箱可用。网页版 ChatGPT 和 Gemini 使用各自的通信格式，从 0.30.7 起需要单独导入解析插件。** 项目把这类解析器叫作「方言」。
+1. **Install the app.** Check the DMG against the SHA-256 checksum for your version. Choose `arm64` for Apple Silicon or `x86_64` for Intel. Drag `LLM-Inspector.app` into `/Applications` and launch it from there.
+2. **Approve the network extension and VPN configuration** when macOS prompts you. LIS uses a local transparent proxy. The target app keeps its original service address.
+3. **Allow HTTPS inspection.** Read [Scope, privacy, and uninstall](#scope-privacy-and-uninstall) first. In **Settings → Root CA & Runtime Trust**, enable **System Root CA (Login Keychain)**. This changes certificate trust for your user account.
+4. **Choose a process.** In **Settings → Capture Targets**, add the executable name of the process making the request, such as `codex`. Save and apply the change. You can also match a path with a regular expression or specify a PID. An empty list captures no new connections.
+5. **Verify the result.** Have the app open a fresh connection and send “Reply OK only”. In **Calls**, open the new LLM call and check the process, model, request, and reply.
 
-![方言包由 manifest.json 和 index.js 组成，可在运行时加载](./docs/images/dialect-plugin.png)
+You can change capture rules while LIS is running. Existing direct connections stay direct. If the app keeps reusing one, reopen the app and try again.
 
-1. 准备可信来源的 `web-chatgpt-*.zip` 或 `web-gemini-*.zip`。也可以用下方命令从[仓库示例](./dialects/)打包。
-2. 在 **运行设置 → 方言插件（Dialects）** 中点击「导入方言包（.zip）」，确认插件启用、匹配域名和路径正确。
-3. 将浏览器实际负责联网的进程加入监听目标并保存。打开网页发起一轮新对话，在 **调用记录** 中查看结果。
+Some Node and Electron apps use their own certificate stores. If needed, enable **Node / Electron desktop compatibility** and restart the target app. For Node tools in a terminal, follow the instructions in the same panel to set `NODE_EXTRA_CA_CERTS`.
 
-在仓库根目录运行以下命令即可生成两个示例包，需要 Python 3。
+## Web chat dialects
+
+**Standard APIs work out of the box.** ChatGPT Web and Gemini Web use their own message formats. Starting with 0.30.7, each needs a separate parser plugin, called a *dialect*.
+
+![A dialect zip contains manifest.json and index.js. LIS validates the package and loads it at runtime.](./docs/images/dialect-plugin-en.png)
+
+1. Get `web-chatgpt-*.zip` or `web-gemini-*.zip` from a trusted source, or build the [examples](./dialects/) with the command below.
+2. In **Settings → Dialects**, import the zip file. Check that the dialect is enabled and that its host and path match the site.
+3. Add the browser process that handles network requests to **Capture Targets** and save. Start a new web chat, ask a follow-up, and check both turns in **Calls**. LIS does not import past chats.
+
+To build both example packages, run this command from the repository root with Python 3 installed.
 
 ```bash
 bash scripts/pack-dialects.sh
-# 输出到 dist/dialects/
+# Output directory: dist/dialects/
 ```
 
-插件包中的 `manifest.json` 描述匹配规则，`index.js` 负责解析。可以在界面中查看源码、调整域名和路径、启停或升级插件。网页接口变化时，插件可能需要更新。
+Each package contains matching rules in `manifest.json` and a parser in `index.js`. In **Dialects**, you can inspect the source, edit hosts and paths, and enable, disable, or upgrade a plugin. Changes to a site’s API may require a plugin update.
 
-## 工作原理
+## How it works
 
-![以 macOS 为例，从应用进程经 NetworkExtension 到本地 Rust 引擎和存储](./docs/images/how-it-works.png)
+![On macOS, NetworkExtension routes selected connections to the local Rust engine for parsing and storage.](./docs/images/how-it-works-en.png)
 
-- **按进程选择连接。** macOS 的 NetworkExtension 负责匹配和转交流量，普通用户权限下的桌面应用运行 Rust 观测引擎。无需向目标进程注入代码。
-- **边转发边解析。** 对允许解密的连接，LIS 在本机终止 TLS 并与上游建立连接。支持 HTTP/1.1、HTTP/2、SSE 和 WebSocket，也能处理 HTTP CONNECT 和 SOCKS5 链路。
-- **把协议还原成调用。** 内置 Anthropic Messages、OpenAI Responses（含 WebSocket）、OpenAI Chat Completions 和 Gemini 解析器。自定义协议可交给方言插件。
-- **复用重复内容。** 多轮请求可能反复携带同一段历史。LIS 复用已存储的内容，打开详情时再展开上文。根据历史前缀推断的关联可能在上下文压缩或改写后断开。
+- **Select connections by process.** On macOS, NetworkExtension matches and forwards traffic to the Rust engine in the desktop app. The app runs as your regular user. LIS injects no code into the target process.
+- **Parse traffic as it flows.** For connections marked for inspection, LIS terminates TLS locally and opens a separate connection upstream. It supports HTTP/1.1, HTTP/2, SSE, and WebSocket, including connections through HTTP CONNECT and SOCKS5 proxies.
+- **Turn messages into calls.** Built-in parsers cover Anthropic Messages, OpenAI Responses (including WebSocket), OpenAI Chat Completions, and Gemini. Dialects handle custom protocols.
+- **Reuse repeated content.** Requests often include the same conversation history. LIS reuses stored content and reconstructs earlier turns when you open a call. If an app compresses or rewrites its context, LIS may lose the link between calls it matched by their shared message prefix.
 
-输入用量包含新读和缓存读取，缓存命中率按缓存读取占输入总量的比例计算。部分网页接口没有返回 Token 数，此时显示的 0 不能用来判断实际消耗。
+Input tokens include both uncached tokens and cache reads. The cache hit rate is the share of input tokens read from cache.
 
-## 没看到预期的调用？
+## Troubleshooting
 
-| 现象 | 先检查 |
+| Symptom | What to check |
 | --- | --- |
-| 「流观测」没有目标进程 | 确认菜单栏未暂停观测、扩展已获批准、规则匹配实际联网进程。程序名需完全匹配，浏览器可能由子进程发请求。 |
-| 有连接，没有明文内容 | 检查目标运行时是否信任本地根证书，以及域名是否命中「TLS 免解密绕过」或证书拒签自动熔断。 |
-| 有请求，没有结构化对话 | 在「未识别 LLM」中查找疑似调用，核对协议路由和方言版本。其他流量的样本可在「Unknown」中查看，具体取决于记录设置。 |
+| The target process is missing from **Flows** | Check that observation is running, macOS has approved the extension, and the rule matches the process making the connection. Executable names must match exactly. Browsers may use a child process. |
+| A connection appears, but there’s no plaintext | Check whether the target runtime trusts the local CA. In **TLS Bypass**, look for a matching rule or a temporary bypass after the client rejected a certificate. |
+| A request appears, but there’s no structured conversation | Check **Unrecognized LLM**, the protocol routes, and the dialect version. Depending on your logging settings, **Unknown** may contain samples of other traffic. |
 
-## 记录范围与隐私
+## Scope, privacy, and uninstall
 
-**只观测你有权检查的进程。** 根证书信任的影响范围比监听列表更广。选择浏览器还可能接触同一进程访问其他站点的流量。
+**Inspect only processes you’re authorized to monitor.** Trusting a root CA affects more than the processes in **Capture Targets**. Capturing a browser process can also expose traffic from other sites that use it.
 
-- 目标应用照常与原服务通信。LIS 默认把观测记录、配置和本地 CA 存在 `~/.llm-inspector/`，包括 `traces.sqlite` 和 `blobs/`。请保护整个目录，尤其是 CA 私钥。
-- 本机记录可能包含源码、提示词、认证头和 Cookie。CLI 的 `export --redact` 可对部分认证头脱敏，分享前仍需检查正文和附件。
-- 「未识别流量记录」可选 `NONE`、按类别逐月采样的 `SAMPLE` 或开发录制 `FULL`。**NONE 只关闭未识别流量记录**，已识别的 LLM 调用仍会保存。临时排查时可将 FULL 限定到指定主机。
+- The target app continues to communicate with its original service. By default, LIS stores records, settings, and the local CA under `~/.llm-inspector/`, including `traces.sqlite` and `blobs/`. Protect the entire directory, especially the CA private key.
+- Records can contain source code, prompts, authentication headers, and cookies. The CLI’s `export --redact` masks some authentication headers. Review bodies and attachments before sharing them.
+- **Unknown Traffic Logging** offers `NONE`, `SAMPLE` (monthly sampling by category), and `FULL` (record all matching traffic for debugging). **`NONE` disables logging only for unknown traffic.** LIS still saves recognized LLM calls. You can restrict `FULL` to a single host.
 
-### 暂停与撤销授权
+### Pause and revoke authorization
 
-临时停止时，从菜单栏选择「暂停观测」。不再使用时，先在运行设置关闭由 LIS 管理的 Node 兼容和系统根证书信任，移除自己添加的终端环境变量，再退出应用。按 macOS 提示移除应用及其网络扩展。卸载应用后如需清空历史，请先确认不再需要数据，再单独清理上述目录。
+To stop temporarily, choose **Pause Observation** from the menu bar.
 
-## 从源码构建
+To uninstall, first turn off **Node / Electron desktop compatibility** and **System Root CA (Login Keychain)** in **Settings** if you enabled them through LIS. Remove any environment variables you added for LIS in your shell, then quit the app. Follow the macOS prompts to remove the app and its network extension. To erase local history, delete the data directory separately once you’re sure you no longer need its contents.
 
-准备 Rust、Node.js 和 npm。构建 macOS 应用还需要 Xcode 工具链。构建脚本使用 Cargo 离线模式，首次构建前需为两个工作区下载依赖。
+## Which tool fits my task?
+
+| Task | Where to start |
+| --- | --- |
+| Review browser conversations alongside coding agent API calls on a Mac | LLM Inspector with [web chat dialects](#web-chat-dialects) |
+| Inspect coding agent API traces in a local viewer | [claude-tap](https://github.com/liaohch3/claude-tap) |
+| Follow a CLI session through a local proxy and web dashboard | [ccglass](https://github.com/jianshuo/ccglass) |
+| Investigate agent activity at the Linux system level with eBPF | [AgentSight](https://github.com/eunomia-bpf/agentsight) |
+| Inspect general HTTP traffic from local applications | [mitmproxy Local Capture](https://docs.mitmproxy.org/stable/concepts/modes/#local-capture) |
+
+## Build from source
+
+Install Rust, Node.js, and npm. The macOS app also requires the Xcode toolchain. The build script runs Cargo offline, so fetch dependencies for both workspaces before the first build.
 
 ```bash
 npm --prefix ui ci
@@ -104,6 +140,10 @@ npm --prefix ui run build
 bash macos-app/build.sh
 ```
 
-默认构建使用 ad-hoc 签名。实际加载系统扩展还取决于签名和授权配置，分发构建可通过 `SIGN_IDENTITY` 和 `LIS_PROFILES_DIR` 指定签名身份和描述文件，详见[构建脚本](./macos-app/build.sh)。
+The default build uses ad hoc signing. Loading the system extension requires appropriate signing credentials and entitlements. For distribution builds, set `SIGN_IDENTITY` to your signing identity and `LIS_PROFILES_DIR` to the directory containing your provisioning profiles. See the [build script](./macos-app/build.sh) for details.
 
-进一步阅读 · [模块地图](./docs/01-architecture-modules.md) · [观测与存储管线](./docs/02-observation-pipeline.md) · [代理链路](./docs/06-proxy-chain-capture-insertion.md)
+Further reading (in Chinese) · [Module map](./docs/01-architecture-modules.md) · [Observation and storage pipeline](./docs/02-observation-pipeline.md) · [Proxy chains](./docs/06-proxy-chain-capture-insertion.md)
+
+## Contributing
+
+To support a new site, start with the [example dialects](./dialects/). For compatibility issues, include the app and OS versions, protocol, steps to reproduce, and expected behavior. Use a minimal synthetic example. Keep private conversations, credentials, and raw traffic out of public reports.
