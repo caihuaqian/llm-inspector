@@ -1,6 +1,6 @@
 # Changelog
 
-[Back to README](./README.md) · [中文](./CHANGELOG.md) · [Releases](https://gitee.com/tlaic/llm-inspector/releases) (Gitee)
+[Back to README](./README.md) · [中文](./CHANGELOG.md) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases) · [Gitee Releases](https://gitee.com/tlaic/llm-inspector/releases)
 
 ## 0.30.8
 

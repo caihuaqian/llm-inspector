@@ -1,6 +1,6 @@
 # LLM Inspector
 
-[English](./README.md) · **简体中文**　|　[下载 macOS 版](https://gitee.com/tlaic/llm-inspector/releases) · [快速开始](#快速开始macos) · [网页与方言插件](#网页对话与方言插件) · [工作原理](#工作原理) · [隐私与卸载](#隐私与撤销授权) · [更新日志](./CHANGELOG.md)
+[English](./README.md) · **简体中文**　|　[下载（Gitee）](https://gitee.com/tlaic/llm-inspector/releases) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases) · [快速开始](#快速开始macos) · [网页与方言插件](#网页对话与方言插件) · [工作原理](#工作原理) · [隐私与卸载](#隐私与撤销授权) · [更新日志](./CHANGELOG.md)
 
 ![LLM Inspector · 操作系统级透明 LLM 观测器](./docs/images/readme-banner.png)
 
@@ -36,7 +36,7 @@
 
 ## 快速开始（macOS）
 
-1. **安装应用**：从 [Gitee Releases](https://gitee.com/tlaic/llm-inspector/releases) 下载对应芯片的 `.dmg`（Apple Silicon 选 `arm64`，Intel 选 `x86_64`），将 `LLM-Inspector.app` 拖入 **`/Applications`** 后从应用程序目录启动。
+1. **安装应用**：从 [Gitee Releases](https://gitee.com/tlaic/llm-inspector/releases) 或 [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases) 下载对应芯片的 `.dmg`（Apple Silicon 选 `arm64`，Intel 选 `x86_64`），将 `LLM-Inspector.app` 拖入 **`/Applications`** 后从应用程序目录启动。
 2. **批准透明接管**：按 macOS 提示允许 **网络扩展** 与 **本机透明代理（VPN）配置**（仅用于本机按进程转交连接，不改变目标服务地址）。
 3. **信任本地根证书**：在 **运行设置 → 根证书与运行时信任** 开启「系统根证书（登录钥匙串）」（请先阅读[隐私与撤销授权](#隐私与撤销授权)）。
    - *Electron / Node 桌面应用（如 Cursor、WorkBuddy、VS Code）*：若应用跳过系统钥匙串，可同时开启下一行「Node / Electron 桌面应用兼容（`NODE_EXTRA_CA_CERTS`）」并重开一次目标应用。

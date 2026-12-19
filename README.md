@@ -1,6 +1,6 @@
 # LLM Inspector
 
-**English** · [简体中文](./README.zh-CN.md)　|　[Download for macOS (Gitee)](https://gitee.com/tlaic/llm-inspector/releases) · [Quick Start](#quick-start-macos) · [Web Chats & Dialects](#web-chats--dialect-plugins) · [How It Works](#how-it-works) · [Privacy & Uninstall](#privacy--uninstall) · [Changelog](./CHANGELOG.en.md)
+**English** · [简体中文](./README.zh-CN.md)　|　[Download (GitHub)](https://github.com/caihuaqian/llm-inspector/releases) · [Mirror (Gitee)](https://gitee.com/tlaic/llm-inspector/releases) · [Quick Start](#quick-start-macos) · [Web Chats & Dialects](#web-chats--dialect-plugins) · [How It Works](#how-it-works) · [Privacy & Uninstall](#privacy--uninstall) · [Changelog](./CHANGELOG.en.md)
 
 ![LLM Inspector · OS-level transparent observability for LLM calls](./docs/images/readme-banner-en.png)
 
@@ -21,10 +21,14 @@ Select the process making requests (`claude`, `codex`, an IDE, or a browser) to 
 | **Local session files / Browser extensions**<br>([Tacket](https://github.com/maddiedreese/tacket), etc.) | Local transcripts miss actual wire system prompts, tool schemas, and cache metrics; web capture requires browser extensions | **Reconstructs real wire payloads + hot-swappable [JS dialect plugins](#web-chats--dialect-plugins)** — view API calls and ChatGPT / Gemini web chats side by side |
 | **Linux eBPF kernel probes**<br>([AgentSight](https://github.com/eunomia-bpf/agentsight)) | Linux-only and dependent on target TLS library layout | **Native to macOS desktop & terminal workflows**, with **Blob + Delta deduplication** for 100-turn agent loops |
 
-![Calls from Codex, Claude Code, ChatGPT Web, and Gemini Web in the same local view](./docs/images/overview-en.png)
+https://github.com/user-attachments/assets/f10527a4-77d2-4d74-a191-df2f860b3519
+
+*Live capture across ChatGPT Web (JS dialect), a terminal CLI agent, and an Electron desktop app — inspecting injected `<system-reminder>` tags and hidden thinking traces in one unified list.*
 
 <details>
-<summary>Expand Example #36 · What can you see inside a single call? (Tool command → Failed assertion → Model diagnosis)</summary>
+<summary>View static UI screenshots & Example #36 (Tool command → Failed assertion → Model diagnosis)</summary>
+
+![Calls from Codex, Claude Code, ChatGPT Web, and Gemini Web in the same local view](./docs/images/overview-en.png)
 
 The coding agent ran `cargo test --test cart`. In the next turn, the tool result returned the failing assertion (expected shipping `$0`, charged `$5`). In the detail drawer, filter by `System / User / Tool Call / Tool Result / Thinking` or search `cart.rs` across the loaded chain.
 
@@ -36,7 +40,7 @@ The coding agent ran `cargo test --test cart`. In the next turn, the tool result
 
 ## Quick Start (macOS)
 
-1. **Install**: Download the `.dmg` for your Mac (`arm64` for Apple Silicon, `x86_64` for Intel) from [Gitee Releases](https://gitee.com/tlaic/llm-inspector/releases), drag `LLM-Inspector.app` into **`/Applications`**, and launch it from there.
+1. **Install**: Download the `.dmg` for your Mac (`arm64` for Apple Silicon, `x86_64` for Intel) from [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases) (or [Gitee Releases](https://gitee.com/tlaic/llm-inspector/releases)), drag `LLM-Inspector.app` into **`/Applications`**, and launch it from there.
 2. **Approve transparent capture**: Allow the **Network Extension** and **local transparent proxy (VPN) configuration** when macOS prompts (used strictly for local per-process routing; target service addresses do not change).
 3. **Trust the local Root CA**: In **Settings → Root CA & Runtime Trust**, turn on **System Root CA (Login Keychain)** (review [Privacy & Uninstall](#privacy--uninstall) first).
    - *Electron / Node desktop apps (Cursor, WorkBuddy, VS Code, etc.)*: If an app ignores the macOS keychain, also turn on **Node / Electron desktop compatibility (`NODE_EXTRA_CA_CERTS`)** right below and restart that app once.

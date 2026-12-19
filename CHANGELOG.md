@@ -1,6 +1,6 @@
 # 更新日志
 
-[返回首页](./README.zh-CN.md) · [English](./CHANGELOG.en.md) · [下载与发行说明](https://gitee.com/tlaic/llm-inspector/releases)
+[返回首页](./README.zh-CN.md) · [English](./CHANGELOG.en.md) · [Gitee 发行说明](https://gitee.com/tlaic/llm-inspector/releases) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases)
 
 ## 0.30.8
 
