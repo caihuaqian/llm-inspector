@@ -2,15 +2,19 @@
 
 [English](./README.md) · **简体中文**　|　[下载 macOS 版](#记录第一次调用) · [Gitee 发行列表](https://gitee.com/tlaic/llm-inspector/releases) · [更新日志](./CHANGELOG.md) · [隐私与撤销授权](#记录范围与隐私)
 
-**在本机同时查看网页 AI 对话和编程助手发给模型的请求。**
+**在操作系统层按进程透明捕获 LLM API 调用。**
 
-测试失败后，Codex 把哪几行报错发给了模型？点开调用，就能对照执行命令、回传的测试结果和模型回复。你在 ChatGPT、Gemini 网页上的新对话，也会作为独立记录出现在同一份列表里。
+选中 Claude Code、Codex 或 IDE 中实际发起请求的进程，就能在 LLM Inspector（LIS）里查看发给模型的提示词、工具调用和回传结果。无需修改应用的 Base URL、配置应用代理或接入 SDK。
+
+**遇到自定义协议？给 LIS 加载一个 JavaScript 方言包。** LIS 内置常用 LLM API 解析器，也能通过插件支持更多通信格式。例如，加载 [ChatGPT 和 Gemini 网页方言](#接入网页对话)后，就能在同一份调用列表里回看新产生的网页对话，无需安装浏览器扩展。
 
 ![LLM Inspector · 操作系统级透明 LLM 观测器](./docs/images/readme-banner.png)
 
-LLM Inspector（LIS）按进程观测，无需修改应用的 Base URL、配置应用代理、接入 SDK 或安装浏览器扩展。首次使用需批准 macOS 网络扩展，查看 HTTPS 内容需信任本地根证书。从 0.30.7 起，网页解析插件单独安装在 **LIS 里**。
+**每次调用都留记录，重复的上下文只存一份。** 即使智能体每轮都重发完整历史，LIS 也能复用已保存的消息、系统提示词和工具定义。匹配到历史前缀时，连内容 ID 列表也只需[增量保存](#长会话如何节省存储空间)。
 
-[记录第一次调用](#记录第一次调用) · [接入网页对话](#接入网页对话) · [工作原理](#工作原理) · [排查问题](#排查问题) · [从源码构建](#从源码构建)
+首次使用时，请按 macOS 提示批准网络扩展和本机 VPN 配置。查看 HTTPS 明文还需让目标应用信任本地根证书。新的监听规则从新建连接开始生效。
+
+[记录第一次调用](#记录第一次调用) · [自定义协议与方言插件](#自定义协议与方言插件) · [工作原理](#工作原理) · [同类工具对比](#同类工具对比) · [排查问题](#排查问题) · [从源码构建](#从源码构建)
 
 ## 你想看什么？
 
@@ -65,11 +69,17 @@ LIS 只能看到客户端和服务之间实际传输的内容。本地没有回�
 
 部分 Node / Electron 应用使用独立的证书信任设置。需要时开启「Node / Electron 桌面应用兼容」，再重开目标应用。终端里的 Node 工具可按同一卡片提示设置 `NODE_EXTRA_CA_CERTS`。
 
-## 接入网页对话
+## 自定义协议与方言插件
 
-**标准 API 开箱可用。网页版 ChatGPT 和 Gemini 使用各自的通信格式，从 0.30.7 起需要单独导入解析插件。** 项目把这类解析器叫作「方言」。
+有些 AI 服务使用自己的请求格式和流式响应格式。LIS 把解析这些格式的 JavaScript 插件称为「方言」。只要能捕获并解密对应流量，就可以编写方言，把请求和响应还原成调用记录与多轮对话。新增或更新解析器无需重新编译 LIS。
 
 ![方言包由 manifest.json 和 index.js 组成，可在运行时加载](./docs/images/dialect-plugin.png)
+
+方言包里的 `manifest.json` 指定要匹配的域名、路径和请求方法，`index.js` 负责解析消息。在「运行设置 → 方言插件」中，可以查看源码、调整匹配规则，单独启停或升级每个插件。
+
+### 接入网页对话
+
+ChatGPT 和 Gemini 网页版各自使用不同的通信格式。从 0.30.7 起，对应的方言包需要单独导入 **LIS**。
 
 1. 准备可信来源的 `web-chatgpt-*.zip` 或 `web-gemini-*.zip`。也可以用下方命令从[仓库示例](./dialects/)打包。
 2. 在 **运行设置 → 方言插件（Dialects）** 中点击「导入方言包（.zip）」，确认插件启用、匹配域名和路径正确。
@@ -82,7 +92,7 @@ bash scripts/pack-dialects.sh
 # 输出到 dist/dialects/
 ```
 
-插件包中的 `manifest.json` 描述匹配规则，`index.js` 负责解析。可以在界面中查看源码、调整域名和路径、启停或升级插件。网页接口变化时，插件可能需要更新。
+网页方言还原的是浏览器与网站之间的问答。网站后端如何拼接提示词、如何调用内部模型，LIS 无法从浏览器流量中看到。网站接口变化时，方言可能需要更新。
 
 ## 工作原理
 
@@ -91,9 +101,21 @@ bash scripts/pack-dialects.sh
 - **按进程选择连接。** macOS 的 NetworkExtension 负责匹配和转交流量，普通用户权限下的桌面应用运行 Rust 观测引擎。无需向目标进程注入代码。
 - **边转发边解析。** 对允许解密的连接，LIS 在本机终止 TLS 并与上游建立连接。支持 HTTP/1.1、HTTP/2、SSE 和 WebSocket，也能处理 HTTP CONNECT 和 SOCKS5 链路。
 - **把协议还原成调用。** 内置 Anthropic Messages、OpenAI Responses（含 WebSocket）、OpenAI Chat Completions 和 Gemini 解析器。自定义协议可交给方言插件。
-- **复用重复内容。** 多轮请求可能反复携带同一段历史。LIS 复用已存储的内容，打开详情时再展开上文。根据历史前缀推断的关联可能在上下文压缩或改写后断开。
 
 输入用量包含新读和缓存读取，缓存命中率按缓存读取占输入总量的比例计算。
+
+### 长会话如何节省存储空间
+
+假设一次请求带了 100 条历史消息，下一次请求原样带回这 100 条，又追加了两条。LIS 会保留两次调用各自的时间、模型和用量，同时在两处减少重复写入。
+
+| 存储对象 | 第二次请求怎么存 |
+| --- | --- |
+| **消息正文（Blob 去重）** | 用内容类型和归一化后的内容哈希生成 ID。已有的 100 条消息直接复用，新增的两条也只在本地没有相同内容时才写入。 |
+| **内容 ID 列表（Delta 增量存储）** | 命中这 100 条消息的共同前缀后，记录对已有历史的引用，`delta` 里只写后两个 ID。前缀索引也只补写新增部分。 |
+
+打开调用详情时，LIS 沿引用还原上文。即使上下文被压缩或改写，无法匹配历史前缀，内容相同、类型相同的 Blob 仍能复用。
+
+这项优化节省的是本地磁盘空间和写入量，不会改变应用发出的请求或模型服务的 Token 计费。
 
 ## 排查问题
 
@@ -115,15 +137,21 @@ bash scripts/pack-dialects.sh
 
 临时停止时，从菜单栏选择「暂停观测」。不再使用时，先在运行设置关闭由 LIS 管理的 Node 兼容和系统根证书信任，移除自己添加的终端环境变量，再退出应用。按 macOS 提示移除应用及其网络扩展。卸载应用后如需清空历史，请先确认不再需要数据，再单独清理上述目录。
 
-## 该选哪款工具？
+## 同类工具对比
 
-| 想解决的问题 | 可以先试 |
-| --- | --- |
-| 在 Mac 上一起回看网页对话和编程助手的 API 调用 | LLM Inspector 搭配[网页方言](#接入网页对话) |
-| 在本地查看编程助手的 API 调用轨迹 | [claude-tap](https://github.com/liaohch3/claude-tap) |
-| 通过本地代理和网页面板跟踪一次 CLI 会话 | [ccglass](https://github.com/jianshuo/ccglass) |
-| 在 Linux 上用 eBPF 观察智能体的系统活动 | [AgentSight](https://github.com/eunomia-bpf/agentsight) |
-| 调试本地应用的通用 HTTP 流量 | [mitmproxy Local Capture](https://docs.mitmproxy.org/stable/concepts/modes/#local-capture) |
+| 能力 | **LLM Inspector** | [AgentSight](https://github.com/eunomia-bpf/agentsight/blob/master/docs/agents.md) | [claude-tap](https://github.com/liaohch3/claude-tap/blob/main/docs/support-matrix.md) | [ccglass](https://github.com/jianshuo/ccglass) | [Tacket](https://github.com/maddiedreese/tacket) |
+| --- | --- | --- | --- | --- | --- |
+| **系统级透明观测** | **macOS 按进程捕获** | Linux eBPF | — | — | — |
+| **要改应用代理或 Base URL 吗？** | **无需修改** | eBPF 无需修改 | 启动器按需设置代理或端点 | CLI 自动设置，部分 IDE 需手动配置 | 无需修改，网页需装扩展 |
+| **标准 LLM API 分析** | Messages、Responses、Chat Completions、Gemini | [请求、响应与用量](https://github.com/eunomia-bpf/agentsight) | 请求、上下文差异、缓存 | 请求、缓存、费用 | — |
+| **自研 CLI Agent 能接入吗？** | **按进程选择，无需专用启动器** | 取决于 TLS 运行库 | 需核对客户端和代理模式 | 通用启动命令，需支持端点环境变量 | — |
+| **Electron 客户端分析** | 按联网进程捕获，可能需额外信任证书 | 部分 IDE 可读会话文件 | Codex App 指定接口可抓取，Cursor 可读会话文件 | CodeBuddy IDE 可通过代理接入 | 可读部分桌面会话文件 |
+| **网页 AI 多轮对话整理** | ChatGPT、Gemini，插件装在 LIS 内 | 可采集浏览器流量，对话还原未确认 | — | — | ChatGPT、Claude、Gemini，点击 Chrome 扩展保存 |
+| **可独立加载 JS 方言包** | **[支持导入和热更新](#自定义协议与方言插件)** | — | — | — | — |
+
+**如何判断自己的客户端能否接入？** 以一个写死 API 地址的自研 CLI 为例，LIS 可以直接按进程选择它。要看到 HTTPS 请求正文，还需客户端信任本地根证书。要还原成结构化调用，还需匹配内置协议或已有方言。部分 Electron 应用需要开启 Node 证书兼容并重启。
+
+表头链接指向各项目的公开文档。表中「—」表示文档中未确认对应能力。各项未做同环境实测。读取会话文件可以回看消息，不能据此确认实际发出的 API 请求。
 
 ## 从源码构建
 

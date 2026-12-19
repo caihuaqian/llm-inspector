@@ -2,15 +2,17 @@
 
 **English** · [简体中文](./README.zh-CN.md)　|　[Download for macOS](#record-your-first-call) · [Releases (Gitee)](https://gitee.com/tlaic/llm-inspector/releases) · [Changelog](./CHANGELOG.en.md) · [Privacy and permissions](#scope-privacy-and-uninstall)
 
-**Review web chats and coding agent calls in one local view.**
+**Capture LLM API calls transparently at the OS level.**
 
-What did Codex send back to the model after a test failed? Open the call to see the command, the test output, and the reply. In the same list, you can revisit new ChatGPT and Gemini web conversations as separate records.
+Select the process making requests for Claude Code, Codex, or your IDE. LLM Inspector (LIS) shows you the prompts, tool calls, and results that travel over the network. No need to change the app’s base URL, configure a proxy in the app, or integrate an SDK.
+
+**Custom protocol? Load a JavaScript dialect.** LIS parses standard LLM APIs out of the box. The [ChatGPT Web and Gemini Web dialects](#web-chat-dialects) bring browser conversations into the same local view, with no browser extension.
 
 ![LLM Inspector · OS-level observability for LLM calls](./docs/images/readme-banner-en.png)
 
-LLM Inspector (LIS) captures traffic by process. You don’t need to change the app’s base URL, configure an in-app proxy, integrate an SDK, or install a browser extension. macOS requires network extension approval and local CA trust for HTTPS inspection. Starting with 0.30.7, install web chat plugins **in LIS**.
+On macOS, approve the network extension and local VPN configuration. To inspect HTTPS, the target app must trust the local root CA. Capture starts with new connections.
 
-[Record your first call](#record-your-first-call) · [Web chat dialects](#web-chat-dialects) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
+[Record your first call](#record-your-first-call) · [Custom protocols](#custom-protocols) · [How it works](#how-it-works) · [Compare tools](#compare-tools) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
 
 ## What can I inspect?
 
@@ -65,11 +67,17 @@ You can change capture rules while LIS is running. Existing direct connections s
 
 Some Node and Electron apps use their own certificate stores. If needed, enable **Node / Electron desktop compatibility** and restart the target app. For Node tools in a terminal, follow the instructions in the same panel to set `NODE_EXTRA_CA_CERTS`.
 
-## Web chat dialects
+## Custom protocols
 
-**Standard APIs work out of the box.** ChatGPT Web and Gemini Web use their own message formats. Starting with 0.30.7, each needs a separate parser plugin, called a *dialect*.
+A *dialect* is a JavaScript plugin that turns a custom wire format into calls and conversation turns. You can add support for a new service or update its parser without rebuilding LIS.
 
 ![A dialect zip contains manifest.json and index.js. LIS validates the package and loads it at runtime.](./docs/images/dialect-plugin-en.png)
+
+Each ZIP contains matching rules in `manifest.json` and a parser in `index.js`. In **Settings → Dialects**, you can review the source, change which hosts and paths match, and enable, disable, or upgrade each plugin independently. A dialect can only parse traffic LIS can capture and decrypt.
+
+### Web chat dialects
+
+ChatGPT Web and Gemini Web use their own message formats. Starting with 0.30.7, install a separate dialect for each site **in LIS**.
 
 1. Get `web-chatgpt-*.zip` or `web-gemini-*.zip` from a trusted source, or build the [examples](./dialects/) with the command below.
 2. In **Settings → Dialects**, import the zip file. Check that the dialect is enabled and that its host and path match the site.
@@ -82,7 +90,7 @@ bash scripts/pack-dialects.sh
 # Output directory: dist/dialects/
 ```
 
-Each package contains matching rules in `manifest.json` and a parser in `index.js`. In **Dialects**, you can inspect the source, edit hosts and paths, and enable, disable, or upgrade a plugin. Changes to a site’s API may require a plugin update.
+These dialects reconstruct what the browser and site exchange. The site’s internal model requests remain private to its servers. If the site changes its API, the dialect may need an update.
 
 ## How it works
 
@@ -117,15 +125,17 @@ To stop temporarily, choose **Pause Observation** from the menu bar.
 
 To uninstall, first turn off **Node / Electron desktop compatibility** and **System Root CA (Login Keychain)** in **Settings** if you enabled them through LIS. Remove any environment variables you added for LIS in your shell, then quit the app. Follow the macOS prompts to remove the app and its network extension. To erase local history, delete the data directory separately once you’re sure you no longer need its contents.
 
-## Which tool fits my task?
+## Compare tools
 
-| Task | Where to start |
-| --- | --- |
-| Review browser conversations alongside coding agent API calls on a Mac | LLM Inspector with [web chat dialects](#web-chat-dialects) |
-| Inspect coding agent API traces in a local viewer | [claude-tap](https://github.com/liaohch3/claude-tap) |
-| Follow a CLI session through a local proxy and web dashboard | [ccglass](https://github.com/jianshuo/ccglass) |
-| Investigate agent activity at the Linux system level with eBPF | [AgentSight](https://github.com/eunomia-bpf/agentsight) |
-| Inspect general HTTP traffic from local applications | [mitmproxy Local Capture](https://docs.mitmproxy.org/stable/concepts/modes/#local-capture) |
+| Tool | How it collects data | What you can explore |
+| --- | --- | --- |
+| **LLM Inspector** | macOS NetworkExtension captures connections by process. Built-in parsers and [JavaScript dialects](#custom-protocols) decode the traffic locally. | What an app sent to a model, which tool results came back, and how a custom service exchanged messages. |
+| [AgentSight](https://github.com/eunomia-bpf/agentsight/blob/master/docs/agents.md) | Linux eBPF, client session files, and a separate browser capture tool. | System activity around an agent’s model calls. |
+| [claude-tap](https://github.com/liaohch3/claude-tap/blob/main/docs/support-matrix.md) | Client-specific proxy modes and [local session files](https://github.com/liaohch3/claude-tap) for supported clients. | How a coding agent’s context changes between requests. |
+| [ccglass](https://github.com/jianshuo/ccglass) | A launcher points supported CLI clients at a local proxy. | Prompts, cache usage, and costs during a CLI session. |
+| [Tacket](https://github.com/maddiedreese/tacket) | A Chrome extension saves chats on click. The Mac app can read local Codex and Claude transcripts. | How to find and reuse past conversations across apps. |
+
+These are example workflows from each project’s documentation. Capture options vary by client and platform.
 
 ## Build from source
 
