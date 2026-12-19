@@ -3,6 +3,7 @@ target/
 ui/src-tauri/gen/
 
 # macOS 本地打包、签名构建与历史备份产物
+/dist/
 macos-app/build/
 macos-app/build-*/
 macos-app/build.*/
