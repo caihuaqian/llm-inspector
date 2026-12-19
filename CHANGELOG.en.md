@@ -6,7 +6,7 @@
 
 ### Upgrade notes
 
-**ChatGPT Web and Gemini Web parsers now ship as separate plugins.** After upgrading from 0.30.6, check **Settings → Dialects** to make sure the plugins you use are installed and enabled. [Import any missing dialects](./README.md#web-chat-dialects). If you only use standard LLM APIs, you don’t need plugins.
+**ChatGPT Web and Gemini Web parsers now ship as separate plugins.** After upgrading from 0.30.6, check **Settings → Dialects** to make sure the plugins you use are installed and enabled. [Import any missing dialects](./README.md#web-chats--dialect-plugins). If you only use standard LLM APIs, you don’t need plugins.
 
 ### Added
 
