@@ -112,7 +112,15 @@ impl RuntimeHandle {
         let _ = std::fs::remove_file(data_dir.join("agent-status.json"));
         let cfg = runtime_config::ensure_initial(data_dir, cli)?;
         let shared = Arc::new(runtime_config::SharedState::new(&cfg.filters));
-        let material = llm_inspector_tls_mitm::CaStore::new(data_dir.join("ca")).load_at()?;
+        let ca_store = llm_inspector_tls_mitm::CaStore::new(data_dir.join("ca"));
+        let material = ca_store.load_or_init()?;
+        // 126 号：若用户在设置页开启了 Node/Electron 证书环境注入，每次启动自动维持 launchctl 会话变量
+        let ca_prefs = llm_inspector_tls_mitm::trust::load_prefs(data_dir);
+        if ca_prefs.inject_node_ca {
+            if let Err(e) = llm_inspector_tls_mitm::trust::sync_node_ca_env(&ca_store.ca_pem(), true) {
+                tracing::warn!(error = %e, "启动同步 NODE_EXTRA_CA_CERTS 失败");
+            }
+        }
         let store = StoreEndpoint::Local(Store::open_with(data_dir, StoreConfig::default())?);
         store.set_samples_cfg(cfg.samples_cfg());
         observe::spool::set_spool_dir(data_dir.join("tmp"))?;

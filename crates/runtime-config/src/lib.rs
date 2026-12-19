@@ -16,8 +16,8 @@ pub use mitm_bypass::{
 };
 pub use routes::{
     AppliedDialect, ReloadTokens, RouteMatch, RouteRule, RouteTarget, RoutesApplied, RoutesConfig,
-    StandardProtocol, ensure_routes, load_routes, routes_applied_path, routes_path,
-    routes_reload_path, seed_dialect_routes,
+    StandardProtocol, ensure_routes, load_routes, remove_dialect_routes, routes_applied_path,
+    routes_path, routes_reload_path, seed_dialect_routes, upsert_dialect_route,
 };
 pub use rules::{
     CompiledRule, FilterRule, FilterSpec, ProcInput, RuleMode, compile_rules, rules_claim,

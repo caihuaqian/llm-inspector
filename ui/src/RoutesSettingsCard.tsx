@@ -66,7 +66,13 @@ function DialectStatus({ d, onReload }: { d: AppliedDialect | undefined; onReloa
   return <Tag variant="filled">未装载</Tag>
 }
 
-export function RoutesSettingsCard() {
+export function RoutesSettingsCard({
+  refreshKey = 0,
+  onRoutesChanged,
+}: {
+  refreshKey?: number
+  onRoutesChanged?: () => void
+}) {
   const [saved, setSaved] = useState<RoutesConfig | null>(null)
   const [appliedVersion, setAppliedVersion] = useState<number | null>(null)
   const [dialects, setDialects] = useState<AppliedDialect[]>([])
@@ -89,7 +95,7 @@ export function RoutesSettingsCard() {
     }
   }, [])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => { void load() }, [load, refreshKey])
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved?.routes ?? [])
   const applied = appliedVersion !== null && saved !== null && appliedVersion >= saved.version && !dirty
@@ -123,8 +129,9 @@ export function RoutesSettingsCard() {
       return
     }
     await load()
+    onRoutesChanged?.()
     setMessage({ kind: 'wait', text: '已保存——等待宿主应用（约 2 秒）…' })
-    window.setTimeout(() => { void load() }, 2500)
+    window.setTimeout(() => { void load(); onRoutesChanged?.() }, 2500)
   }
 
   const applyJson = () => {
@@ -143,7 +150,7 @@ export function RoutesSettingsCard() {
     const r = await resetRoutes()
     setBusy(false)
     setMessage(r.ok ? { kind: 'ok', text: '已恢复默认规则' } : { kind: 'err', text: `恢复失败：${r.error}` })
-    if (r.ok) await load()
+    if (r.ok) { await load(); onRoutesChanged?.() }
   }
 
   const doReload = async (id: string) => {

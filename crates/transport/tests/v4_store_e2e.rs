@@ -25,13 +25,23 @@ struct Rig {
 
 fn rig() -> Rig {
     let dialects = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dialects");
-    // 107 号：方言的身份（会话键、来源、提供方）由 routes.json 里内置的那条路由给
+    // 125 号：官方默认路由表不再硬编码方言；测试里显式装配 web-gemini 路由
     let source = std::fs::read_to_string(dialects.join("web-gemini.js")).unwrap();
-    let rule = RoutesConfig::builtin_default()
-        .routes
-        .into_iter()
-        .find(|r| r.id == "dialect-web-gemini")
-        .expect("默认路由表里有 dialect-web-gemini");
+    let rule = llm_inspector_runtime_config::RouteRule {
+        id: "dialect-web-gemini".into(),
+        enabled: true,
+        note: None,
+        r#match: llm_inspector_runtime_config::RouteMatch {
+            hosts: vec!["geminiweb-pa.clients6.google.com".into()],
+            methods: vec!["POST".into(), "GET".into()],
+            path_prefix: Some("/v1/processSession".into()),
+            ..Default::default()
+        },
+        target: llm_inspector_runtime_config::RouteTarget::Dialect("web-gemini".into()),
+        conversation_key: Some("query:gsessionid".into()),
+        source: Some("gemini.google.com".into()),
+        provider: Some("google".into()),
+    };
     let dir = tempfile::tempdir().unwrap();
     let store = StoreEndpoint::Local(Store::open_with(dir.path(), StoreConfig::default()).unwrap());
     Rig {

@@ -74,6 +74,39 @@ fn anthropic_mapping() {
 }
 
 #[test]
+fn anthropic_ignores_ephemeral_cache_control_and_unwraps_text_block() {
+    let turn1 = json!({
+        "model": "GLM-5.4",
+        "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+        "tools": [{"name": "Read", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral"}}],
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "# Environment\nhello", "cache_control": {"type": "ephemeral"}}
+            ]}
+        ]
+    });
+    let turn2 = json!({
+        "model": "GLM-5.4",
+        "system": [{"type": "text", "text": "sys"}],
+        "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+        "messages": [
+            {"role": "user", "content": "# Environment\nhello"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}
+        ]
+    });
+    let r1 = map_anthropic(&turn1, &BlobsDir::default()).unwrap();
+    let r2 = map_anthropic(&turn2, &BlobsDir::default()).unwrap();
+    assert_eq!(r1.content_ids[0], r2.content_ids[0], "system 剥离 cache_control 后同 ID");
+    assert_eq!(r1.content_ids[1], r2.content_ids[1], "tools 剥离 cache_control 后同 ID");
+    assert_eq!(r1.content_ids[2], r2.content_ids[2], "text 块剥离 cache_control 并解包后与字符串同 ID");
+    assert!(
+        r2.mount_candidates.contains(&r1.chain_id),
+        "第 2 轮必须精确命中第 1 轮的 chain_id，而不是回退到 chain_m1"
+    );
+}
+
+#[test]
 fn gemini_envelope() {
     let body = json!({
         "model": "gemini-4-carbon-medium",

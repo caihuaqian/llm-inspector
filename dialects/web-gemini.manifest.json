@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "web-gemini",
+  "name": "Gemini Web",
+  "version": "1.0.0",
+  "author": "llm-inspector-community",
+  "description": "解析 gemini.google.com 网页版流式对话、生成文件与多轮会话串联",
+  "entry": "index.js",
+  "route": {
+    "match": {
+      "hosts": ["geminiweb-pa.clients6.google.com"],
+      "methods": ["POST", "GET"],
+      "pathPrefix": "/v1/processSession"
+    },
+    "conversation_key": "query:gsessionid",
+    "provider": "google",
+    "source": "gemini.google.com"
+  }
+}

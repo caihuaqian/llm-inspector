@@ -203,3 +203,45 @@ export interface MitmBypassResp {
   saved: MitmBypassConfig | null
   applied: MitmBypassApplied | null
 }
+
+/** 125 号：方言插件列表项（合并 manifest + routes + 宿主装载回执） */
+export interface DialectPluginItem {
+  id: string
+  name: string
+  version: string | null
+  author: string | null
+  description: string | null
+  has_manifest: boolean
+  has_script: boolean
+  default_route: Record<string, unknown> | null
+  enabled: boolean
+  loaded: boolean
+  error: string | null
+  routes: RouteRule[]
+}
+
+export interface DialectsResp {
+  dialects_dir: string
+  routes_version: number
+  applied_version: number | null
+  dialects: DialectPluginItem[]
+}
+
+export interface DialectSourceResp {
+  id: string
+  source: string
+  manifest: Record<string, unknown> | null
+}
+
+/** 126 号：本地根证书信任与 Node/Electron 会话环境（NODE_EXTRA_CA_CERTS）快照 */
+export interface CaTrustResp {
+  platform: string
+  ca_pem: string
+  fingerprint: string
+  system_trusted: boolean
+  inject_node_ca: boolean
+  launchctl_value: string | null
+  node_env_active: boolean
+  custom_conflict: string | null
+  shell_export: string
+}

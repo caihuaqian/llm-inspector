@@ -232,14 +232,16 @@ fn map_anthropic(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
     // system → sy_
     if let Some(sys) = v.get("system") {
         if !sys.is_null() {
-            ids.push(make_content_id(TYPE_SYSTEM, sys, blobs));
+            let norm = strip_cache_control(sys);
+            ids.push(make_content_id(TYPE_SYSTEM, &norm, blobs));
         }
     }
 
     // tools → tl_（整列表）
     if let Some(tools) = v.get("tools") {
         if tools.as_array().is_some_and(|a| !a.is_empty()) {
-            ids.push(make_content_id(TYPE_TOOLS, tools, blobs));
+            let norm = strip_cache_control(tools);
+            ids.push(make_content_id(TYPE_TOOLS, &norm, blobs));
         }
     }
 
@@ -273,7 +275,8 @@ fn map_anthropic(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
                                 }
                             }
                         };
-                        ids.push(make_content_id(prefix, part, blobs));
+                        let norm = normalize_anthropic_part(part);
+                        ids.push(make_content_id(prefix, &norm, blobs));
                     }
                 }
                 _ => {}
@@ -285,6 +288,42 @@ fn map_anthropic(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
     extract_head_fields(v, &mut head, &["system", "tools", "messages", "model"]);
 
     Some(build_mapped(ids, head))
+}
+
+/// 递归剥离 Anthropic 的瞬态 `cache_control` 提示字段（跨轮移动断点不应改变内容哈希）。
+fn strip_cache_control(v: &Value) -> Value {
+    match v {
+        Value::Array(items) => Value::Array(items.iter().map(strip_cache_control).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                if k == "cache_control" {
+                    continue;
+                }
+                out.insert(k.clone(), val.clone());
+            }
+            Value::Object(out)
+        }
+        _ => v.clone(),
+    }
+}
+
+/// Anthropic 内容块归一化：
+/// - 剥离瞬态 `cache_control` 字段；
+/// - 仅含 `{type: "text", text: "..."}` 的纯文本块解包为字符串，与 `content: "..."` 产出同一个 contentId。
+fn normalize_anthropic_part(part: &Value) -> Value {
+    let Some(map) = part.as_object() else {
+        return part.clone();
+    };
+    let is_plain_text = map.get("type").and_then(Value::as_str) == Some("text")
+        && map.get("text").is_some_and(Value::is_string)
+        && map
+            .keys()
+            .all(|k| matches!(k.as_str(), "type" | "text" | "cache_control"));
+    if is_plain_text {
+        return map["text"].clone();
+    }
+    strip_cache_control(part)
 }
 
 /// OpenAI Responses → contents

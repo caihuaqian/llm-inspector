@@ -20,6 +20,7 @@
 pub mod ca;
 pub mod client_hello;
 pub mod intercept;
+pub mod trust;
 pub mod upstream;
 
 pub use ca::{CaMaterial, CaStore, DynamicCertAuthority};

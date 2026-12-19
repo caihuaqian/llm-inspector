@@ -29,6 +29,9 @@ pub(crate) fn is_manage_path(path: &str) -> bool {
         || path == "/api/routes/reset"
         || path == "/api/mitm-bypass"
         || path == "/api/mitm-bypass/clear-auto"
+        || path == "/api/ca-trust"
+        || path.starts_with("/api/ca-trust/")
+        || path == "/api/dialects"
         || path.starts_with("/api/dialects/")
 }
 
@@ -41,6 +44,7 @@ pub(crate) async fn manage_response(
     let get = method == Method::GET;
     let put = method == Method::PUT;
     let post = method == Method::POST;
+    let del = method == Method::DELETE;
     let (status, body) = match path.as_str() {
         "/api/runtime-config" if get => runtime_config(base),
         "/api/runtime-config" if put => {
@@ -85,7 +89,39 @@ pub(crate) async fn manage_response(
                 json!({ "error": e }).to_string(),
             ),
         },
-        p if post && p.starts_with("/api/dialects/") => {
+        "/api/ca-trust" if get => crate::ca_trust::get_ca_trust(base),
+        "/api/ca-trust/system" if post => {
+            return with_body(req, base, |body, base| {
+                crate::ca_trust::set_system_trust(base, body)
+            })
+            .await;
+        }
+        "/api/ca-trust/node-env" if put => {
+            return with_body(req, base, |body, base| {
+                crate::ca_trust::set_node_env(base, body)
+            })
+            .await;
+        }
+        "/api/dialects" if get => crate::dialects::list_dialects(base),
+        "/api/dialects/import" if post => {
+            return with_body(req, base, |body, base| {
+                crate::dialects::import_dialect_zip(base, body)
+            })
+            .await;
+        }
+        p if get && p.starts_with("/api/dialects/") && p.ends_with("/source") => {
+            let id = p
+                .trim_start_matches("/api/dialects/")
+                .trim_end_matches("/source");
+            let decoded = super::percent_decode(id).unwrap_or_else(|| id.to_string());
+            crate::dialects::get_dialect_source(base, &decoded)
+        }
+        p if del && p.starts_with("/api/dialects/") => {
+            let id = p.trim_start_matches("/api/dialects/");
+            let decoded = super::percent_decode(id).unwrap_or_else(|| id.to_string());
+            crate::dialects::delete_dialect(base, &decoded)
+        }
+        p if post && p.starts_with("/api/dialects/") && p.ends_with("/reload") => {
             // POST /api/dialects/<id>/reload —— 推进这个方言的重载计数（宿主据此强制换引擎）
             let id = p
                 .trim_start_matches("/api/dialects/")
@@ -213,7 +249,7 @@ fn reset_routes(base: &std::path::Path) -> Result<u64, String> {
 }
 
 /// 指定方言的重载计数 +1（宿主的 watcher 看到计数变了就强制换引擎）
-fn bump_dialect_token(base: &std::path::Path, id: &str) -> Result<u64, String> {
+pub(crate) fn bump_dialect_token(base: &std::path::Path, id: &str) -> Result<u64, String> {
     let path = routes_reload_path(base);
     let mut tokens: ReloadTokens = std::fs::read_to_string(&path)
         .ok()
@@ -295,7 +331,7 @@ fn save_mitm_bypass(base: &std::path::Path, body: &[u8]) -> Result<u64, String> 
     Ok(cfg.version)
 }
 
-fn bump_mitm_bypass_clear(base: &std::path::Path) -> Result<u64, String> {
+pub(crate) fn bump_mitm_bypass_clear(base: &std::path::Path) -> Result<u64, String> {
     let path = mitm_bypass_clear_path(base);
     let mut state: MitmBypassClear = std::fs::read_to_string(&path)
         .ok()

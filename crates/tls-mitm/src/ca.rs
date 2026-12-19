@@ -151,6 +151,14 @@ impl CaStore {
         })
     }
 
+    /// 从磁盘加载已有 CA；若全新安装尚未生成本地证书文件，仅生成本地密钥对落盘（绝不自动修改系统钥匙串信任）。
+    pub fn load_or_init(&self) -> anyhow::Result<CaMaterial> {
+        if !self.ca_pem_path().exists() && !self.ca_key_path().exists() {
+            return self.init_at();
+        }
+        self.load_at()
+    }
+
     pub fn ca_pem(&self) -> PathBuf {
         self.ca_pem_path()
     }

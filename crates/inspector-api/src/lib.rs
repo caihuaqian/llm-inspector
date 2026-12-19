@@ -1,6 +1,8 @@
 //! 可嵌入的本地 HTTP/SSE 读面；桌面宿主与开发 CLI 共用同一实现。
 //! 管理面（运行配置、协议路由表）在 [`admin`]。
 mod admin;
+mod ca_trust;
+mod dialects;
 mod ui;
 
 use anyhow::Result;
@@ -90,7 +92,7 @@ pub(crate) type BoxedResp =
 const CORS: [(&str, &str); 4] = [
     ("access-control-allow-origin", "*"),
     ("cache-control", "no-cache"),
-    ("access-control-allow-methods", "GET, PUT, POST, OPTIONS"),
+    ("access-control-allow-methods", "GET, PUT, POST, DELETE, OPTIONS"),
     ("access-control-allow-headers", "content-type"),
 ];
 

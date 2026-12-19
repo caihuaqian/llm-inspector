@@ -312,21 +312,6 @@ impl RoutesConfig {
                     },
                     RouteTarget::Ignore,
                 ),
-                RouteRule {
-                    conversation_key: Some("query:gsessionid".into()),
-                    source: Some("gemini.google.com".into()),
-                    provider: Some("google".into()),
-                    ..rule(
-                        "dialect-web-gemini",
-                        RouteMatch {
-                            hosts: hosts(&["geminiweb-pa.clients6.google.com"]),
-                            methods: hosts(&["POST", "GET"]),
-                            path_prefix: Some("/v1/processSession".into()),
-                            ..Default::default()
-                        },
-                        RouteTarget::Dialect("web-gemini".into()),
-                    )
-                },
                 rule(
                     "builtin-anthropic-official",
                     RouteMatch {
@@ -489,7 +474,7 @@ pub fn seed_dialect_routes(
         if taken || cfg.seeded_dialects.iter().any(|s| s == id) {
             continue;
         }
-        match fragment_to_rule(id, fragment.clone()) {
+        match fragment_to_rule(id, fragment.clone(), format!("{id}-default")) {
             Ok(rule) => {
                 // 插在 catch-all 的 auto 规则之前；找不到就追加
                 let at = cfg
@@ -508,9 +493,52 @@ pub fn seed_dialect_routes(
     changed
 }
 
-/// `// @default-route: {...}` 片段 → 规则。片段里是 match 等字段的 JSON 对象；
-/// 目标固定为这个方言，id 缺省 `<文件名>-default`
-fn fragment_to_rule(id: &str, fragment: serde_json::Value) -> Result<RouteRule, String> {
+/// 125 号：导入方言插件包时注册默认路由。
+/// 若表里已有指向该方言的路由（同名升级），保留用户自定义域名/启停不变，返回 Ok(false)；
+/// 否则插在 `auto` 规则之前，返回 Ok(true)。
+pub fn upsert_dialect_route(
+    cfg: &mut RoutesConfig,
+    id: &str,
+    fragment: serde_json::Value,
+) -> Result<bool, String> {
+    let rule = fragment_to_rule(id, fragment, format!("dialect-{id}"))?;
+    let target = RouteTarget::Dialect(id.to_string());
+    if cfg.routes.iter().any(|r| r.target == target) {
+        if !cfg.seeded_dialects.iter().any(|s| s == id) {
+            cfg.seeded_dialects.push(id.to_string());
+        }
+        return Ok(false);
+    }
+    let at = cfg
+        .routes
+        .iter()
+        .position(|r| r.target == RouteTarget::Auto)
+        .unwrap_or(cfg.routes.len());
+    cfg.routes.insert(at, rule);
+    if !cfg.seeded_dialects.iter().any(|s| s == id) {
+        cfg.seeded_dialects.push(id.to_string());
+    }
+    cfg.validate()?;
+    Ok(true)
+}
+
+/// 125 号：卸载方言时移除全部指向该方言的路由，并清理 seeded_dialects 标记。
+pub fn remove_dialect_routes(cfg: &mut RoutesConfig, id: &str) -> bool {
+    let target = RouteTarget::Dialect(id.to_string());
+    let before_r = cfg.routes.len();
+    let before_s = cfg.seeded_dialects.len();
+    cfg.routes.retain(|r| r.target != target);
+    cfg.seeded_dialects.retain(|s| s != id);
+    cfg.routes.len() != before_r || cfg.seeded_dialects.len() != before_s
+}
+
+/// `// @default-route: {...}` 或 `manifest.route` 片段 → 规则。
+/// 目标固定为这个方言，id 缺省由调用方给。
+fn fragment_to_rule(
+    id: &str,
+    fragment: serde_json::Value,
+    default_rule_id: String,
+) -> Result<RouteRule, String> {
     let mut obj = fragment;
     if !obj.is_object() {
         return Err("不是 JSON 对象".into());
@@ -518,7 +546,7 @@ fn fragment_to_rule(id: &str, fragment: serde_json::Value) -> Result<RouteRule, 
     let obj = obj.as_object_mut().unwrap();
     obj.insert("target".into(), serde_json::json!(format!("dialect:{id}")));
     obj.entry("id")
-        .or_insert_with(|| serde_json::Value::String(format!("{id}-default")));
+        .or_insert_with(|| serde_json::Value::String(default_rule_id));
     let rule: RouteRule = serde_json::from_value(serde_json::Value::Object(std::mem::take(obj)))
         .map_err(|e| e.to_string())?;
     Ok(rule)

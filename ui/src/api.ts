@@ -1,6 +1,7 @@
 import type {
-  CallRow, CallDetail, MitmBypassConfig, MitmBypassResp, ModelSummaryResp, ProviderSummary,
-  RangeStats, RoutesConfig, RoutesResp, RuntimeConfig, RuntimeConfigResp,
+  CallRow, CallDetail, CaTrustResp, DialectSourceResp, DialectsResp, MitmBypassConfig,
+  MitmBypassResp, ModelSummaryResp, ProviderSummary, RangeStats, RoutesConfig, RoutesResp,
+  RuntimeConfig, RuntimeConfigResp,
 } from './types'
 
 /** 读面后端（inspector serve）。运行时自适应：
@@ -269,3 +270,90 @@ export async function fetchMitmBypass(): Promise<MitmBypassResp> {
 
 export const putMitmBypass = (cfg: MitmBypassConfig) => send('PUT', '/api/mitm-bypass', cfg)
 export const clearAutoMitmBypass = () => send('POST', '/api/mitm-bypass/clear-auto')
+
+/** 125 号：方言插件包管理（列表 / 导入 .zip / 源码查看 / 卸载） */
+export async function fetchDialects(): Promise<DialectsResp> {
+  const r = await fetch(`${API}/api/dialects`)
+  if (!r.ok) throw new Error(`dialects: ${r.status}`)
+  return r.json()
+}
+
+export async function importDialectZip(file: File): Promise<{
+  ok: boolean
+  id?: string
+  name?: string
+  version?: string
+  upgraded?: boolean
+  error?: string
+}> {
+  try {
+    const buf = await file.arrayBuffer()
+    const r = await fetch(`${API}/api/dialects/import`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: buf,
+    })
+    const data = await r.json().catch(() => ({}))
+    if (r.ok) return { ok: true, ...data }
+    return { ok: false, error: data.error || `HTTP ${r.status}` }
+  } catch (e) {
+    return { ok: false, error: `上传失败：${e instanceof Error ? e.message : String(e)}` }
+  }
+}
+
+export async function deleteDialect(id: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const r = await fetch(`${API}/api/dialects/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    if (r.ok) return { ok: true }
+    const data = await r.json().catch(() => ({}))
+    return { ok: false, error: data.error || `HTTP ${r.status}` }
+  } catch (e) {
+    return { ok: false, error: `请求失败：${e instanceof Error ? e.message : String(e)}` }
+  }
+}
+
+export async function fetchDialectSource(id: string): Promise<DialectSourceResp> {
+  const r = await fetch(`${API}/api/dialects/${encodeURIComponent(id)}/source`)
+  if (!r.ok) {
+    const data = await r.json().catch(() => ({}))
+    throw new Error(data.error || `HTTP ${r.status}`)
+  }
+  return r.json()
+}
+
+/** 126 号：本地根证书与 Node/Electron 桌面环境（NODE_EXTRA_CA_CERTS） */
+export async function fetchCaTrust(): Promise<CaTrustResp> {
+  const r = await fetch(`${API}/api/ca-trust`)
+  if (!r.ok) throw new Error(`ca-trust: ${r.status}`)
+  return r.json()
+}
+
+export async function setSystemCaTrust(trusted: boolean): Promise<{ ok: boolean; data?: CaTrustResp; error?: string }> {
+  try {
+    const r = await fetch(`${API}/api/ca-trust/system`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ trusted }),
+    })
+    const json = await r.json().catch(() => ({}))
+    if (r.ok) return { ok: true, data: json as CaTrustResp }
+    return { ok: false, error: json.error || `HTTP ${r.status}` }
+  } catch (e) {
+    return { ok: false, error: `请求失败：${e instanceof Error ? e.message : String(e)}` }
+  }
+}
+
+export async function setNodeCaEnv(enabled: boolean): Promise<{ ok: boolean; data?: CaTrustResp; error?: string }> {
+  try {
+    const r = await fetch(`${API}/api/ca-trust/node-env`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    })
+    const json = await r.json().catch(() => ({}))
+    if (r.ok) return { ok: true, data: json as CaTrustResp }
+    return { ok: false, error: json.error || `HTTP ${r.status}` }
+  } catch (e) {
+    return { ok: false, error: `请求失败：${e instanceof Error ? e.message : String(e)}` }
+  }
+}

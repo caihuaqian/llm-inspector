@@ -12,10 +12,14 @@ http-body-util.workspace = true
 bytes.workspace = true
 include_dir.workspace = true
 tokio-stream.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 llm-inspector-trace-store.workspace = true
 llm-inspector-runtime-config.workspace = true
 llm-inspector-llm-protocol.workspace = true
+llm-inspector-dialect-js.workspace = true
+llm-inspector-tls-mitm.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+flate2.workspace = true

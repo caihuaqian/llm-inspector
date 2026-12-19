@@ -17,11 +17,14 @@ time.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
 http.workspace = true
 bytes.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

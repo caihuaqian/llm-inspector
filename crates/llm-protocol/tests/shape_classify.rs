@@ -56,3 +56,24 @@ fn unrecognized_llm_shape() {
         Outcome::Generic
     );
 }
+
+#[test]
+fn chatgpt_web_private_messages_not_misclassified_as_openai_chat() {
+    // ChatGPT 网页版 /backend-api/f/conversation：messages 元素用 author.role，无顶层 role；
+    // 卸载 web-chatgpt 方言落到 auto 时应归 Generic，不能误判为 OpenAiChatCompletions 产生悬空 Pending 行。
+    let body = br#"{
+        "action": "next",
+        "model": "gpt-6.3-astra-wm",
+        "messages": [
+            {
+                "id": "m1",
+                "author": { "role": "user" },
+                "content": { "content_type": "text", "parts": ["hello"] }
+            }
+        ]
+    }"#;
+    assert_eq!(
+        arbitrate_llm_provider(body, &Hints::default()),
+        Outcome::Generic
+    );
+}

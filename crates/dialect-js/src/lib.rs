@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use rquickjs::Function;
 
+pub mod package;
 pub mod v4;
 
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;

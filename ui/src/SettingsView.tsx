@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, Input, Segmented, Spin, Switch, Tag, Tooltip } from 'antd'
 import { AimOutlined, AppstoreOutlined, DeleteOutlined, SaveOutlined, UndoOutlined } from '@ant-design/icons'
 import { fetchRuntimeConfig, putRuntimeConfig } from './api'
+import { CaTrustSettingsCard } from './CaTrustSettingsCard'
+import { DialectPluginsCard } from './DialectPluginsCard'
 import { MitmBypassSettingsCard } from './MitmBypassSettingsCard'
 import { RoutesSettingsCard } from './RoutesSettingsCard'
 import type { FilterRule, FilterSpec, RuntimeConfig, RuleMode } from './types'
@@ -67,6 +69,7 @@ export function SettingsView() {
   const [newMode, setNewMode] = useState<RuleMode>('name')
   // 89 号：按捕获后端平台因地制宜（老 serve 不报告 platform → 按 mac 呈现）
   const [platform, setPlatform] = useState<Platform>('macos')
+  const [routesRefreshKey, setRoutesRefreshKey] = useState(0)
   const isLinux = platform === 'linux'
   const backendWord = isLinux ? '捕获后端' : '扩展进程'
   const pollTimer = useRef<number | null>(null)
@@ -207,6 +210,8 @@ export function SettingsView() {
       {statusLine}
       {message && <Alert type={message.kind === 'ok' ? 'success' : message.kind === 'err' ? 'error' : 'info'} showIcon title={message.text} />}
 
+      <CaTrustSettingsCard />
+
       <section className="cc-section">
         <header className="cc-section-head">
           <span className="cc-section-toggle"><AimOutlined /> 监听目标</span>
@@ -269,7 +274,15 @@ export function SettingsView() {
         </div>
       </section>
 
-      <RoutesSettingsCard />
+      <DialectPluginsCard
+        refreshKey={routesRefreshKey}
+        onRoutesChanged={() => setRoutesRefreshKey((k) => k + 1)}
+      />
+
+      <RoutesSettingsCard
+        refreshKey={routesRefreshKey}
+        onRoutesChanged={() => setRoutesRefreshKey((k) => k + 1)}
+      />
 
       <MitmBypassSettingsCard />
 

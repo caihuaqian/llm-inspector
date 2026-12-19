@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "web-chatgpt",
+  "name": "ChatGPT Web",
+  "version": "1.0.0",
+  "author": "llm-inspector-community",
+  "description": "解析 chatgpt.com 网页版 SSE delta 增量回答、推理摘要与多轮对话串联",
+  "entry": "index.js",
+  "route": {
+    "match": {
+      "hosts": ["chatgpt.com"],
+      "methods": ["POST"],
+      "path": "/backend-api/f/conversation"
+    },
+    "conversation_key": "flow",
+    "provider": "openai-web",
+    "source": "chatgpt.com"
+  }
+}

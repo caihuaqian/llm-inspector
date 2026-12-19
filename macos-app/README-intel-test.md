@@ -1,6 +1,6 @@
 # LLM Inspector 测试版（Intel Mac）
 
-- 版本 0.30.6，Intel（x86_64），macOS 12 及以上。Intel Mac 上最高是 macOS 26，所以 26 也能装。
+- 版本 0.30.7，Intel（x86_64），macOS 12 及以上。Intel Mac 上最高是 macOS 26，所以 26 也能装。
 - **苹果芯片（M 系列）的机器不能用这个包。**
 - 这是开发测试版：没有经过 Apple 签名和公证。
 

@@ -77,7 +77,7 @@ fn builtin_defaults_cover_the_old_hardcoded_endpoints() {
     let text = serde_json::to_string_pretty(&cfg).unwrap();
     let back: RoutesConfig = serde_json::from_str(&text).unwrap();
     assert_eq!(back, cfg, "落盘后原样读回");
-    assert_eq!(cfg.routes.len(), 9);
+    assert_eq!(cfg.routes.len(), 8);
 
     let target = |m: &str, h: &str, p: &str| cfg.resolve(m, h, p).map(|(_, r)| r.target.clone());
     let single = |p: StandardProtocol| Some(RouteTarget::Single(p));
@@ -158,24 +158,9 @@ fn builtin_defaults_cover_the_old_hardcoded_endpoints() {
         "普通 GET 不命中任何规则"
     );
 
+    // 125 号：官方默认路由表不含任何内置方言（方言以独立 .zip 插件按需导入）
     let dialects = cfg.dialect_routes();
-    assert_eq!(dialects.len(), 1);
-    assert_eq!(
-        (dialects[0].0.as_str(), dialects[0].1.len()),
-        ("web-gemini", 1)
-    );
-    let r = dialects[0].1[0].1;
-    assert_eq!(r.conversation_key.as_deref(), Some("query:gsessionid"));
-    assert_eq!(
-        r.provider.as_deref(),
-        Some("google"),
-        "落库的提供方名与改名前一致"
-    );
-    assert!(!r.r#match.matches(
-        "gemini.google.com",
-        "POST",
-        "/_/BardChatUi/data/batchexecute"
-    ));
+    assert!(dialects.is_empty(), "官方默认表应零内置方言");
 }
 
 /// 匹配语义：大小写、默认端口、查询串、末尾斜杠、首条优先、停用
@@ -310,11 +295,11 @@ fn ensure_creates_once_then_leaves_user_edits_alone() {
 #[test]
 fn seeding_dialect_routes_once() {
     let mut cfg = RoutesConfig::builtin_default();
+    let base_len = cfg.routes.len();
     let fragment =
         serde_json::json!({"match": {"hosts": ["chat.example.com"], "pathPrefix": "/api/chat"}});
     let sources = vec![
         ("my-chat".to_string(), Some(fragment.clone())),
-        ("web-gemini".to_string(), Some(fragment.clone())),
         ("no-header".to_string(), None),
     ];
     assert!(seed_dialect_routes(&mut cfg, &sources));
@@ -341,5 +326,5 @@ fn seeding_dialect_routes_once() {
     cfg.validate().unwrap();
     // 再跑一次：不再加
     assert!(!seed_dialect_routes(&mut cfg, &sources));
-    assert_eq!(cfg.routes.len(), 10);
+    assert_eq!(cfg.routes.len(), base_len + 1);
 }

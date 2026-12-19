@@ -421,7 +421,7 @@ async fn poll_swaps_the_table_under_the_observer() {
     )
     .unwrap();
     assert_eq!(applied["version"], edited.version);
-    assert_eq!(applied["dialects"][0]["id"], "web-gemini");
+    assert!(applied["dialects"].is_array());
     // 配置文件被改坏：内存里维持上一版
     std::fs::write(routes_path(r.dir.path()), "{ broken").unwrap();
     assert!(poll(r.dir.path(), &r.routes, &r.v4, &mut watch));

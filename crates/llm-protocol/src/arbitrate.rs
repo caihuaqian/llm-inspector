@@ -96,6 +96,15 @@ fn classify(obj: &Map<String, Value>, hints: &Hints) -> Outcome {
         return Outcome::Provider(P::OpenAiResponses);
     }
     if obj.contains_key("messages") {
+        // 标准 OpenAI Chat / Anthropic Messages 的 messages 必为数组，且非空时元素含顶层字符串 role；
+        // 私有网页格式（如 ChatGPT Web 的 {author:{role}, content:{content_type,parts}}）没有顶层 role，
+        // 不得误判为 OpenAiChatCompletions 污染 calls 表产生悬空 Pending 行。
+        if !has_standard_messages(obj) {
+            return match hints.tendency {
+                Some(p) => Outcome::Provider(p.clone()),
+                None => Outcome::Generic,
+            };
+        }
         if let Some(p) = messages_owner_by_structure(obj) {
             return Outcome::Provider(p);
         }
@@ -139,6 +148,17 @@ fn classify(obj: &Map<String, Value>, hints: &Hints) -> Outcome {
         Some(p) => Outcome::Provider(p.clone()),
         None => Outcome::Generic,
     }
+}
+
+/// 标准 LLM `messages` 结构校验：必须是数组，且非空时至少一条消息含顶层字符串 `role`。
+fn has_standard_messages(obj: &Map<String, Value>) -> bool {
+    let Some(msgs) = obj.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    msgs.is_empty()
+        || msgs
+            .iter()
+            .any(|m| m.get("role").and_then(Value::as_str).is_some())
 }
 
 /// `messages` 的主人是不是能靠硬结构判出来。返回 None = 形状贫血（只有 role/content）。
