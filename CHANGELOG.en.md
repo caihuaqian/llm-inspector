@@ -2,6 +2,13 @@
 
 [Back to README](./README.md) · [中文](./CHANGELOG.md) · [Releases](https://gitee.com/tlaic/llm-inspector/releases) (Gitee)
 
+## 0.30.8
+
+### Added
+
+- **Bilingual UI (`zh-CN` / `en-US`)**: Integrated `i18next` across Calls, Call Details, Usage, Flows, and Settings. Switch instantly via the `中文 / EN` toggle in the sidebar, with persisted preference and synchronized Ant Design / date locales.
+- **Bilingual documentation & comparison**: Streamlined English `README.md` and Chinese `README.zh-CN.md`, added `CHANGELOG.en.md` and bilingual architecture diagrams, and highlighted how LIS differs from existing observability approaches.
+
 ## 0.30.7
 
 ### Upgrade notes
