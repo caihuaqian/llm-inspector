@@ -5,7 +5,6 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::schema;
 
 pub struct Query {
     pub(crate) conn: Connection,
@@ -13,11 +12,18 @@ pub struct Query {
 }
 
 impl Query {
+    /// 条目 blob 的目录（和库文件并排）
+    fn blobs_dir(&self) -> std::path::PathBuf {
+        self.db_path
+            .parent()
+            .map(|d| d.join("blobs"))
+            .unwrap_or_default()
+    }
+
     pub fn open(db_path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(
             db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         // 只读连接也走 WAL 读侧（多进程并发读写的关键）
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
@@ -68,7 +74,7 @@ impl Query {
         limit: i64,
         filter: &CallFilter,
     ) -> Result<Vec<CallRow>> {
-        let (mut conds, mut params) = filter_parts(filter);
+        let (mut conds, params) = filter_parts(filter);
         if before.is_some() {
             conds.push("id < ?".into());
         }
@@ -111,7 +117,7 @@ impl Query {
 
     /// blob 解引用（只读；ref 来自 CallDetail 的 *_blob_ref）。
     pub fn read_blob(&self, blob_ref: &str) -> Option<String> {
-        let path = self
+        self
             .conn
             .query_row(
                 "SELECT 1 FROM calls WHERE response_blob_ref = ?1 OR response_blob_ref = ?1 LIMIT 1",
@@ -119,7 +125,6 @@ impl Query {
                 |_| Ok(()),
             )
             .ok()?; // 引用必须真实存在（防路径穿越）
-        let _ = path;
         let base = std::path::Path::new(&self.db_path).parent()?.join("blobs");
         std::fs::read_to_string(base.join(blob_ref)).ok()
     }
@@ -137,7 +142,9 @@ impl Query {
     ) -> Result<Vec<ProviderSummary>> {
         let mut stmt = self.conn.prepare(
             "SELECT provider, COUNT(*), SUM(input_tokens), SUM(output_tokens),
-                    SUM(cache_read), AVG(duration_ms)
+                    SUM(cache_read), AVG(duration_ms),
+                    SUM(CASE WHEN cache_read_in_input THEN input_tokens
+                             ELSE input_tokens + cache_read + cache_write END)
              FROM calls WHERE (?1 IS NULL OR ts_ms >= ?1) AND (?2 IS NULL OR ts_ms < ?2)
              GROUP BY provider ORDER BY COUNT(*) DESC",
         )?;
@@ -149,6 +156,7 @@ impl Query {
                 output_tokens: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
                 cache_read: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 avg_duration_ms: r.get::<_, Option<f64>>(5)?.unwrap_or(0.0) as i64,
+                hit_denom: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -189,7 +197,6 @@ impl Query {
             .map_err(Into::into)
     }
 
-
     /// 44 号：范围统计 [from_ms, to_ms)（半开：起点计入、终点不计入）。
     /// 统一北京时间 UTC+8 分桶（不依赖机器时区）；周一起始；缺桶补零；
     /// totals 与 rows 同一筛选。现算 GROUP BY（时间索引，25 号裁定）。
@@ -219,7 +226,8 @@ impl Query {
             _ => anyhow::bail!("bucket 必须是 hour/day/week/month"),
         };
         let sql_expr = if kind == 2 {
-            "strftime('%Y-%m-%d', ts_ms/1000, 'unixepoch', '+8 hours', 'weekday 0', '-6 days')".to_string()
+            "strftime('%Y-%m-%d', ts_ms/1000, 'unixepoch', '+8 hours', 'weekday 0', '-6 days')"
+                .to_string()
         } else {
             format!("strftime('{fmt}', ts_ms/1000, 'unixepoch', '+8 hours')")
         };
@@ -289,7 +297,9 @@ impl Query {
         let mut stmt = self.conn.prepare(
             "SELECT COALESCE(NULLIF(model, ''), '未记录模型'), GROUP_CONCAT(DISTINCT provider),
                     COUNT(*), SUM(input_tokens), SUM(output_tokens),
-                    SUM(cache_read), AVG(duration_ms)
+                    SUM(cache_read), AVG(duration_ms),
+                    SUM(CASE WHEN cache_read_in_input THEN input_tokens
+                             ELSE input_tokens + cache_read + cache_write END)
              FROM calls WHERE provider != 'Unknown'
                AND (?1 IS NULL OR ts_ms >= ?1) AND (?2 IS NULL OR ts_ms < ?2)
              GROUP BY 1 ORDER BY COUNT(*) DESC",
@@ -303,6 +313,7 @@ impl Query {
                 output_tokens: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 cache_read: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 avg_duration_ms: r.get::<_, Option<f64>>(6)?.unwrap_or(0.0) as i64,
+                hit_denom: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -312,11 +323,7 @@ impl Query {
     /// 47 号 §四：观测缓存命中率口径的分母（每行先算分母再求和，
     /// 不是逐条百分比平均）。cache_read_in_input=true → 分母=input；
     /// 否则 input + cache_read + cache_write。返回 (分子 cache_read, 分母)。
-    pub fn cache_hit_range(
-        &self,
-        from_ms: Option<i64>,
-        to_ms: Option<i64>,
-    ) -> Result<(i64, i64)> {
+    pub fn cache_hit_range(&self, from_ms: Option<i64>, to_ms: Option<i64>) -> Result<(i64, i64)> {
         let mut stmt = self.conn.prepare(
             "SELECT SUM(cache_read),
                     SUM(CASE WHEN cache_read_in_input THEN input_tokens
@@ -338,10 +345,15 @@ impl Query {
     /// 54 号：按 id 批取（SSE 补全推送——Pending 行变 Complete 后再推一次）。
     /// SSE 轮询游标：当前最大 call id。
     pub fn max_call_id(&self) -> Result<i64> {
-        Ok(self.conn.query_row("SELECT COALESCE(MAX(id), 0) FROM calls", [], |r| r.get(0))?)
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM calls", [], |r| r.get(0))?)
     }
 
-    pub fn get_calls_by_ids(&self, ids: &[i64]) -> Result<Vec<CallRow>> {
+    /// 67 号：取名单中**已结案**的行（≠Pending）——SSE 补全推送用。
+    /// 修复：原 get_calls_by_ids 无 completeness 过滤，watching 名单第一轮
+    /// 轮询就被清空（未结案也返回也移除），Pending→Complete 跃迁永远推不出去。
+    pub fn get_settled_by_ids(&self, ids: &[i64]) -> Result<Vec<CallRow>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -350,7 +362,7 @@ impl Query {
             "SELECT id, flow_id, source, ts_ms, pid, process_name, provider, model,
                     input_tokens, output_tokens, cache_read, cache_write,
                     stop_reason, parser_errors, completeness, duration_ms
-             FROM calls WHERE id IN ({placeholders})"
+             FROM calls WHERE id IN ({placeholders}) AND completeness != 'Pending'"
         ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
             Ok(CallRow {
@@ -376,6 +388,33 @@ impl Query {
             .map_err(Into::into)
     }
 
+    /// 69 号：未识别 LLM 调用（generic_calls 薄行，倒序）
+    pub fn list_generic_calls(&self, limit: i64) -> Result<Vec<GenericCallRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, ts_ms, host, path, method, pid, process_name, model,
+                    req_blob_ref, resp_blob_ref, req_bytes, resp_bytes
+             FROM generic_calls ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit], |r| {
+            Ok(GenericCallRow {
+                id: r.get(0)?,
+                ts_ms: r.get(1)?,
+                host: r.get(2)?,
+                path: r.get(3)?,
+                method: r.get(4)?,
+                pid: r.get(5)?,
+                process_name: r.get(6)?,
+                model: r.get(7)?,
+                req_blob_ref: r.get(8)?,
+                resp_blob_ref: r.get(9)?,
+                req_bytes: r.get(10)?,
+                resp_bytes: r.get(11)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     /// 当前最大 call id（SSE 轮询游标起点）。
     pub fn max_chain_id(&self) -> Result<i64> {
         Ok(self
@@ -388,7 +427,8 @@ impl Query {
         let mut stmt = self.conn.prepare(
             "SELECT id, flow_id, ts_ms, pid, process_name, destination, provider, model,
                     input_tokens, output_tokens, cache_read, cache_write, cache_read_in_input,
-                    stop_reason, parser_errors, completeness, duration_ms, response_blob_ref
+                    stop_reason, parser_errors, completeness, duration_ms, response_blob_ref,
+                    delta, chain_id, request_head_json, session_ref, response_ref
              FROM calls WHERE id=?1",
         )?;
         let mut rows = stmt.query_map([id], |r| {
@@ -411,6 +451,11 @@ impl Query {
                 completeness: r.get(15)?,
                 duration_ms: r.get(16)?,
                 response_blob_ref: r.get(17)?,
+                delta: r.get(18)?,
+                chain_id: r.get(19)?,
+                request_head_json: r.get(20)?,
+                session_ref: r.get(21)?,
+                response_ref: r.get(22)?,
             })
         })?;
         match rows.next() {
@@ -418,15 +463,127 @@ impl Query {
             None => Ok(None),
         }
     }
+
+    /// 65 号：解析某调用的链上前驱（prev 指针 → 父节点行）。
+    /// prev_id 三种形态（68 号后）：K=0 存父 chain_id；K=1 存父 chain_m1 值；
+    /// 任意 K 存父某个前缀链值（chain_prefixes 反查）。`via` 报告命中方式。
+    /// `item_count` 统一为**截断后展示数**（chain_id=全量；chain_m1=去 1 项；
+    /// prefix=截到命中前缀处）——前端按"delta 侧取前 N 项"统一处理。
+    /// 返回 None = 链首（或行不存在）。
+    pub fn chain_prev(&self, id: i64) -> Result<Option<ChainPrev>> {
+        let hit = self.conn.query_row(
+            "SELECT p.id, p.model, p.ts_ms, p.delta,
+                    p.input_tokens, p.output_tokens, p.cache_read,
+                    CASE
+                      WHEN p.chain_id = c.prev_id THEN 'chain_id'
+                      WHEN p.chain_m1 = c.prev_id THEN 'chain_m1'
+                      ELSE 'prefix'
+                    END
+             FROM calls c
+             LEFT JOIN chain_prefixes cp ON cp.chain_value = c.prev_id
+             JOIN calls p
+               ON p.id != c.id
+              AND (p.chain_id = c.prev_id OR p.chain_m1 = c.prev_id OR p.id = cp.row_id)
+             WHERE c.id = ?1 AND p.ts_ms <= c.ts_ms
+             ORDER BY p.ts_ms DESC LIMIT 1",
+            [id],
+            |r| {
+                let delta: Option<String> = r.get(3)?;
+                let via: String = r.get(7)?;
+                let items = delta
+                    .as_deref()
+                    .map(|d| d.split(',').filter(|s| !s.is_empty()).count() as i64)
+                    .unwrap_or(0);
+                // prefix 的截断数需要 prev_id 值重算链——SQL 里拿不到，先置 -1
+                let item_count = match via.as_str() {
+                    "chain_id" => items,
+                    "chain_m1" => items.saturating_sub(1),
+                    _ => -1,
+                };
+                Ok(ChainPrev {
+                    row_id: r.get(0)?,
+                    model: r.get(1)?,
+                    ts_ms: r.get(2)?,
+                    item_count,
+                    input_tokens: r.get(4)?,
+                    output_tokens: r.get(5)?,
+                    cache_read: r.get(6)?,
+                    via,
+                })
+            },
+        );
+        let mut hit = match hit {
+            Ok(p) => Some(p),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        // prefix 命中：拿 prev_id + 父 delta，重算截断位置
+        if let Some(p) = hit.as_mut() {
+            if p.via == "prefix" && p.item_count == -1 {
+                // 118 号：从这一行自己的挂载点起算，不是从零
+                let target: String = self.conn.query_row(
+                    "SELECT prev_id FROM calls WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                p.item_count = crate::store::chain::truncated_len(
+                    &self.conn,
+                    &self.blobs_dir(),
+                    p.row_id,
+                    &target,
+                ) as i64;
+            }
+        }
+        Ok(hit)
+    }
+}
+
+/// 69 号：未识别 LLM 调用行（前端「未识别 LLM」列表）
+#[derive(Debug, serde::Serialize)]
+pub struct GenericCallRow {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub host: String,
+    pub path: String,
+    pub method: String,
+    pub pid: Option<i64>,
+    pub process_name: Option<String>,
+    pub model: String,
+    pub req_blob_ref: Option<String>,
+    pub resp_blob_ref: Option<String>,
+    pub req_bytes: i64,
+    pub resp_bytes: i64,
+}
+
+/// 65 号：前驱节点指针（前端增量回溯用）
+#[derive(Debug, serde::Serialize)]
+pub struct ChainPrev {
+    pub row_id: i64,
+    pub model: String,
+    pub ts_ms: i64,
+    pub item_count: i64,
+    /// 用量（节点头部统计行用；输入口径 = input_tokens + cache_read，与首页卡片一致）
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read: i64,
+    /// 命中方式：chain_id（K=0）| chain_m1（K=1）| prefix（任意 K，68 号）
+    pub via: String,
 }
 
 /// 47 号：调用列表过滤（服务端筛选——统计页「查看调用」下钻用）。
 /// model 为精确匹配；"未记录模型" 约定映射到空字符串。
+/// q 为模糊搜索（model/process/provider/destination LIKE + pid 精确）——
+/// 前端搜索框直连服务端（客户端只能过滤已加载页，搜不到未加载的）。
 #[derive(Debug, Default, Clone)]
 pub struct CallFilter {
     pub from_ms: Option<i64>,
     pub to_ms: Option<i64>,
     pub model: Option<String>,
+    pub q: Option<String>,
+    /// 多选模型过滤（空 = 不限；"未记录模型" 匹配空串）
+    pub models: Vec<String>,
+    /// 多选协议过滤（空 = 不限）
+    pub providers: Vec<String>,
 }
 
 fn filter_parts(filter: &CallFilter) -> (Vec<String>, Vec<Box<dyn rusqlite::ToSql>>) {
@@ -442,7 +599,46 @@ fn filter_parts(filter: &CallFilter) -> (Vec<String>, Vec<Box<dyn rusqlite::ToSq
     }
     if let Some(model) = filter.model.as_deref() {
         conds.push("model = ?".into());
-        params.push(Box::new(if model == "未记录模型" { "" } else { model }.to_string()));
+        params.push(Box::new(
+            if model == "未记录模型" {
+                ""
+            } else {
+                model
+            }
+            .to_string(),
+        ));
+    }
+    if !filter.models.is_empty() {
+        let placeholders = vec!["?"; filter.models.len()].join(",");
+        conds.push(format!("model IN ({placeholders})"));
+        for m in &filter.models {
+            params.push(Box::new(if m == "未记录模型" {
+                String::new()
+            } else {
+                m.clone()
+            }));
+        }
+    }
+    if !filter.providers.is_empty() {
+        let placeholders = vec!["?"; filter.providers.len()].join(",");
+        conds.push(format!("provider IN ({placeholders})"));
+        for p in &filter.providers {
+            params.push(Box::new(p.clone()));
+        }
+    }
+    if let Some(q) = filter.q.as_deref() {
+        let q = q.trim();
+        if !q.is_empty() {
+            // 全字段子串匹配（含 pid——旧前端行为即子串，输 674 搜到 67462）
+            conds.push(
+                "(model LIKE ? OR process_name LIKE ? OR provider LIKE ? OR destination LIKE ? OR CAST(pid AS TEXT) LIKE ?)"
+                    .into(),
+            );
+            let like = format!("%{q}%");
+            for _ in 0..5 {
+                params.push(Box::new(like.clone()));
+            }
+        }
     }
     if conds.is_empty() {
         conds.push("1=1".into());
@@ -493,6 +689,8 @@ pub struct ModelSummary {
     pub output_tokens: i64,
     pub cache_read: i64,
     pub avg_duration_ms: i64,
+    /// 命中率逐行分母（与卡片 cache_hit_range 同公式——表和卡片同口径）
+    pub hit_denom: i64,
 }
 
 /// 按 provider 的聚合行（25 号阶段 0 读面）。
@@ -504,6 +702,7 @@ pub struct ProviderSummary {
     pub output_tokens: i64,
     pub cache_read: i64,
     pub avg_duration_ms: i64,
+    pub hit_denom: i64,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -546,8 +745,17 @@ pub struct CallDetail {
     pub completeness: String,
     pub duration_ms: i64,
     pub response_blob_ref: Option<String>,
+    /// v6：本调用新增的 contentId（逗号拼）——前端展开用
+    pub delta: Option<String>,
+    /// v6：链行 ID（materialize 起点）
+    pub chain_id: Option<String>,
+    /// v6：每请求小参数（LisHead：api/transport/model/params/extra）——「请求」页签
+    pub request_head_json: Option<String>,
+    /// 100 号：这条记录属于哪个对话（c_xxx / conv_xxx / prompt_cache_key）
+    pub session_ref: Option<String>,
+    /// 100 号：本次响应的标识（resp_xxx / r_xxx）——下一轮带 previous_response_id 时按它找父行
+    pub response_ref: Option<String>,
 }
-
 
 // ――― 44 号：桶 key 序列生成（与 SQL 同一公式，北京时间）―――
 
@@ -666,7 +874,15 @@ mod stats_range_tests {
                 "INSERT INTO calls (ts_ms, runtime_key, chain_id, provider, model, input_tokens,
                     output_tokens, cache_read, completeness)
                  VALUES (?1, ?2, ?3, ?4, 'm', ?5, ?6, ?7, 'Complete')",
-                rusqlite::params![ts, format!("rt:t:{}", n), format!("ar:t:{}", n), provider, in_tok, out_tok, cache],
+                rusqlite::params![
+                    ts,
+                    format!("rt:t:{}", n),
+                    format!("ar:t:{}", n),
+                    provider,
+                    in_tok,
+                    out_tok,
+                    cache
+                ],
             )
             .unwrap();
     }
@@ -682,15 +898,28 @@ mod stats_range_tests {
         ins(&q, DAY_START + 3_600_000 - 1, "A", 7, 2, 0);
         ins(&q, DAY_START + 3_600_000, "A", 3, 3, 0);
         ins(&q, DAY_START + 86_400_000, "A", 99, 99, 99); // 终点 ✗
-        let r = q.stats_range("hour", DAY_START, DAY_START + 86_400_000).unwrap();
+        let r = q
+            .stats_range("hour", DAY_START, DAY_START + 86_400_000)
+            .unwrap();
         assert_eq!(r.totals.calls, 3);
         assert_eq!(r.totals.input_tokens, 20);
         assert_eq!(r.totals.cache_read, 5);
-        let b00: i64 = r.rows.iter().filter(|x| x.bucket.ends_with("00:00") && x.provider == "A").map(|x| x.calls).sum();
+        let b00: i64 = r
+            .rows
+            .iter()
+            .filter(|x| x.bucket.ends_with("00:00") && x.provider == "A")
+            .map(|x| x.calls)
+            .sum();
         assert_eq!(b00, 2, "00 点桶 2 条");
-        let b01: i64 = r.rows.iter().filter(|x| x.bucket.ends_with("01:00") && x.provider == "A").map(|x| x.calls).sum();
+        let b01: i64 = r
+            .rows
+            .iter()
+            .filter(|x| x.bucket.ends_with("01:00") && x.provider == "A")
+            .map(|x| x.calls)
+            .sum();
         assert_eq!(b01, 1, "01 点桶 1 条");
-        let buckets: std::collections::HashSet<&str> = r.rows.iter().map(|x| x.bucket.as_str()).collect();
+        let buckets: std::collections::HashSet<&str> =
+            r.rows.iter().map(|x| x.bucket.as_str()).collect();
         assert_eq!(buckets.len(), 24, "24 小时桶（含补零）");
         assert!(buckets.contains("2026-12-06 23:00"), "北京时间最后一桶");
     }
@@ -717,9 +946,15 @@ mod stats_range_tests {
         let (_d, q) = tmpdb();
         let monday = DAY_START + 86_400_000;
         ins(&q, monday + 1000, "A", 1, 1, 0);
-        let r = q.stats_range("week", DAY_START, DAY_START + 86_400_000 * 14).unwrap();
+        let r = q
+            .stats_range("week", DAY_START, DAY_START + 86_400_000 * 14)
+            .unwrap();
         let real = r.rows.iter().find(|x| x.provider == "A").unwrap();
-        assert!(real.bucket.starts_with("2026-12-07"), "周桶 label={}", real.bucket);
+        assert!(
+            real.bucket.starts_with("2026-12-07"),
+            "周桶 label={}",
+            real.bucket
+        );
     }
 
     /// 47 号 B：dim=model 序列 + 模型汇总表（缺失模型归「未记录模型」；合计与卡片一致）。
@@ -741,7 +976,12 @@ mod stats_range_tests {
             r.rows.iter().map(|x| x.provider.as_str()).collect();
         assert!(models.contains("未记录模型"), "{models:?}");
         assert_eq!(r.totals.calls, 4, "合计与维度无关");
-        let unlogged: i64 = r.rows.iter().filter(|x| x.provider == "未记录模型").map(|x| x.calls).sum();
+        let unlogged: i64 = r
+            .rows
+            .iter()
+            .filter(|x| x.provider == "未记录模型")
+            .map(|x| x.calls)
+            .sum();
         assert_eq!(unlogged, 2);
         let sums = q.summary_by_model(Some(from), Some(to)).unwrap();
         let total: i64 = sums.iter().map(|m| m.calls).sum();
@@ -761,13 +1001,32 @@ mod stats_range_tests {
             rusqlite::params![DAY_START, DAY_START + 3600_000, DAY_START + 2 * 3600_000],
         ).unwrap();
         let f = |model: &str, from: i64, to: i64| crate::store::query::CallFilter {
-            from_ms: Some(from), to_ms: Some(to), model: Some(model.into()),
+            from_ms: Some(from),
+            to_ms: Some(to),
+            model: Some(model.into()),
+            q: None,
+            ..Default::default()
         };
-        let rows = q.list_calls_filtered(10, &f("gpt-9", DAY_START, DAY_START + 3600_000)).unwrap();
+        let rows = q
+            .list_calls_filtered(10, &f("gpt-9", DAY_START, DAY_START + 3600_000))
+            .unwrap();
         assert_eq!(rows.len(), 1, "半开：终点不计入");
-        assert_eq!(q.count_calls(&f("gpt-9", DAY_START, DAY_START + 86_400_000)).unwrap(), 2);
-        assert_eq!(q.count_calls(&f("未记录模型", DAY_START, DAY_START + 86_400_000)).unwrap(), 1);
-        assert_eq!(q.list_calls_before_filtered(i64::MAX, 10, &f("gpt-9", 0, i64::MAX)).unwrap().len(), 2);
+        assert_eq!(
+            q.count_calls(&f("gpt-9", DAY_START, DAY_START + 86_400_000))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            q.count_calls(&f("未记录模型", DAY_START, DAY_START + 86_400_000))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            q.list_calls_before_filtered(i64::MAX, 10, &f("gpt-9", 0, i64::MAX))
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     /// 47 号 §四：命中率口径——cache_read_in_input 时分母不含 cache（示例校验 90%）。
@@ -780,7 +1039,9 @@ mod stats_range_tests {
              (?1, 'rt:2', 'ar:2', 'OpenAiResponses', 'm', 1000, 900, 0, 1)",
             rusqlite::params![DAY_START],
         ).unwrap();
-        let (num, denom) = q.cache_hit_range(Some(DAY_START), Some(DAY_START + 86_400_000)).unwrap();
+        let (num, denom) = q
+            .cache_hit_range(Some(DAY_START), Some(DAY_START + 86_400_000))
+            .unwrap();
         assert_eq!((num, denom), (1800, 1100));
         // 非 cache_read_in_input：分母 = input + cache_read + cache_write
         q.conn.execute(
@@ -788,7 +1049,9 @@ mod stats_range_tests {
              (?1, 'rt:3', 'ar:3', 'AnthropicMessages', 'm2', 100, 900, 50, 0)",
             rusqlite::params![DAY_START],
         ).unwrap();
-        let (num, denom) = q.cache_hit_range(Some(DAY_START), Some(DAY_START + 86_400_000)).unwrap();
+        let (num, denom) = q
+            .cache_hit_range(Some(DAY_START), Some(DAY_START + 86_400_000))
+            .unwrap();
         assert_eq!((num, denom), (2700, 2150));
     }
 

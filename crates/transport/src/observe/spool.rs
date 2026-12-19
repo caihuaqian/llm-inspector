@@ -2,7 +2,7 @@
 //!
 //! - `SpooledTempFile(128KB)`：阈值内纯内存（普通请求零 syscall），超出自动
 //!   溢写匿名临时文件——**显式目录**（LIS 数据目录，避开 sysext `$TMPDIR`）
-//! - 影子头 8KB：指纹检测（detect_by_body）零 IO 且溢写后仍可用
+//! - 影子头 8KB：协议裁决前先看请求体开头是不是 JSON 对象（零 IO，溢写后仍可用）
 //! - 读回（finish 解析）：锁内 seek(0)+read_to_end——4MB+ 大 JSON 完整可解
 //! - Drop 自动清理
 //! - 45 号真凶B 根治：无截断死角
@@ -21,19 +21,27 @@ const SPOOL_THRESHOLD: usize = 128 * 1024;
 /// 影子头大小（指纹检测窗口）
 const HEAD: usize = 8 * 1024;
 
-static SPOOL_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static SPOOL_DIR: std::sync::OnceLock<std::sync::RwLock<Option<std::path::PathBuf>>> =
+    std::sync::OnceLock::new();
 
 /// 宿主启动时调用：指定溢写目录 + 写探针（评审#2）。
 pub fn set_spool_dir(dir: std::path::PathBuf) -> std::io::Result<()> {
     std::fs::create_dir_all(&dir)?;
     let probe = tempfile::NamedTempFile::new_in(&dir)?;
     drop(probe);
-    let _ = SPOOL_DIR.set(dir);
+    *SPOOL_DIR
+        .get_or_init(Default::default)
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(dir);
     Ok(())
 }
 
 fn new_spool() -> SpooledTempFile {
-    match SPOOL_DIR.get() {
+    let directory = SPOOL_DIR
+        .get_or_init(Default::default)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    match directory.as_ref() {
         Some(dir) => tempfile::spooled_tempfile_in(SPOOL_THRESHOLD, dir),
         None => tempfile::spooled_tempfile(SPOOL_THRESHOLD),
     }
@@ -54,7 +62,11 @@ impl Default for SpoolBody {
 
 impl SpoolBody {
     pub(crate) fn new() -> Self {
-        Self { spool: Mutex::new(new_spool()), head: Vec::new(), total: 0 }
+        Self {
+            spool: Mutex::new(new_spool()),
+            head: Vec::new(),
+            total: 0,
+        }
     }
 
     pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
@@ -114,11 +126,17 @@ mod tests {
         b.extend_from_slice(b"AB");
         let r2 = b.read_all();
         assert_eq!(r1, b"0123456789".to_vec(), "首次读回");
-        assert_eq!(r2, b"0123456789AB".to_vec(), "续写后读回 {:?} len={}", r2, r2.len());
+        assert_eq!(
+            r2,
+            b"0123456789AB".to_vec(),
+            "续写后读回 {:?} len={}",
+            r2,
+            r2.len()
+        );
     }
 
     #[test]
-fn small_stays_in_memory_head_covers() {
+    fn small_stays_in_memory_head_covers() {
         let mut b = SpoolBody::new();
         let expect: Vec<u8> = br#"{"model":"GLM-5.3"}"#.to_vec();
         for chunk in expect.chunks(7) {
@@ -133,14 +151,14 @@ fn small_stays_in_memory_head_covers() {
     #[test]
     fn probe_rolled() {
         let mut b = SpoolBody::new();
-        b.extend_from_slice(&vec![b'x'; 64 * 1024]);           // 未溢写
-        b.extend_from_slice(&vec![b'y'; 64 * 1024]);           // 恰到 128KB（仍未/刚溢写边界）
-        b.extend_from_slice(&vec![b'z'; 64 * 1024]);           // 溢写
+        b.extend_from_slice(&vec![b'x'; 64 * 1024]); // 未溢写
+        b.extend_from_slice(&vec![b'y'; 64 * 1024]); // 恰到 128KB（仍未/刚溢写边界）
+        b.extend_from_slice(&vec![b'z'; 64 * 1024]); // 溢写
         let r = b.read_all();
         assert_eq!(r.len(), 192 * 1024, "跨阈值全量读回 len={}", r.len());
-        assert_eq!(&r[..64*1024], &vec![b'x'; 64*1024][..]);
-        assert_eq!(&r[64*1024..128*1024], &vec![b'y'; 64*1024][..]);
-        assert_eq!(&r[128*1024..], &vec![b'z'; 64*1024][..]);
+        assert_eq!(&r[..64 * 1024], &vec![b'x'; 64 * 1024][..]);
+        assert_eq!(&r[64 * 1024..128 * 1024], &vec![b'y'; 64 * 1024][..]);
+        assert_eq!(&r[128 * 1024..], &vec![b'z'; 64 * 1024][..]);
     }
 
     #[test]

@@ -329,7 +329,8 @@ mod agy_cloudcode_tests {
         for f in frames {
             let e = crate::sse::SseEvent {
                 event: String::new(),
-                data: serde_json::from_str(&f[6..]).unwrap_or(serde_json::Value::String(f[6..].to_string())),
+                data: serde_json::from_str(&f[6..])
+                    .unwrap_or(serde_json::Value::String(f[6..].to_string())),
             };
             acc.feed(&e);
         }

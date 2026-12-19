@@ -1,82 +1,78 @@
 #!/bin/bash
-# lis-off.sh — LIS（llm-inspector）透明捕获紧急恢复脚本
-#
-# 场景：capture 拦截了不该拦的流量（比如全机）导致断网时，执行本脚本恢复直连。
-# 用法：bash scripts/lis-off.sh   （停止 root 的系统扩展时可能要求输入密码）
-#
-# 原理（从轻到重）：
-#   1. 杀掉 llm-inspector CLI（capture 后端，unix socket 的服务端）
-#   2. 杀掉 Mitmproxy Redirector 宿主 app
-#   3. 杀掉系统扩展进程（root，走 sudo 兜底）+ 删除 socket 文件
-#   4. 直连探测验证；仍不通时给出手动收尾路径
-#
-# 注意：pkill 模式都避开了对脚本自身/调用 shell 的误杀
-#   - CLI 用精确进程名 llm-inspector（-x），不用 -f 全命令行匹配
-#   - 扩展用 /Library/SystemExtensions/ 路径前缀匹配，本脚本路径不可能含有它
-
-set -u
-
-# 直连探测（强制不走代理，两个源互为备份）
-probe() {
-    curl --noproxy '*' -s -m 4 -o /dev/null http://www.baidu.com && return 0
-    curl --noproxy '*' -s -m 4 -o /dev/null http://captive.apple.com && return 0
-    return 1
-}
-
-say() { printf '\n\033[1;36m==>\033[0m %s\n' "$*"; }
-
-say "0/4 检查当前网络"
-if probe; then
-    echo "网络当前正常（仍继续清理 LIS 残留进程）"
-else
-    echo "⚠️  断网状态，开始恢复"
+# 正常退出由唯一主应用收尾；--legacy 只用于首次迁移时清理已确认的旧 CLI。
+set -euo pipefail
+LIS_STOP_LEGACY=0
+LIS_STOP_DATA_DIR="${LIS_DATA_DIR:-$HOME/.llm-inspector}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --legacy) LIS_STOP_LEGACY=1; shift ;;
+    --data-dir)
+      [[ $# -ge 2 ]] || { echo "--data-dir 缺少参数" >&2; exit 1; }
+      LIS_STOP_DATA_DIR="$2"; shift 2 ;;
+    *) echo "未知参数 $1" >&2; exit 1 ;;
+  esac
+done
+# 异步收尾时系统可能先返回取消退出；继续检查实际应用是否结束。
+osascript <<'APPLESCRIPT' || true
+if application id "dev.llminspector.app" is running then
+    tell application id "dev.llminspector.app" to quit
+end if
+APPLESCRIPT
+if [[ "$LIS_STOP_LEGACY" == 1 ]]; then
+  osascript <<'APPLESCRIPT' || true
+if application id "dev.llminspector.app.ui" is running then
+    tell application id "dev.llminspector.app.ui" to quit
+end if
+APPLESCRIPT
 fi
-
-say "1/4 停止 llm-inspector CLI（capture 后端）"
-if pgrep -x llm-inspector >/dev/null 2>&1; then
-    pkill -x llm-inspector && echo "已停止 llm-inspector"
-else
-    echo "llm-inspector 未在运行"
+LIS_STOP_DONE=0
+for _ in {1..20}; do
+  LIS_STOP_RUNNING="$(osascript -e 'return application id "dev.llminspector.app" is running')"
+  LIS_STOP_UI_RUNNING=false
+  if [[ "$LIS_STOP_LEGACY" == 1 ]]; then
+    LIS_STOP_UI_RUNNING="$(osascript -e 'return application id "dev.llminspector.app.ui" is running')"
+  fi
+  if [[ "$LIS_STOP_RUNNING" == false && "$LIS_STOP_UI_RUNNING" == false ]]; then
+    LIS_STOP_DONE=1
+    break
+  fi
+  sleep 1
+done
+[[ "$LIS_STOP_DONE" == 1 ]] || { echo "主应用尚未退出，请查看菜单/host.log；本脚本未强杀进程。" >&2; exit 1; }
+if [[ "$LIS_STOP_LEGACY" == 1 ]]; then
+  python3 - "$LIS_STOP_DATA_DIR" <<'PY'
+# 仅停止当前用户、指定目录的旧 agent/serve；不使用全局 pkill，也不触碰扩展。
+import json,os,re,signal,subprocess,sys,time
+from pathlib import Path
+directory=Path(sys.argv[1]).expanduser().resolve()
+def ps(pid,field):
+    p=subprocess.run(['/bin/ps','-p',str(pid),'-o',field+'='],capture_output=True,text=True)
+    return p.stdout.strip() if p.returncode == 0 else ''
+def belongs(pid,mode):
+    if ps(pid,'uid') != str(os.getuid()) or Path(ps(pid,'comm')).name != 'llm-inspector':
+        return False
+    command=ps(pid,'command')
+    if not re.search(r'(?:^|/)llm-inspector '+mode+r'(?: |$)',command):
+        return False
+    if '--data-dir' in command:
+        return bool(re.search(r'--data-dir[= ]+'+re.escape(str(directory))+r'(?: |$)',command))
+    return directory == Path.home()/'.llm-inspector'
+candidates=set()
+try:
+    candidates.add((int(json.loads((directory/'agent-status.json').read_text())['pid']),'agent'))
+except (OSError,ValueError,KeyError,TypeError):
+    pass
+listeners=subprocess.run(['/usr/sbin/lsof','-nP','-t','-iTCP:8642','-sTCP:LISTEN'],capture_output=True,text=True)
+for line in listeners.stdout.splitlines():
+    if line.isdecimal(): candidates.add((int(line),'serve'))
+for pid,mode in candidates:
+    if not belongs(pid,mode): continue
+    try: os.kill(pid,signal.SIGTERM)
+    except ProcessLookupError: continue
+    deadline=time.monotonic()+5
+    while belongs(pid,mode) and time.monotonic()<deadline: time.sleep(.1)
+    if belongs(pid,mode): raise SystemExit(f'旧版 {mode} pid={pid} 尚未退出，未继续强杀')
+    print(f'迁移：已停止旧版 {mode} pid={pid}')
+PY
 fi
-# 顺带清掉可能残留的测试二进制（cargo test 拉起的 llm_inspector_* 进程）
-pkill -f "llm_inspector_" 2>/dev/null && echo "已清掉残留测试进程" || true
-
-say "2/4 停止 Mitmproxy Redirector 宿主 app"
-if pgrep -x "Mitmproxy Redirector" >/dev/null 2>&1; then
-    pkill -x "Mitmproxy Redirector" && echo "已停止宿主 app"
-else
-    echo "宿主 app 未在运行"
-fi
-
-say "3/4 停止系统扩展（root 进程，可能需要 sudo）"
-if pgrep -f "/Library/SystemExtensions/.*mitmproxy" >/dev/null 2>&1; then
-    if pkill -f "/Library/SystemExtensions/.*mitmproxy" 2>/dev/null; then
-        echo "已停止扩展进程"
-    else
-        echo "普通权限停不掉，用 sudo 再试（会提示输入密码）："
-        sudo pkill -f "/Library/SystemExtensions/.*mitmproxy" && echo "已停止扩展进程"
-    fi
-else
-    echo "扩展进程未在运行"
-fi
-rm -f /tmp/mitmproxy-spike
-echo "已清理 /tmp/mitmproxy-spike"
-
-sleep 2
-
-say "4/4 验证网络"
-if probe; then
-    echo "✅ 网络已恢复"
-    echo "（扩展仍是 activated 状态，下次 capture 启动会再次生效——这是预期行为）"
-    exit 0
-fi
-
-cat <<'EOF'
-
-❌ 网络仍未恢复，按顺序手动收尾：
-  1) 系统设置 → 通用 → 登录项与扩展 → 网络扩展（允许来自：）
-     → 把 mitmproxy 相关项关掉
-  2) 仍不行：重启机器
-  3) 恢复后把现象/时间点告诉 Claude，排查根因（脚本只救急不治病）
-EOF
-exit 1
+echo "LLM Inspector 已退出。"

@@ -1,0 +1,17 @@
+[package]
+name = "capture-linux-ebpf"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# 独立 workspace（不加入根 members）：BPF 目标需要 nightly + build-std，
+# 与宿主工具链解耦；产物 .o 由用户态按文件路径加载（见 capture-linux/src/bpf.rs）。
+[workspace]
+
+[dependencies]
+capture-linux-ebpf-common = { path = "../../capture-linux-ebpf-common" }
+aya-ebpf = "0.2.1"
+
+[[bin]]
+name = "capture-linux-ebpf"
+path = "src/main.rs"

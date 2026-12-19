@@ -1,16 +1,12 @@
 //! full 档样本落盘：samples/*.json 完整成对 + 静态资源过滤 + 脱敏 + blob 管理。
 //! 原 store.rs 拆分（37 号重构）。
 
-use std::path::Path;
 
 use anyhow::Result;
-use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use crate::store::migrate::gc_blob_file;
-use crate::store::{Store, StoreConfig, UnknownPolicy};
-use crate::store::{SAMPLE_MAX, SamplesCfg, StoreEvent, Writer};
-
+use crate::store::{SAMPLE_MAX, Writer};
 
 /// 静态资源过滤（33 号评审 #1）：true = 跳过不录。
 /// 黑名单制——未知类型保留（发现语义）。
@@ -60,7 +56,13 @@ fn b64(data: &[u8]) -> String {
 /// 文件名安全化
 fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -135,10 +137,8 @@ impl Writer {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &self.samples_dir,
-                std::fs::Permissions::from_mode(0o700),
-            );
+            let _ =
+                std::fs::set_permissions(&self.samples_dir, std::fs::Permissions::from_mode(0o700));
             // root 扩展场景：目录归还用户属主（否则 0700+root = 用户无法访问）
             if let Some(base) = self.samples_dir.parent() {
                 chown_to_owner(&self.samples_dir, base);
@@ -199,10 +199,7 @@ impl Writer {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &fpath,
-                std::fs::Permissions::from_mode(0o600),
-            );
+            let _ = std::fs::set_permissions(&fpath, std::fs::Permissions::from_mode(0o600));
             if let Some(base) = self.samples_dir.parent() {
                 chown_to_owner(&fpath, base);
             }
@@ -232,7 +229,9 @@ impl Writer {
                 ORDER BY ts_ms DESC, rowid DESC LIMIT ?3)",
         ) {
             Ok(mut stmt) => stmt
-                .query_map(rusqlite::params![host, norm_path, KEEP_PER_CLASS], |r| r.get(0))
+                .query_map(rusqlite::params![host, norm_path, KEEP_PER_CLASS], |r| {
+                    r.get(0)
+                })
                 .map(|rows| rows.filter_map(|r| r.ok()).collect())
                 .unwrap_or_default(),
             Err(_) => return,
@@ -257,7 +256,8 @@ impl Writer {
 
 #[cfg(test)]
 mod full_sample_tests {
-    use super::*;
+    // 只有下面的测试用到这几个类型
+    use crate::store::{Store, StoreConfig, StoreEvent, UnknownPolicy};
 
     fn sample_ev(flow: u64, host: &str, ct: &str) -> StoreEvent {
         StoreEvent::UnknownSample {
@@ -288,19 +288,28 @@ mod full_sample_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open_with(
             dir.path(),
-            StoreConfig { unknown_policy: Some(UnknownPolicy::Full), ..Default::default() },
+            StoreConfig {
+                unknown_policy: Some(UnknownPolicy::Full),
+                ..Default::default()
+            },
         )
         .unwrap();
         store.send(sample_ev(1, "gemini.google.com", "application/json"));
         store.close();
 
         let sdir = dir.path().join("samples");
-        let files: Vec<_> = std::fs::read_dir(&sdir).unwrap().filter_map(|e| e.ok()).collect();
+        let files: Vec<_> = std::fs::read_dir(&sdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
         assert_eq!(files.len(), 1, "full 模式应产出一个样本文件");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(files[0].path()).unwrap().permissions().mode();
+            let mode = std::fs::metadata(files[0].path())
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600, "样本文件必须 0600");
             let dmode = std::fs::metadata(&sdir).unwrap().permissions().mode();
             assert_eq!(dmode & 0o777, 0o700, "samples 目录必须 0700");
@@ -312,7 +321,10 @@ mod full_sample_tests {
         assert_eq!(v["response"]["status"], 200);
         assert!(v["request"]["body_b64"].is_string());
         assert_eq!(v["request"]["body_text"], "f.req=[[");
-        assert_eq!(v["request"]["headers"][1][1], "SID=secret", "未开 redact 原样保留");
+        assert_eq!(
+            v["request"]["headers"][1][1], "SID=secret",
+            "未开 redact 原样保留"
+        );
     }
 
     #[test]
@@ -329,10 +341,17 @@ mod full_sample_tests {
         .unwrap();
         store.send(sample_ev(1, "a.com", "application/json"));
         store.close();
-        let f = std::fs::read_dir(dir.path().join("samples")).unwrap().next().unwrap().unwrap();
+        let f = std::fs::read_dir(dir.path().join("samples"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(f.path()).unwrap()).unwrap();
-        assert_eq!(v["request"]["headers"][1][1], "[REDACTED]", "cookie 必须被脱敏");
+        assert_eq!(
+            v["request"]["headers"][1][1], "[REDACTED]",
+            "cookie 必须被脱敏"
+        );
     }
 
     #[test]
@@ -340,10 +359,21 @@ mod full_sample_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open_with(
             dir.path(),
-            StoreConfig { unknown_policy: Some(UnknownPolicy::Full), ..Default::default() },
+            StoreConfig {
+                unknown_policy: Some(UnknownPolicy::Full),
+                ..Default::default()
+            },
         )
         .unwrap();
-        for (i, ct) in ["image/png", "font/woff2", "text/css", "application/javascript"].iter().enumerate() {
+        for (i, ct) in [
+            "image/png",
+            "font/woff2",
+            "text/css",
+            "application/javascript",
+        ]
+        .iter()
+        .enumerate()
+        {
             store.send(sample_ev(i as u64 + 1, "cdn.example.com", ct));
         }
         store.close();
@@ -359,14 +389,19 @@ mod full_sample_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open_with(
             dir.path(),
-            StoreConfig { unknown_policy: Some(UnknownPolicy::Full), ..Default::default() },
+            StoreConfig {
+                unknown_policy: Some(UnknownPolicy::Full),
+                ..Default::default()
+            },
         )
         .unwrap();
         for i in 0..50 {
             store.send(sample_ev(i, "same.example.com", "application/json"));
         }
         store.close();
-        let n = std::fs::read_dir(dir.path().join("samples")).unwrap().count();
+        let n = std::fs::read_dir(dir.path().join("samples"))
+            .unwrap()
+            .count();
         assert_eq!(n, 50, "Full 档不设条数配额，全量落盘");
     }
 }

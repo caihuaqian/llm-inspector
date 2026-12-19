@@ -9,8 +9,11 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "net", "sync", "time", "process"] }
+libc = "0.2"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "net", "sync", "time", "process", "signal"] }
 bytes = "1"
+include_dir = "0.7"
+llm-inspector-capture-linux = { path = "crates/capture-linux" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
@@ -44,6 +47,7 @@ brotli = "7"
 
 # 内部 crate
 llm-inspector-capture-core = { path = "crates/capture-core" }
+llm-inspector-tcp-reassembly = { path = "crates/tcp-reassembly" }
 llm-inspector-capture-spike = { path = "crates/capture-spike" }
 llm-inspector-runtime-config = { path = "crates/runtime-config" }
 llm-inspector-trace-model = { path = "crates/trace-model" }
@@ -52,6 +56,7 @@ llm-inspector-transport = { path = "crates/transport" }
 llm-inspector-llm-protocol = { path = "crates/llm-protocol" }
 llm-inspector-trace-store = { path = "crates/trace-store" }
 llm-inspector-export = { path = "crates/export" }
+llm-inspector-runtime = { path = "crates/inspector-runtime" }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"

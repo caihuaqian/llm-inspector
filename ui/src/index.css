@@ -10,7 +10,16 @@
   -moz-osx-font-smoothing: grayscale;
   --bg: #f5f7fb;
   --card: #ffffff;
+  --surface: #ffffff;
   --border: #e5eaf2;
+  --gap: 16px;
+  --radius: 12px;
+  --shadow: 0 2px 6px #17243b05;
+  --fs-kpi: 22px;
+  --fs-title: 15px;
+  --fs-body: 14px;
+  --fs-label: 13px;
+  --fs-meta: 12px;
   --text: #17243b;
   --text-dim: #53627b;
   --blue: #1d45a8;

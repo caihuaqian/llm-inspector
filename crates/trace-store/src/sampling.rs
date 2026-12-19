@@ -20,7 +20,13 @@ pub fn normalize_endpoint_path(path: &str) -> String {
     let no_query = path.split(['?', '#']).next().unwrap_or(path);
     let segs: Vec<String> = no_query
         .split('/')
-        .map(|s| if is_id_segment(s) { "{id}".to_string() } else { s.to_string() })
+        .map(|s| {
+            if is_id_segment(s) {
+                "{id}".to_string()
+            } else {
+                s.to_string()
+            }
+        })
         .collect();
     segs.join("/")
 }
@@ -34,7 +40,11 @@ fn is_id_segment(s: &str) -> bool {
     let parts: Vec<&str> = s.split('-').collect();
     if parts.len() == 5 {
         let lens: Vec<usize> = parts.iter().map(|p| p.len()).collect();
-        if lens == [8, 4, 4, 4, 12] && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_hexdigit())) {
+        if lens == [8, 4, 4, 4, 12]
+            && parts
+                .iter()
+                .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+        {
             return true;
         }
     }
@@ -59,7 +69,9 @@ mod tests {
     #[test]
     fn id_like_segments_normalized() {
         assert_eq!(
-            normalize_endpoint_path("/backend-api/conversation/6b13ab53-5bec-83eb-be43-5d44ca29e2c8"),
+            normalize_endpoint_path(
+                "/backend-api/conversation/6b13ab53-5bec-83eb-be43-5d44ca29e2c8"
+            ),
             "/backend-api/conversation/{id}"
         );
         assert_eq!(normalize_endpoint_path("/item/12345"), "/item/{id}");
@@ -71,14 +83,26 @@ mod tests {
 
     #[test]
     fn plain_segments_untouched() {
-        assert_eq!(normalize_endpoint_path("/v1/processSession"), "/v1/processSession");
-        assert_eq!(normalize_endpoint_path("/backend-api/me"), "/backend-api/me");
+        assert_eq!(
+            normalize_endpoint_path("/v1/processSession"),
+            "/v1/processSession"
+        );
+        assert_eq!(
+            normalize_endpoint_path("/backend-api/me"),
+            "/backend-api/me"
+        );
     }
 
     #[test]
     fn class_key_collapses_variants() {
-        let a = endpoint_class_key("x.com", "/conversation/11111111-2222-3333-4444-555555555555");
-        let b = endpoint_class_key("x.com", "/conversation/99999999-8888-7777-6666-555555555555");
+        let a = endpoint_class_key(
+            "x.com",
+            "/conversation/11111111-2222-3333-4444-555555555555",
+        );
+        let b = endpoint_class_key(
+            "x.com",
+            "/conversation/99999999-8888-7777-6666-555555555555",
+        );
         assert_eq!(a, b);
     }
 }

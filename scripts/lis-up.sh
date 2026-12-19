@@ -1,18 +1,22 @@
 #!/bin/bash
-# lis-up.sh —— 激活/重启 LLM Inspector 扩展会话
-# 用法：bash scripts/lis-up.sh [--filter agy,codex,claude,Edge] [--unknown full]
-# 默认 filter="agy,codex,claude,Edge"（本机 CLI 智能体测试配置）
+# 启动唯一用户态主应用；配置仅转发显式参数，沿用已保存值。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-
-FILTER="agy,codex,claude,Edge"
-UNKNOWN="full"
+ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --filter) FILTER="$2"; shift 2 ;;
-    --unknown) UNKNOWN="$2"; shift 2 ;;
+    --filter|--unknown|--data-dir|--record-host)
+      [[ $# -ge 2 ]] || { echo "$1 缺少参数" >&2; exit 1; }
+      ARGS+=("$1" "$2"); shift 2 ;;
+    --redact) ARGS+=("$1"); shift ;;
     *) echo "未知参数 $1" >&2; exit 1 ;;
   esac
 done
-
-./macos-app/build/LLM-Inspector.app/Contents/MacOS/LLM-Inspector --filter "$FILTER" --unknown "$UNKNOWN"
+APP_BUNDLE="${LIS_APP_BUNDLE:-./macos-app/build/LLM-Inspector.app}"
+[[ -d "$APP_BUNDLE" ]] || { echo "应用包不存在：$APP_BUNDLE" >&2; exit 1; }
+EXECUTABLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_BUNDLE/Contents/Info.plist")"
+APP_EXECUTABLE="$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME"
+[[ -x "$APP_EXECUTABLE" ]] || { echo "宿主可执行文件不存在：$APP_EXECUTABLE" >&2; exit 1; }
+echo "沿用已保存配置（仅显式参数会覆盖；空过滤配置零捕获）"
+echo "启动构建：$APP_BUNDLE"
+exec "$APP_EXECUTABLE" ${ARGS[@]+"${ARGS[@]}"}

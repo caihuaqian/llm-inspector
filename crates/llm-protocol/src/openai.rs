@@ -26,6 +26,20 @@ pub struct ResponsesAccumulator {
     resp: OpenAiResponse,
 }
 
+/// Responses 流的终态事件：收到即这一轮结束（HTTP SSE 与 WebSocket 文本帧通用）。
+/// `error` 是连接级错误事件，同样终结当时在途的那一轮。
+pub fn is_responses_terminal_event(ev_type: &str) -> bool {
+    matches!(
+        ev_type,
+        "response.completed"
+            | "response.done"
+            | "response.incomplete"
+            | "response.failed"
+            | "response.cancelled"
+            | "error"
+    )
+}
+
 impl ResponsesAccumulator {
     pub fn new() -> Self {
         Self::default()
@@ -76,7 +90,11 @@ impl ResponsesAccumulator {
                 let cur = field.as_str().unwrap_or("").to_string();
                 *field = json!(cur + delta);
             }
-            "response.completed" | "response.done" | "response.incomplete" | "response.failed" => {
+            "response.completed"
+            | "response.done"
+            | "response.incomplete"
+            | "response.failed"
+            | "response.cancelled" => {
                 if let Some(r) = data.get("response") {
                     let items = self
                         .resp
@@ -97,11 +115,15 @@ impl ResponsesAccumulator {
                     self.absorb(r);
                 }
             }
-            "response.error" => {
-                self.resp
-                    .snapshot
-                    .as_object_mut()
-                    .map(|s| s.insert("_error".into(), ev.data.clone()));
+            // 连接级错误（WebSocket 上是顶层 `error` 事件）与单个响应的错误同样留档。
+            // 它可能先于 response.created 到：快照还空着就先立一个对象
+            "response.error" | "error" => {
+                if !self.resp.snapshot.is_object() {
+                    self.resp.snapshot = json!({});
+                }
+                if let Some(s) = self.resp.snapshot.as_object_mut() {
+                    s.insert("_error".into(), ev.data.clone());
+                }
             }
             _ => {}
         }
@@ -152,8 +174,15 @@ impl ResponsesAccumulator {
         };
         self.resp.usage.input_tokens = g(&["input_tokens", "prompt_tokens"]);
         self.resp.usage.output_tokens = g(&["output_tokens", "completion_tokens"]);
-        // OpenAI 口径：cached 嵌在 prompt 里（research/04 usage 矩阵）
-        let cached = g(&["cached_tokens"]);
+        // OpenAI 口径：cached 嵌在 prompt 里（research/04 usage 矩阵）。
+        // 真实 wire 是嵌套的：usage.input_tokens_details.cached_tokens（#321 实测）；
+        // 顶层 cached_tokens 只是兼容旧形状（手编夹具曾用扁平形状——测了个不存在的世界）
+        let nested = u
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cached = g(&["cached_tokens"]).max(nested);
         self.resp.usage.cache_read_input_tokens = cached;
         self.resp.usage.cache_read_in_input = cached > 0;
     }
@@ -225,7 +254,8 @@ impl ChatCompletionsAccumulator {
                                 .as_array_mut()
                                 .unwrap();
                             for c in calls_in {
-                                let idx = c.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                let idx =
+                                    c.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                                 while calls_out.len() <= idx {
                                     calls_out.push(json!({}));
                                 }
@@ -243,10 +273,15 @@ impl ChatCompletionsAccumulator {
                                         .unwrap();
                                     for (fk, fv) in f {
                                         if fk == "arguments" {
-                                            let cur =
-                                                tf.get("arguments").and_then(Value::as_str).unwrap_or("");
+                                            let cur = tf
+                                                .get("arguments")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("");
                                             let add = fv.as_str().unwrap_or("");
-                                            tf.insert("arguments".into(), json!(cur.to_string() + add));
+                                            tf.insert(
+                                                "arguments".into(),
+                                                json!(cur.to_string() + add),
+                                            );
                                         } else {
                                             tf.insert(fk.clone(), fv.clone());
                                         }
@@ -269,7 +304,13 @@ impl ChatCompletionsAccumulator {
             }
         }
         // 顶层字段（id/model/created/usage 等）原样保留——快照即完整响应形状
-        for k in ["id", "model", "created", "service_tier", "system_fingerprint"] {
+        for k in [
+            "id",
+            "model",
+            "created",
+            "service_tier",
+            "system_fingerprint",
+        ] {
             if let Some(v) = obj.get(k) {
                 snap.insert(k.to_string(), v.clone());
             }
@@ -346,6 +387,66 @@ mod tests {
         assert!(resp.usage.cache_read_in_input, "OpenAI 嵌入口径");
     }
 
+    /// 100 号 C：WS 上用终态事件名判断一轮是否结束——取消与连接级错误也算
+    #[test]
+    fn responses_terminal_events() {
+        for t in [
+            "response.completed",
+            "response.done",
+            "response.incomplete",
+            "response.failed",
+            "response.cancelled",
+            "error",
+        ] {
+            assert!(is_responses_terminal_event(t), "{t} 是终态");
+        }
+        for t in [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.output_text.delta",
+            "response.output_item.done",
+            "",
+        ] {
+            assert!(!is_responses_terminal_event(t), "{t} 不是终态");
+        }
+    }
+
+    /// `response.cancelled` 与顶层 `error`：内容照常并入快照，不算解析错误
+    #[test]
+    fn responses_cancelled_and_connection_error() {
+        let mut r = ResponsesAccumulator::new();
+        let feed = |r: &mut ResponsesAccumulator, name: &str, data: &str| {
+            r.feed(&SseEvent {
+                event: name.into(),
+                data: serde_json::from_str(data).unwrap(),
+            });
+        };
+        feed(
+            &mut r,
+            "response.created",
+            r#"{"response":{"id":"resp_9","status":"in_progress","output":[]}}"#,
+        );
+        feed(
+            &mut r,
+            "response.cancelled",
+            r#"{"response":{"id":"resp_9","status":"cancelled","output":[]}}"#,
+        );
+        let out = r.finish();
+        assert_eq!(out.snapshot["status"], "cancelled");
+        assert_eq!(out.parser_errors, 0);
+
+        let mut r = ResponsesAccumulator::new();
+        feed(
+            &mut r,
+            "error",
+            r#"{"error":{"code":"server_error","message":"boom"},"status":"failed"}"#,
+        );
+        let out = r.finish();
+        assert_eq!(out.snapshot["_error"]["error"]["code"], "server_error");
+        assert_eq!(out.parser_errors, 0);
+    }
+
     #[test]
     fn chat_completions_delta_merge() {
         let resp = run(
@@ -361,5 +462,46 @@ mod tests {
         assert_eq!(resp.snapshot["choices"][0]["message"]["content"], "你好");
         assert_eq!(resp.snapshot["choices"][0]["finish_reason"], "stop");
         assert_eq!(resp.usage.input_tokens, 10);
+    }
+
+    #[test]
+    fn responses_nested_cached_tokens() {
+        // #321 实测形状：cached 在 usage.input_tokens_details.cached_tokens（非顶层）
+        let resp = run(
+            concat!(
+                "event: response.completed\ndata: ",
+                "{\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],",
+                "\"usage\":{\"input_tokens\":239863,\"output_tokens\":11,",
+                "\"input_tokens_details\":{\"cached_tokens\":11904,\"cache_write_tokens\":0},",
+                "\"total_tokens\":239874}}}\n\n",
+            ),
+            true,
+        );
+        assert_eq!(resp.usage.input_tokens, 239863);
+        assert_eq!(
+            resp.usage.cache_read_input_tokens, 11904,
+            "嵌套 cached_tokens 必须解析"
+        );
+        assert!(resp.usage.cache_read_in_input);
+    }
+
+    #[test]
+    fn chat_nested_cached_tokens() {
+        // Chat Completions 嵌套形状：prompt_tokens_details.cached_tokens
+        let resp = run(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],",
+                "\"usage\":{\"prompt_tokens\":18142,\"completion_tokens\":206,",
+                "\"prompt_tokens_details\":{\"cached_tokens\":16384,\"text_tokens\":18142}}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            false,
+        );
+        assert_eq!(resp.usage.input_tokens, 18142);
+        assert_eq!(
+            resp.usage.cache_read_input_tokens, 16384,
+            "Chat 嵌套 cached_tokens"
+        );
+        assert!(resp.usage.cache_read_in_input);
     }
 }

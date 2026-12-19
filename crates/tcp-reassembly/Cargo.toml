@@ -1,0 +1,18 @@
+[package]
+name = "llm-inspector-tcp-reassembly"
+description = "用户态 TCP 重组（85 号 P0）：包源 → smoltcp 终结应用 TCP → 字节流（SYN 门控内建 81 号延迟 open）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true

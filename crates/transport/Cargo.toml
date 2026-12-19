@@ -11,6 +11,7 @@ llm-inspector-trace-model.workspace = true
 llm-inspector-llm-protocol.workspace = true
 llm-inspector-trace-store.workspace = true
 llm-inspector-dialect-js.workspace = true
+llm-inspector-runtime-config.workspace = true
 sha2.workspace = true
 llm-inspector-tls-mitm.workspace = true
 tokio.workspace = true
@@ -18,17 +19,13 @@ tokio-rustls.workspace = true
 rustls.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-hyper-rustls.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rustls-native-certs.workspace = true
 tracing.workspace = true
-tokio-tungstenite.workspace = true
-futures-util.workspace = true
 sha1.workspace = true
 base64.workspace = true
 flate2.workspace = true
@@ -38,6 +35,10 @@ brotli.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+# 109 号起帧桥只搬字节，不再用 tungstenite 编解码；只剩 WS 用例拿它当对端
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 
 [lints]
 workspace = true

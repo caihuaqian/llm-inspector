@@ -38,8 +38,12 @@ fn anthropic_tool_loop() {
     }"#;
     let req = map_request("AnthropicMessages", body, &BlobsDir::default()).unwrap();
     let types: Vec<&str> = req.content_ids.iter().map(|id| &id[..3]).collect();
-    assert_eq!(types, vec!["sy_","tl_","ur_","th_","tc_","tr_","rs_"],
-        "7 项：sy+tl+ur+th+tc+tr+rs，got {:?}", types);
+    assert_eq!(
+        types,
+        vec!["sy_", "tl_", "ur_", "th_", "tc_", "tr_", "rs_"],
+        "7 项：sy+tl+ur+th+tc+tr+rs，got {:?}",
+        types
+    );
 }
 
 // ――― OpenAI Responses ―――
@@ -71,8 +75,12 @@ fn responses_tool_loop() {
     }"#;
     let req = map_request("OpenAiResponses", body, &BlobsDir::default()).unwrap();
     let types: Vec<&str> = req.content_ids.iter().map(|id| &id[..3]).collect();
-    assert_eq!(types, vec!["sy_","ur_","th_","tc_","tr_"],
-        "5 项：sy+ur+th+tc+tr，got {:?}", types);
+    assert_eq!(
+        types,
+        vec!["sy_", "ur_", "th_", "tc_", "tr_"],
+        "5 项：sy+ur+th+tc+tr，got {:?}",
+        types
+    );
 }
 
 // ――― OpenAI Chat Completions ―――
@@ -91,8 +99,12 @@ fn chat_basic() {
     }"#;
     let req = map_request("OpenAiChatCompletions", body, &BlobsDir::default()).unwrap();
     let types: Vec<&str> = req.content_ids.iter().map(|id| &id[..3]).collect();
-    assert_eq!(types, vec!["sy_","ur_","rs_","tc_","tr_"],
-        "5 项：sy+ur+rs+tc+tr，got {:?}", types);
+    assert_eq!(
+        types,
+        vec!["sy_", "ur_", "rs_", "tc_", "tr_"],
+        "5 项：sy+ur+rs+tc+tr，got {:?}",
+        types
+    );
 }
 
 // ――― Gemini generateContent（含 agy 信封）――�
@@ -108,7 +120,7 @@ fn gemini_bare() {
     }"#;
     let req = map_request("Gemini", body, &BlobsDir::default()).unwrap();
     let types: Vec<&str> = req.content_ids.iter().map(|id| &id[..3]).collect();
-    assert_eq!(types, vec!["sy_","ur_","th_","tc_"], "got {:?}", types);
+    assert_eq!(types, vec!["sy_", "ur_", "th_", "tc_"], "got {:?}", types);
 }
 
 #[test]
@@ -164,8 +176,11 @@ mod golden {
     use std::fs;
 
     fn load(name: &str) -> String {
-        let path = format!("{}/tests/fixtures/{}.json",
-            env!("CARGO_MANIFEST_DIR"), name);
+        let path = format!(
+            "{}/tests/fixtures/{}.json",
+            env!("CARGO_MANIFEST_DIR"),
+            name
+        );
         fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取 {} 失败：{}", path, e))
     }
 
@@ -174,7 +189,11 @@ mod golden {
         let body = load("AnthropicMessages");
         let req = map_request("AnthropicMessages", &body, &BlobsDir::default()).unwrap();
         assert!(req.content_ids[0].starts_with("sy_"), "第一项是 system");
-        assert!(req.content_ids.len() > 10, "20 条消息至少产出 10+ 项，got {}", req.content_ids.len());
+        assert!(
+            req.content_ids.len() > 10,
+            "20 条消息至少产出 10+ 项，got {}",
+            req.content_ids.len()
+        );
         assert!(!req.head.model.is_empty(), "model 应非空");
         // th_ 项存在（Claude 的 thinking）
         let has_th = req.content_ids.iter().any(|id| id.starts_with("th_"));
@@ -219,17 +238,27 @@ mod golden {
         let body = load("OpenAiChatCompletions"); // 最小的样本
         let req = map_request("OpenAiChatCompletions", &body, &blobs).unwrap();
 
-        let files: Vec<_> = fs::read_dir(&blobs_dir).unwrap()
+        let files: Vec<_> = fs::read_dir(&blobs_dir)
+            .unwrap()
             .filter_map(|e| e.ok())
             .collect();
         assert!(!files.is_empty(), "真实数据应产出 blob 文件");
-        assert!(files.len() <= req.content_ids.len(),
-            "blob 数 {} ≤ contentId 数 {}（同 ID 去重）", files.len(), req.content_ids.len());
+        assert!(
+            files.len() <= req.content_ids.len(),
+            "blob 数 {} ≤ contentId 数 {}（同 ID 去重）",
+            files.len(),
+            req.content_ids.len()
+        );
 
         // 每个 blob 文件名 = contentId（67 字符）
         for f in &files {
             let name = f.file_name().to_string_lossy().to_string();
-            assert_eq!(name.len(), 67, "blob 文件名 = contentId（67 字符）：{}", &name[..20]);
+            assert_eq!(
+                name.len(),
+                67,
+                "blob 文件名 = contentId（67 字符）：{}",
+                &name[..20]
+            );
         }
     }
 }

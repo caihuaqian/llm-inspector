@@ -183,12 +183,40 @@ impl DynamicCertAuthority {
         if let Some(cfg) = self.cache.get(name).await {
             return Ok(cfg);
         }
-        let cfg = Arc::new(self.build_config(name)?);
+        let cfg = Arc::new(self.build_config(name, &self.alpn)?);
         self.cache.insert(name.to_string(), Arc::clone(&cfg)).await;
         Ok(cfg)
     }
 
-    fn build_config(&self, name: &str) -> anyhow::Result<ServerConfig> {
+    /// 81 号：按 (server name, ALPN) 取配置——延迟 ServerHello 后，向客户端
+    /// 通告的协议必须与上游协商结果一致（H1↔H1 / H2↔H2，不跨协议强转）。
+    /// ALPN 组合至多 3 种（h2 / http/1.1 / 空），缓存键带 ALPN 不会膨胀。
+    pub async fn server_config_for(
+        &self,
+        name: &str,
+        alpn: &[Vec<u8>],
+    ) -> anyhow::Result<Arc<ServerConfig>> {
+        let key = format!(
+            "{name}\u{0}{}",
+            alpn.iter()
+                .map(|p| String::from_utf8_lossy(p).to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        if let Some(cfg) = self.cache.get(&key).await {
+            return Ok(cfg);
+        }
+        let cfg = Arc::new(self.build_config(name, alpn)?);
+        self.cache.insert(key, Arc::clone(&cfg)).await;
+        Ok(cfg)
+    }
+
+    /// 默认通告的 ALPN（`accept_tls` 一步到位路径用）。
+    pub fn default_alpn(&self) -> Vec<Vec<u8>> {
+        self.alpn.clone()
+    }
+
+    fn build_config(&self, name: &str, alpn: &[Vec<u8>]) -> anyhow::Result<ServerConfig> {
         let leaf = self.gen_leaf(name)?;
         let mut cfg = ServerConfig::builder_with_provider(self.provider.clone())
             .with_safe_default_protocol_versions()
@@ -196,7 +224,7 @@ impl DynamicCertAuthority {
             .with_no_client_auth()
             .with_single_cert(vec![leaf], self.private_key.clone_key())
             .context("装配叶子证书失败")?;
-        cfg.alpn_protocols = self.alpn.clone();
+        cfg.alpn_protocols = alpn.to_vec();
         Ok(cfg)
     }
 

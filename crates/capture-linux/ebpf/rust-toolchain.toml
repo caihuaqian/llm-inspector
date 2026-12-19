@@ -1,0 +1,8 @@
+# BPF 编译的版本配平锁（2026-12-13）：
+# nightly-2026-05-15 = rustc 1.97.0-nightly + 内嵌 LLVM 22.1.4，
+# 与 bpf-linker（--features llvm-22，系统 llvm-22-dev）配对。
+# 新 nightly 内嵌 LLVM 23 时，Ubuntu 26.04 (resolute) 的 apt 和 apt.llvm.org
+# 都还没有 23 的开发包——升级前先确认配平。
+[toolchain]
+channel = "nightly-2026-05-15"
+components = ["rust-src"]

@@ -10,6 +10,7 @@
 //! - Unknown 采样（A11 修订 2026-12-05）：键 = host + 归一化路径
 //!   （去 query、ID 段 → `{id}`），每类滚动保留最近 5 条（无月窗）
 
+pub mod remote;
 pub mod sampling;
 pub mod schema;
 pub mod store;
@@ -24,10 +25,19 @@ pub use sampling::{endpoint_class_key, normalize_endpoint_path};
 pub fn source_from_process(path: &str) -> String {
     if let Some(i) = path.find(".app/") {
         let head = &path[..i];
-        return head.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(head).to_string();
+        return head
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(head)
+            .to_string();
     }
-    path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(path).to_string()
+    path.rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_string()
 }
 pub use schema::init_db;
-pub use store::{SamplesCfg, StoreConfig, UnknownPolicy};
 pub use store::{CallDetail, CallFilter, CallRow, ModelSummary, Query, Store, StoreEvent};
+pub use store::{SamplesCfg, StoreConfig, UnknownPolicy};

@@ -91,6 +91,7 @@ fn transparent_entry_with_identity() -> CapturedConnection {
         source: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
         destination: Destination::Hostname("api.anthropic.com".into(), 443),
         stream: CapturedStream::new(DuplexLoopback { buf: Vec::new() }),
+        preconnected: None,
     }
 }
 
@@ -106,6 +107,7 @@ fn transparent_entry_loopback() -> CapturedConnection {
         source: "127.0.0.1:54321".parse::<SocketAddr>().unwrap(),
         destination: Destination::Resolved("127.0.0.1:1081".parse().unwrap()),
         stream: CapturedStream::new(DuplexLoopback { buf: Vec::new() }),
+        preconnected: None,
     }
 }
 

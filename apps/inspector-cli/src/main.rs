@@ -32,6 +32,16 @@ enum Command {
         /// 端口（默认 8642）
         #[arg(long, default_value_t = 8642)]
         port: u16,
+        /// 数据目录（默认 ~/.llm-inspector）
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// 用户态观测总装运行时宿主：接收系统扩展 IPC 捕获连接，装配 TLS MITM、解析、插件与存储。
+    #[command(visible_alias = "agent")]
+    Runtime {
+        /// 数据目录（默认 ~/.llm-inspector）
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
     },
     /// CA 生命周期管理。trust/untrust 必须显式执行，绝不静默修改系统信任。
     Ca {
@@ -59,6 +69,9 @@ enum Command {
         /// 样本脱敏（Cookie/Authorization → [REDACTED]；自用默认关，20 号裁定）
         #[arg(long)]
         redact: bool,
+        /// Linux（85 号）：eBPF 目标文件路径（缺省按 LIS_BPF_OBJ / 二进制同目录查找）
+        #[arg(long)]
+        bpf_obj: Option<std::path::PathBuf>,
     },
     /// 列出已记录的调用（14 号实现）
     List,
@@ -96,7 +109,12 @@ fn base() -> std::path::PathBuf {
 }
 
 /// 透明捕获主循环（10 号：SpikeBackend 研发后端 + 观测管道 + JSONL 落盘）。
-async fn run_capture(filter: CaptureFilter, cfg: llm_inspector_trace_store::StoreConfig) -> Result<()> {
+/// Linux（85 号 P1）：LinuxBackend——eBPF+TUN+用户态 TCP 重组，同一观测管线。
+async fn run_capture(
+    filter: CaptureFilter,
+    bpf_obj: Option<std::path::PathBuf>,
+    cfg: llm_inspector_trace_store::StoreConfig,
+) -> Result<()> {
     // 初始化 tracing（RUST_LOG 控制 level）
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -117,47 +135,76 @@ async fn run_capture(filter: CaptureFilter, cfg: llm_inspector_trace_store::Stor
         .map(|h| std::path::PathBuf::from(h).join(".llm-inspector"))
         .unwrap_or_else(|_| ".".into());
     let jsonl = base.join("traces.jsonl");
-    let sqlite = llm_inspector_trace_store::Store::open_with(&base, cfg).context("打开 trace-store 失败")?;
+    let sqlite = llm_inspector_trace_store::remote::StoreEndpoint::Local(
+        llm_inspector_trace_store::Store::open_with(&base, cfg).context("打开 trace-store 失败")?,
+    );
+    let cfg_store = sqlite.clone(); // watcher 热应用 unknown/redact 策略用
     let (rx, obs) = llm_inspector_transport::observe::ObsSink::new(8 * 1024);
-    // 39 号 v4：方言引擎（每 v4 方言一个实例）
-    let registry = llm_inspector_dialect_js::Registry::load_dir(&base.join("dialects"));
-    let mut v4_dialects: Vec<llm_inspector_transport::observe::V4Dialect> = Vec::new();
-    for (meta, source) in registry.v4_sources() {
-        v4_dialects.push(
-            llm_inspector_transport::observe::V4Dialect::start(meta, &source)
-                .context("v4 引擎启动失败")?,
-        );
-    }
-    let dispatcher = (!v4_dialects.is_empty()).then(|| {
-        std::sync::Arc::new(std::sync::RwLock::new(
-            llm_inspector_transport::observe::V4Dispatcher::new(v4_dialects),
-        ))
-    });
+    // 107 号：协议分流只认 routes.json，与 macOS 宿主同一套装装（transport::routing）。
+    // 方言引擎按表按需启动；routes.json 与 dialects/ 目录每 2 秒盯一轮
+    let routes = llm_inspector_transport::routing::load(&base).context("读 routes.json 失败")?;
+    let shared_routes = llm_inspector_transport::routing::shared_routes(routes.clone());
+    let dispatcher = llm_inspector_transport::routing::empty_dispatcher();
+    let sources = llm_inspector_dialect_js::scan_dialects_dir(&base.join("dialects"));
+    llm_inspector_transport::routing::apply(
+        &base,
+        routes,
+        &shared_routes,
+        &dispatcher,
+        &[],
+        &sources,
+    );
+    llm_inspector_transport::routing::spawn_watcher(
+        base.clone(),
+        Arc::clone(&shared_routes),
+        Arc::clone(&dispatcher),
+    );
     llm_inspector_transport::observe::spawn_observer_with_store(
         rx,
         Some(&jsonl),
         sqlite,
-        dispatcher,
+        Some(dispatcher),
+        shared_routes,
+        None, // 71 号流观测快照槽：仅扩展进程启用（CLI 路径无 UI 消费方）
     )
     .context("启动观测消费线程失败")?;
+
+    // 123 号：TLS 免解密绕过（静态规则 + 握手拒签自动熔断）与热重载
+    let mitm_bypass = llm_inspector_transport::mitm_bypass::load(&base)
+        .context("加载 mitm-bypass.json 失败")?;
+    llm_inspector_transport::mitm_bypass::spawn_watcher(base.clone(), Arc::clone(&mitm_bypass));
 
     // 52 号：CLI 代理路径无观测闸（None = 全观测）
     #[allow(clippy::redundant_field_names)]
     let ctx = Arc::new(llm_inspector_transport::entry::PipelineCtx {
         authority,
-        factory: llm_inspector_transport::forward::UpstreamFactory::new()?,
         obs,
-        ws_connector: None,
         obs_gate: None,
+        upstream_roots: None,
+        mitm_bypass,
     });
 
-    println!("llm-inspector capture（OS 级透明捕获 · SpikeBackend 研发后端）");
+    println!("llm-inspector capture（OS 级透明捕获）");
     println!("  观测输出  : {} + traces.sqlite", jsonl.display());
     println!("  提示      : Ctrl-C 停止；已运行进程的存量连接不被接管（如实）");
 
-    let backend = llm_inspector_capture_spike::SpikeBackend::new(
-        llm_inspector_capture_spike::SpikeBackend::default_socket(),
-    );
+    #[cfg(target_os = "linux")]
+    let backend = {
+        let mut b = llm_inspector_capture_linux::LinuxBackend::new()
+            .with_data_dir(base.clone())
+            .with_store(cfg_store);
+        if let Some(p) = bpf_obj {
+            b = b.with_bpf_obj(p);
+        }
+        b
+    };
+    #[cfg(not(target_os = "linux"))]
+    let backend = {
+        let _ = bpf_obj; // 非 Linux 平台无此参数
+        llm_inspector_capture_spike::SpikeBackend::new(
+            llm_inspector_capture_spike::SpikeBackend::default_socket(),
+        )
+    };
     let mut session = backend.start(filter).await?;
     loop {
         let Some(conn) = session.next_connection().await else {
@@ -171,8 +218,7 @@ async fn run_capture(filter: CaptureFilter, cfg: llm_inspector_trace_store::Stor
     Ok(())
 }
 
-/// B2 形态：数据面（管道）跑在扩展进程内，CLI 只负责拉起激活 + 陪着等。
-/// 记录由扩展直接写 ~/.llm-inspector（与 spike 共用同一目录/CLI 查询）。
+/// 开发用 B2 入口：拉起唯一 Tauri 主应用，观测和 API 均在主应用中运行。
 #[allow(clippy::too_many_arguments)]
 fn run_capture_b2(
     filter: CaptureFilter,
@@ -186,19 +232,34 @@ fn run_capture_b2(
         // 安全红线同 spike（run_capture 的 bail 分支已挡住 Any，这里防御性兜底）
         CaptureFilter::Any => anyhow::bail!("B2 后端同样要求显式 --process/--pid"),
     };
-    let app = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../macos-app/build/LLM-Inspector.app/Contents/MacOS/LLM-Inspector");
+    let bundle = std::env::var_os("LIS_APP_BUNDLE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../macos-app/build/LLM-Inspector.app")
+        });
+    let plist = std::process::Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :CFBundleExecutable"])
+        .arg(bundle.join("Contents/Info.plist"))
+        .output()
+        .context("读取主应用入口失败")?;
+    anyhow::ensure!(
+        plist.status.success(),
+        "无法读取 {} 的入口，请先构建主应用",
+        bundle.display()
+    );
+    let name = std::str::from_utf8(&plist.stdout)?.trim();
+    let app = bundle.join("Contents/MacOS").join(name);
     if !app.exists() {
         anyhow::bail!(
             "未找到 {}——先运行：bash macos-app/build.sh（正式签名见 humanhandfoo/03）",
             app.display()
         );
     }
-    println!("llm-inspector capture --b2（自有系统扩展 · 数据面在扩展进程内）");
+    println!("llm-inspector capture --b2（瘦系统扩展 + Tauri 观测主应用）");
     println!("  激活过程可能需要在 系统设置→隐私与安全性 点允许；Ctrl-C 停止");
     let mut cmd = std::process::Command::new(&app);
-    cmd.args(&args)
-        .arg("--unknown").arg(unknown);
+    cmd.args(&args).arg("--unknown").arg(unknown);
     if let Some(rh) = record_host {
         cmd.arg("--record-host").arg(rh);
     }
@@ -223,14 +284,24 @@ fn run_capture_b2(
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Serve { port } => serve_cmd::run(port).await,
+        Command::Serve { port, data_dir } => {
+            serve_cmd::run(&data_dir.unwrap_or_else(base), port).await
+        }
         Command::Ca { action } => match action {
             CaAction::Init => ca_cmd::init(&store()),
             CaAction::Trust => ca_cmd::trust(&store()),
             CaAction::Untrust => ca_cmd::untrust(&store()),
             CaAction::Show => ca_cmd::show(&store()),
         },
-        Command::Capture { process, pid, b2, unknown, record_host, redact } => {
+        Command::Capture {
+            process,
+            pid,
+            b2,
+            bpf_obj,
+            unknown,
+            record_host,
+            redact,
+        } => {
             // 安全红线（2026-12-05 事故）：无过滤 = 拦截全机流量，出问题波及整机。
             // 必须显式指定进程；恢复脚本见 scripts/lis-off.sh。
             let filter = match (process, pid) {
@@ -256,7 +327,17 @@ async fn main() -> Result<()> {
             if b2 {
                 return run_capture_b2(filter, &unknown, record_host.as_deref(), redact);
             }
-            run_capture(filter, cfg).await
+            run_capture(filter, bpf_obj, cfg).await
+        }
+        Command::Runtime { data_dir } => {
+            let dir = data_dir.unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .map(|h| h.join(".llm-inspector"))
+                    .unwrap_or_default()
+            });
+            std::fs::create_dir_all(&dir)?;
+            return llm_inspector_runtime::run(&dir).await;
         }
         Command::List => {
             let q = llm_inspector_trace_store::Query::open(&base().join("traces.sqlite"))?;

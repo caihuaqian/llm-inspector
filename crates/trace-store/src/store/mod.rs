@@ -8,11 +8,12 @@
 
 pub mod chain;
 mod migrate;
+mod mount;
 mod query;
 mod samples;
 
-pub use query::{CallDetail, CallFilter, CallRow, ModelSummary, ProviderSummary, Query, StatsRow};
 pub(crate) use migrate::migrate_unknown_sample_keys;
+pub use query::{CallDetail, CallFilter, CallRow, ModelSummary, ProviderSummary, Query, StatsRow};
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
@@ -20,101 +21,13 @@ use std::thread::JoinHandle;
 
 use anyhow::Result;
 use rusqlite::Connection;
-use rusqlite::OptionalExtension;
-use sha2::{Digest, Sha256};
 
 use crate::schema::init_db;
 
-/// 写入侧事件（Observer → Store 的接口）。
-#[derive(Debug, Clone)]
-pub enum StoreEvent {
-    /// v4 两段写·第一段（方言 emit call_start）：request 确切即落 Pending 行
-    CallStart {
-        flow: u64,
-        chain_id: String,
-        mount_candidates: Vec<String>,
-        /// v6：全量 contentId 列表（Writer 找到挂载点后截断再存 delta 列）
-        content_ids: Vec<String>,
-        chain_m1: String,
-                /// v6：request_head_json 序列化
-        head_json: String,
-        /// 两段写配对唯一键（rt:<boot>:f<flow>:r<req>）
-        runtime_key: String,
-        source: String,
-        provider: String,
-        model: String,
-        ts_start: u64,
-        pid: Option<u32>,
-        process_name: Option<String>,
-        destination: String,
-    },
-    /// v4 两段写·第二段（方言 emit call_end）：UPDATE 补齐 → Complete
-    CallEnd {
-        session_key: String,
-        call_id: String,
-        response: String,
-        ts_end: u64,
-        stop_reason: String,
-        parser_errors: u32,
-        input_tokens: u64,
-        output_tokens: u64,
-    },
-    /// v4：会话终结——悬空 Pending 行标 interrupted 结案（39 号 §5.3 兜底）
-    SessionEnd {
-        session_key: String,
-        ts_end: u64,
-    },
-    /// 一次完整的 LLM 调用（经典路径：一次 INSERT 终审；FlowTracker finish 后发出）
-    LlmCall {
-        flow: u64,
-        source: String,
-        /// 54 号：两段写匹配键（经典路径 "{flow}:{req}"；无 Pending 行时回退 INSERT）
-        call_id: String,
-        ts_ms: u64,
-        pid: Option<u32>,
-        process_name: Option<String>,
-        destination: String,
-        provider: String,
-        model: String,
-        input_tokens: u64,
-        output_tokens: u64,
-        cache_read: u64,
-        cache_write: u64,
-        cache_read_in_input: bool,
-        stop_reason: String,
-        parser_errors: u32,
-        duration_ms: u64,
-        /// 序列化的请求 JSON（原样落盘——20 号裁定）
-        request_json: Option<String>,
-        /// 序列化的响应快照 JSON
-        response_json: Option<String>,
-    },
-    /// Unknown 流量样本（A11 采样 / full 开发态共用；写入器按策略分流）
-    /// 48 号：运行时更新采样策略（未知流量三档 / 脱敏 / host 收窄）。
-    /// 写线程在事件边界应用——同一请求的样本一次性写入，不存在半份样本。
-    SetSamplesCfg(Box<SamplesCfg>),
-    UnknownSample {
-        flow: u64,
-        pid: Option<u32>,
-        process_name: Option<String>,
-        ts_ms: u64,
-        host: String,
-        path: String,
-        url: String,
-        method: String,
-        content_type: Option<String>,
-        req_headers: Vec<(String, String)>,
-        req_body: Vec<u8>,
-        req_decoded: Option<Vec<u8>>,
-        resp_status: Option<u16>,
-        resp_headers: Vec<(String, String)>,
-        resp_body: Vec<u8>,
-        resp_decoded: Option<Vec<u8>>,
-    },
-}
-
+mod events;
+pub use events::StoreEvent;
 /// Unknown 流量存储策略（33 号：一个机制两档预设 + 关闭位）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownPolicy {
     /// A11 观测降噪：5 对/类/月进 unknown_samples 表
     Sample,
@@ -140,7 +53,7 @@ pub struct Store {
     handle: Option<JoinHandle<()>>,
     pub db_path: PathBuf,
     pub blobs_dir: PathBuf,
-    cfg_unknown_policy: UnknownPolicy,
+    cfg_unknown_policy: std::sync::Arc<std::sync::Mutex<UnknownPolicy>>,
 }
 
 /// 46 号：观察者结账移 spawn_blocking 需要跨 move 持有 Store。
@@ -152,7 +65,7 @@ impl Clone for Store {
             handle: None,
             db_path: self.db_path.clone(),
             blobs_dir: self.blobs_dir.clone(),
-            cfg_unknown_policy: self.cfg_unknown_policy,
+            cfg_unknown_policy: std::sync::Arc::clone(&self.cfg_unknown_policy),
         }
     }
 }
@@ -171,6 +84,7 @@ impl Store {
 
         let conn = init_db(&db_path)?;
         migrate_unknown_sample_keys(&conn, &blobs_dir);
+        let histories = chain::Histories::load(&conn)?;
         // 54 号：崩溃遗留的悬空 Pending（扩展进程死于请求中间）→ 诚实结案
         {
             let now_ms = std::time::SystemTime::now()
@@ -194,7 +108,7 @@ impl Store {
         let blobs = blobs_dir.clone();
         let samples_dir = base.join("samples");
         let samples_cfg = SamplesCfg {
-            policy: cfg.unknown_policy.clone().unwrap_or(UnknownPolicy::Sample),
+            policy: cfg.unknown_policy.unwrap_or(UnknownPolicy::Sample),
             redact: cfg.redact,
             record_host: cfg.record_host.clone(),
         };
@@ -206,7 +120,7 @@ impl Store {
                     blobs,
                     samples_dir,
                     samples_cfg,
-                    call_rows: Default::default(),
+                    histories,
                 };
                 writer.run(rx);
             })?;
@@ -216,12 +130,20 @@ impl Store {
             handle: Some(handle),
             db_path,
             blobs_dir,
-            cfg_unknown_policy: cfg.unknown_policy.clone().unwrap_or(UnknownPolicy::Sample),
+            cfg_unknown_policy: std::sync::Arc::new(std::sync::Mutex::new(
+                cfg.unknown_policy.unwrap_or(UnknownPolicy::Sample),
+            )),
         })
     }
 
     /// 发射事件到写线程（非阻塞；写线程持续排空）。
     pub fn send(&self, ev: StoreEvent) {
+        if let StoreEvent::SetSamplesCfg(cfg) = &ev {
+            *self
+                .cfg_unknown_policy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = cfg.policy;
+        }
         if let Some(tx) = &self.tx {
             let _ = tx.send(ev);
         }
@@ -229,7 +151,10 @@ impl Store {
 
     /// 当前 Unknown 策略（full 模式判定用：全留档调试增强）。
     pub fn unknown_policy(&self) -> UnknownPolicy {
-        self.cfg_unknown_policy
+        *self
+            .cfg_unknown_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// 48 号：运行时热更新采样策略（经写线程事件边界应用）。
@@ -260,12 +185,12 @@ struct Writer {
     blobs: PathBuf,
     samples_dir: PathBuf,
     samples_cfg: SamplesCfg,
-    /// v4 两段写映射：(session_key, call_id) → calls.rowid（重启丢失由兜底路径处理）
-    call_rows: std::collections::HashMap<(String, String), i64>,
+    /// 库里有哪几段历史（119 号）：写线程自己维护，启动时从库重建
+    histories: chain::Histories,
 }
 
 /// 采样策略（33 号；48 号起可运行时更新）
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct SamplesCfg {
     pub policy: UnknownPolicy,
     pub redact: bool,
@@ -322,7 +247,13 @@ fn b64(data: &[u8]) -> String {
 /// 文件名安全化
 fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -382,19 +313,18 @@ impl Writer {
                 self.samples_cfg = *cfg;
                 Ok(())
             }
-            StoreEvent::SessionEnd { session_key, ts_end } => {
-                // conv 回收：该会话的悬空 Pending 行如实结案（stopReason=interrupted）
-                tracing::info!(session = %session_key, "v4 SessionEnd：悬空 Pending 标 interrupted");
-                self.conn.execute(
-                    "UPDATE calls SET stop_reason='interrupted', completeness='Complete',
-                        duration_ms=?1 - ts_ms
-                     WHERE prev_id=?2 AND completeness='Pending'",
-                    rusqlite::params![ts_end as i64, session_key],
-                )?;
-                self.conn.execute(
-                    "UPDATE sessions SET ended_ms=?1, status='closed' WHERE session_key=?2",
-                    rusqlite::params![ts_end as i64, session_key],
-                )?;
+            StoreEvent::SessionEnd {
+                runtime_keys,
+                ts_end,
+            } => {
+                for key in &runtime_keys {
+                    self.conn.execute(
+                        "UPDATE calls SET stop_reason='interrupted', completeness='Complete',
+                            duration_ms=?1 - ts_ms
+                         WHERE runtime_key=?2 AND completeness='Pending'",
+                        rusqlite::params![ts_end as i64, key],
+                    )?;
+                }
                 Ok(())
             }
             StoreEvent::CallStart {
@@ -403,7 +333,7 @@ impl Writer {
                 mount_candidates,
                 content_ids,
                 chain_m1,
-                                head_json,
+                head_json,
                 runtime_key,
                 source,
                 provider,
@@ -412,45 +342,67 @@ impl Writer {
                 pid,
                 process_name,
                 destination,
-            } => {
-                // v6：挂载点查 + INSERT Pending 行
-                let mount_hit = crate::store::chain::find_mount(&self.conn, &mount_candidates);
-
-                // 截断：找到挂载点后，只保留新增项（去掉已被链覆盖的前缀）
-                let delta = crate::store::chain::truncate_delta(
-                    &content_ids, &mount_candidates, &mount_hit,
-                );
-                self.conn.execute(
-                    "INSERT INTO calls (ts_ms, runtime_key, chain_id, prev_id, delta, chain_m1,                                         pid, process_name, destination, provider, model,
-                                        source, request_head_json, completeness)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'Pending')
-                     ON CONFLICT(runtime_key) DO NOTHING",
-                    rusqlite::params![ts_start as i64, runtime_key, chain_id, mount_hit,
-                                      delta, chain_m1,
-                                      pid, process_name, destination, provider, model,
-                                      source, head_json],
-                )?;
-                Ok(())
-            }
+                parent_response_ref,
+                session_ref,
+                is_stateful_turn,
+            } => mount::insert_call_start(
+                &mut self.conn,
+                &self.blobs,
+                &mut self.histories,
+                mount::CallStartRow {
+                    flow,
+                    chain_id,
+                    mount_candidates,
+                    content_ids,
+                    chain_m1,
+                    head_json,
+                    runtime_key,
+                    source,
+                    provider,
+                    model,
+                    ts_start,
+                    pid,
+                    process_name,
+                    destination,
+                    parent_response_ref,
+                    session_ref,
+                    is_stateful_turn,
+                },
+            ),
             StoreEvent::CallEnd {
-                session_key,
                 call_id,
                 response,
+                response_ref,
+                session_ref,
                 ts_end,
                 stop_reason,
                 parser_errors,
                 input_tokens,
                 output_tokens,
             } => {
-                // 39 号两段写·第二段：UPDATE 补齐 → Complete（duration 从行内 ts_ms 倒算）
-                self.conn.execute(
-                    "UPDATE calls SET response_blob_ref=?1, duration_ms=?2 - ts_ms, stop_reason=?3,
-                        parser_errors=?4, input_tokens=?5, output_tokens=?6,
+                let blob_ref = (!response.is_empty()).then(|| self.write_blob(response.as_bytes()));
+                let updated = self.conn.execute(
+                    "UPDATE calls SET response_blob_ref=COALESCE(?1, response_blob_ref),
+                        duration_ms=?2 - ts_ms, stop_reason=?3, parser_errors=?4,
+                        input_tokens=?5, output_tokens=?6, response_ref=COALESCE(?7, response_ref),
+                        session_ref=COALESCE(NULLIF(session_ref, ''), NULLIF(?8, '')),
                         completeness='Complete'
-                     WHERE runtime_key=?7 AND completeness='Pending'",
-                    rusqlite::params![response, ts_end as i64, stop_reason, parser_errors,
-                                      input_tokens as i64, output_tokens as i64, call_id],
+                     WHERE runtime_key=?9 AND completeness='Pending'",
+                    rusqlite::params![
+                        blob_ref,
+                        ts_end as i64,
+                        stop_reason,
+                        parser_errors,
+                        input_tokens as i64,
+                        output_tokens as i64,
+                        response_ref,
+                        session_ref,
+                        call_id
+                    ],
                 )?;
+                if updated == 0 {
+                    tracing::warn!(runtime_key = %call_id, "CallEnd 未命中任何 Pending 行");
+                }
                 Ok(())
             }
             StoreEvent::LlmCall {
@@ -471,20 +423,23 @@ impl Writer {
                 stop_reason,
                 parser_errors,
                 duration_ms,
-                request_json,
+                request_json: _,
                 response_json,
-                ..
+                parent_response_ref,
+                response_ref,
+                session_ref,
             } => {
                 // 54 号两段写·第二段：优先 UPDATE 本调用的 Pending 行
                 //（request blob 已在第一段持久——不重写；两段路径 request_json=None）
-                let response_ref = response_json
+                let resp_blob_ref = response_json
                     .as_deref()
                     .map(|j| self.write_blob(j.as_bytes()));
                 let updated = self.conn.execute(
                     "UPDATE calls SET flow_id=?1, source=?2, pid=?3, process_name=?4, destination=?5,
                         provider=?6, model=?7, input_tokens=?8, output_tokens=?9, cache_read=?10,
                         cache_write=?11, cache_read_in_input=?12, stop_reason=?13, parser_errors=?14,
-                        duration_ms=?15, response_blob_ref=?16, completeness='Complete'
+                        duration_ms=?15, response_blob_ref=?16, completeness='Complete',
+                        response_ref=COALESCE(?18, response_ref), session_ref=COALESCE(?19, session_ref)
                      WHERE runtime_key=?17 AND completeness='Pending'",
                     rusqlite::params![
                         flow,
@@ -502,27 +457,32 @@ impl Writer {
                         stop_reason,
                         parser_errors,
                         duration_ms as i64,
-                        response_ref.clone().unwrap_or_default(),
+                        resp_blob_ref.clone().unwrap_or_default(),
                         call_id,
+                        response_ref,
+                        session_ref,
                     ],
                 )?;
                 if updated > 0 {
                     return Ok(());
                 }
-                // 回退：无 Pending 行（ResponseStart 未到/旧路径/异常）→ 一次性 INSERT
-                let request_ref = request_json
+                // 回退：无 Pending 行（ResponseStart 未到/旧路径/异常）→ 一次性 INSERT。
+                // OR IGNORE：chain_id 是内容寻址——同内容请求重试/跨 boot 重放时
+                // 该链节点已存在（首见已记录），静默去重而非 StoreFailed 丢数据
+                let prev_id = parent_response_ref
                     .as_deref()
-                    .map(|j| self.write_blob(j.as_bytes()));
+                    .and_then(|r| mount::parent_chain_by_response_ref(&self.conn, r));
                 self.conn.execute(
-                    "INSERT INTO calls (ts_ms, runtime_key, chain_id, flow_id, pid, process_name, destination,
+                    "INSERT OR IGNORE INTO calls (ts_ms, runtime_key, chain_id, prev_id, flow_id, pid, process_name, destination,
                         provider, model, input_tokens, output_tokens, cache_read, cache_write,
                         cache_read_in_input, stop_reason, parser_errors, duration_ms, source,
-                        response_blob_ref, completeness)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 'Complete')",
+                        response_blob_ref, response_ref, session_ref, completeness)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 'Complete')",
                     rusqlite::params![
                         ts_ms as i64,
                         call_id,
-                        format!("ar:fallback:{}", call_id),
+                        format!("ar:fallback:{call_id}"),
+                        prev_id,
                         flow,
                         pid,
                         process_name,
@@ -538,7 +498,50 @@ impl Writer {
                         parser_errors,
                         duration_ms as i64,
                         source,
-                        response_ref.unwrap_or_default(),
+                        resp_blob_ref.unwrap_or_default(),
+                        response_ref,
+                        session_ref,
+                    ],
+                )?;
+                Ok(())
+            }
+            StoreEvent::GenericCall {
+                flow,
+                ts_ms,
+                pid,
+                process_name,
+                host,
+                path,
+                method,
+                model,
+                req_body,
+                req_decoded,
+                resp_body,
+                resp_decoded,
+            } => {
+                // 69 号：薄行 + 双向原始体（解码后优先——那是给人看的）
+                let req_payload = req_decoded.as_deref().unwrap_or(&req_body);
+                let resp_payload = resp_decoded.as_deref().unwrap_or(&resp_body);
+                let req_ref = self.write_blob(req_payload);
+                let resp_ref = self.write_blob(resp_payload);
+                self.conn.execute(
+                    "INSERT INTO generic_calls (ts_ms, flow, host, path, method, pid,
+                                                 process_name, model, req_blob_ref, resp_blob_ref,
+                                                 req_bytes, resp_bytes)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    rusqlite::params![
+                        ts_ms as i64,
+                        flow as i64,
+                        host,
+                        path,
+                        method,
+                        pid,
+                        process_name,
+                        model,
+                        req_ref,
+                        resp_ref,
+                        req_body.len() as i64,
+                        resp_body.len() as i64,
                     ],
                 )?;
                 Ok(())
@@ -585,21 +588,30 @@ impl Writer {
                         Ok(())
                     }
                     UnknownPolicy::Full => self.write_full_sample(
-                        flow, &pid, &process_name, ts_ms, &host, &url, &method,
-                        &content_type, &req_headers, &req_body, req_decoded.as_ref(),
-                        resp_status, &resp_headers, &resp_body, resp_decoded.as_ref(),
+                        flow,
+                        &pid,
+                        &process_name,
+                        ts_ms,
+                        &host,
+                        &url,
+                        &method,
+                        &content_type,
+                        &req_headers,
+                        &req_body,
+                        req_decoded.as_ref(),
+                        resp_status,
+                        &resp_headers,
+                        &resp_body,
+                        resp_decoded.as_ref(),
                     ),
                 }
             }
         }
     }
-
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    
 
     #[test]
     fn unknown_sampling_quota() {
@@ -637,7 +649,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 5, "每类滚动保留 5 条");
-        assert_eq!((min_ts, max_ts), (3, 7), "留下的是最新的（3..7），最老的 0/1/2 被逐出");
+        assert_eq!(
+            (min_ts, max_ts),
+            (3, 7),
+            "留下的是最新的（3..7），最老的 0/1/2 被逐出"
+        );
     }
 
     #[test]
@@ -690,9 +706,6 @@ mod tests {
     }
 }
 
-
 // two_phase_tests: v6 重写待做（60 号管线接通后）
 
-
 // session_end_tests: v6 重写待做（60 号管线接通后）
-

@@ -5,8 +5,24 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+pub mod mitm_bypass;
+pub mod routes;
 pub mod rules;
-pub use rules::{compile_rules, rules_claim, FilterRule, FilterSpec, RuleMode};
+pub use mitm_bypass::{
+    AutoTrippedSnapshot, BypassRule, BypassRuleSpec, CompiledBypassRule, MitmBypassApplied,
+    MitmBypassClear, MitmBypassConfig, compile_bypass_rules, ensure_mitm_bypass, load_mitm_bypass,
+    matches_bypass, mitm_bypass_applied_path, mitm_bypass_clear_path, mitm_bypass_path,
+    normalize_host,
+};
+pub use routes::{
+    AppliedDialect, ReloadTokens, RouteMatch, RouteRule, RouteTarget, RoutesApplied, RoutesConfig,
+    StandardProtocol, ensure_routes, load_routes, routes_applied_path, routes_path,
+    routes_reload_path, seed_dialect_routes,
+};
+pub use rules::{
+    CompiledRule, FilterRule, FilterSpec, ProcInput, RuleMode, compile_rules, rules_claim,
+    rules_claim_proc,
+};
 
 /// 运行配置（JSON 落盘形态）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -19,10 +35,13 @@ pub struct RuntimeConfig {
     pub unknown: String,
     pub redact: bool,
     pub record_host: String,
-    #[serde(default)]
+    /// 107 号起只是兼容字段：已安装的 macOS SystemExtension 还按旧 schema 读这份文件，
+    /// 所以留着可读可写；宿主不再读它——方言与路由的启停开关是 `routes.json` 里的 `enabled`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginPref>,
 }
 
+/// 107 号：兼容保留。路由表（`routes` 模块）接管了它的全部职责
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PluginPref {
     pub id: String,
@@ -32,7 +51,8 @@ pub struct PluginPref {
     pub reload_token: u64,
 }
 
-/// applied.json 的插件条目（前端 #settings 展示 + 状态核对）。
+/// applied.json 的插件条目。107 号起恒为空列表（字段留着兼容旧前端）；
+/// 方言的装载状态在 `routes.applied.json` 里，见 `routes::AppliedDialect`。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AppliedPlugin {
     pub id: String,
@@ -89,15 +109,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = RuntimeConfig {
             version: 2,
-            filters: vec![FilterSpec::Str("codex".into()), FilterSpec::Str("!slack".into())],
+            filters: vec![
+                FilterSpec::Str("codex".into()),
+                FilterSpec::Str("!slack".into()),
+            ],
             unknown: "full".into(),
             redact: false,
             record_host: String::new(),
-            plugins: vec![PluginPref { id: "web-gemini".into(), enabled: true, reload_token: 3 }],
+            plugins: vec![PluginPref {
+                id: "web-gemini".into(),
+                enabled: true,
+                reload_token: 3,
+            }],
         };
         let p = config_path(dir.path());
         atomic_write(&p, &serde_json::to_string(&cfg).unwrap()).unwrap();
-        let back: RuntimeConfig = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let back: RuntimeConfig =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(back.filters, cfg.filters);
         assert_eq!(back.plugins[0].reload_token, 3);
         assert_eq!(load(&p).unwrap().unwrap().unknown, "full");

@@ -1,33 +1,40 @@
-import { Alert, Drawer, Empty, Spin, Tabs } from 'antd'
+import { Alert, Drawer, Empty, Spin, Tabs, Tag } from 'antd'
 import { ClockCircleOutlined, CodeOutlined, GlobalOutlined } from '@ant-design/icons'
-import type { CallDetail } from './types'
+import type { CallContent, CallDetail } from './types'
 import { JsonView } from './JsonView'
 import { CallContentView } from './CallContentView'
 import { ProviderBadge } from './CallTable'
-import { durationLabel, fmtTokens, processLabel, providerInfo, timeLabel } from './display'
+import { durationLabel, fmtTokens, processLabel, providerInfo, timeLabel, transportInfo } from './display'
 
-export function CallDetailDrawer({ open, detail, loading, error, request, response, onClose }: {
+export function CallDetailDrawer({ open, detail, loading, error, content, response, onOpenCall, onClose }: {
   open: boolean; detail: CallDetail | null; loading: boolean; error: string;
-  request: string; response: string; onClose: () => void
+  content: CallContent | null; response: string
+  onOpenCall: (id: number) => void; onClose: () => void
 }) {
-  // 47 号：默认「内容」页签——先读内容、再看 JSON；用法量沿用抽屉上方现有口径
+  // 47 号：默认「内容」页签；「请求」= request_head_json（v6 LisHead 小参数）
   const contentTab = detail
-    ? { key: 'content', label: '内容', children: <CallContentView detail={detail} request={request} response={response} /> }
+    ? { key: 'content', label: '内容', children: <CallContentView detail={detail} content={content} onOpenCall={onOpenCall} /> }
     : null
-  const body = (text: string, name: string) => text
-    ? <JsonView key={`${detail?.id}-${name}`} text={text} name={name} />
-    : <Empty description={`未保存${name === 'Request' ? '请求' : '响应'}体`} image={Empty.PRESENTED_IMAGE_SIMPLE} />
+  const jsonTab = (key: string, label: string, text: string, emptyNote: string) => text
+    ? { key, label, children: <JsonView key={`${detail?.id}-${key}`} text={text} name={label} /> }
+    : { key, label, children: <Empty description={emptyNote} image={Empty.PRESENTED_IMAGE_SIMPLE} /> }
 
   return <Drawer className="call-drawer" title={<span className="drawer-heading">调用详情<span>#{detail?.id ?? '…'}</span></span>}
     size="min(820px, 94vw)" open={open} onClose={onClose}>
     {error ? <Alert type="error" title={error} showIcon /> : loading || !detail ? <div className="center" aria-label="正在读取调用详情"><Spin /></div> : <>
-      <div className="detail-heading"><ProviderBadge provider={detail.provider} /><span className="secondary">{providerInfo(detail.provider).protocol}</span></div>
+      <div className="detail-heading"><ProviderBadge provider={detail.provider} />{(() => {
+        // 100 号：WS / SSE / HTTP——同一个接口两种传输入口时一眼分得开
+        const transport = transportInfo(detail)
+        return transport && <Tag color={transport.color} style={{ marginInlineStart: 8 }}>传输 {transport.label}</Tag>
+      })()}<span className="secondary">{providerInfo(detail.provider).protocol}</span></div>
       <h2 className="detail-model">{detail.model || '未识别模型'}</h2>
       <div className="detail-meta">
         <span><CodeOutlined />{processLabel(detail.process_name)}{detail.pid ? ` · ${detail.pid}` : ''}</span>
         <span><ClockCircleOutlined />{timeLabel(detail.ts_ms)} · {durationLabel(detail.duration_ms)}</span>
         {detail.destination && <span className="detail-destination"><GlobalOutlined />{detail.destination}</span>}
         <span className="mono" title="定位键：sqlite calls.id（对 Claude 报这条即可）">id={detail.id}{detail.flow_id ? ` · flow=${detail.flow_id}` : ''}</span>
+        {detail.session_ref && <span className="mono" title="会话标识：这条记录属于哪个对话（同一会话的各轮据此串成链）">session={detail.session_ref}</span>}
+        {detail.response_ref && <span className="mono" title="响应标识：下一轮带上它就接在这条记录后面">resp={detail.response_ref}</span>}
       </div>
       <div className="detail-stats">
         {[
@@ -39,8 +46,8 @@ export function CallDetailDrawer({ open, detail, loading, error, request, respon
       {detail.content_preview && <section className="preview"><h3>响应预览</h3><div className="preview-text">{detail.content_preview}</div></section>}
       <Tabs className="detail-tabs" items={[
         ...(contentTab ? [contentTab] : []),
-        { key: 'req', label: '请求 · Request', children: body(request, 'Request') },
-        { key: 'resp', label: '响应 · Response', children: body(response, 'Response') },
+        jsonTab('head', '请求', detail.request_head_json ?? '', '未保存请求头（LisHead）'),
+        jsonTab('resp', '响应', response, '未保存响应体'),
       ]} />
     </>}
   </Drawer>

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use llm_inspector_tls_mitm::upstream::{Egress, connector_with};
+use llm_inspector_tls_mitm::{CaMaterial, CaStore, DynamicCertAuthority, complete_tls, peek_hello};
 use llm_inspector_transport::forward::ProxyLeg;
-use llm_inspector_tls_mitm::{CaMaterial, CaStore, DynamicCertAuthority, accept_tls};
+use llm_inspector_transport::upstream_conn::{UpstreamSpec, connect_upstream};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
 };
@@ -135,23 +135,35 @@ async fn roundtrip(client_cfg: Arc<ClientConfig>, material: CaMaterial) -> Resul
     let (_obs_rx, obs) = llm_inspector_transport::observe::ObsSink::new(64);
     let mut upstream_roots = RootCertStore::empty();
     upstream_roots.add(pki.ca.clone()).unwrap();
-    let factory = llm_inspector_transport::forward::UpstreamFactory::with_direct_connector(
-        connector_with(upstream_roots, Egress::Direct),
-    );
     let (client_io, server_io) = tokio::io::duplex(8192);
 
-    // 服务侧：accept_tls → serve_observed（authority 指向上游）
+    // 服务侧：81 号 1:1 流水线（peek → 上游先行 → 延迟 ServerHello → serve）
     let server_task = tokio::spawn(async move {
-        let intercepted = accept_tls(&authority, server_io, Some("localhost")).await?;
+        let hello = peek_hello(server_io).await?;
+        let (upstream, chosen) = connect_upstream(UpstreamSpec {
+            scheme: "https".into(),
+            host: "localhost".into(),
+            port: upstream_addr.port(),
+            leg: ProxyLeg::Direct,
+            pin: None,
+            alpn_offers: hello.alpn_offers.clone(),
+            roots: Some(upstream_roots),
+            pre: None,
+        })
+        .await?;
+        let offer = chosen.map(|c| vec![c.into_bytes()]).unwrap_or_default();
+        let intercepted = complete_tls(&authority, hello, Some("localhost"), &offer).await?;
         llm_inspector_transport::forward::serve_observed(
             intercepted.stream,
             "https",
             format!("localhost:{}", upstream_addr.port()),
             ProxyLeg::Direct,
+            upstream,
             llm_inspector_trace_model::FlowId(1),
             obs,
-            &factory,
-            None, None, None)
+            None,
+            None,
+        )
         .await
     });
 

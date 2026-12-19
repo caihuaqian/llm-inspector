@@ -114,6 +114,11 @@ pub struct CapturedConnection {
     pub source: SocketAddr,
     pub destination: Destination,
     pub stream: CapturedStream,
+    /// 81 号 TCP 延迟 open：入口在应用 open 之前已建好的上游 TCP
+    /// （对 `Destination` 直连；代理腿=到本机代理的 TCP）。
+    /// 观测管道用它做 1:1 上游连接的底层——绝不再发第二次 connect。
+    /// None = 入口无预建（CLI/测试/直连回退路径，管道自连）。
+    pub preconnected: Option<tokio::net::TcpStream>,
 }
 
 /// 捕获过滤（进程维度初筛；请求级识别在解密后由 llm-protocol 负责，见 A11 两级过滤）。

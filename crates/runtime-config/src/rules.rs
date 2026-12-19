@@ -16,8 +16,14 @@ use regex::Regex;
 pub enum RuleMode {
     /// 可执行文件 basename 完全相等（"程序名唯一匹配"——短名如 at 的安全表达）
     Name,
-    /// 完整可执行路径正则匹配（search 语义；字面量 = 原子串行为）
+    /// 完整可执行路径正则匹配（search 语义；字面量 = 原子串行为）。
+    /// **只读 exe 源**（89 号：绝不混入 cmdline——配 `claude` 时
+    /// `vim claude.md` 的 cmdline 含词也不得被劫持）
     Path,
+    /// 完整启动命令行正则（89 号 Linux 双模式之二：`/proc/<pid>/cmdline`
+    /// 的 `\0` 分隔 argv 以单空格连接，即 `ps -ef` 最后一列）。
+    /// 解释器脚本（python/node/uv…）的推荐形态
+    Cmdline,
     /// PID 精确
     Pid,
 }
@@ -41,6 +47,8 @@ pub enum FilterSpec {
 }
 
 /// 编译后的规则（regex 只编译一次，每流匹配微秒级）。
+/// Clone 供跨线程共享（Linux consumer 归属时快照当前规则集）。
+#[derive(Clone)]
 pub struct CompiledRule {
     pub mode: RuleMode,
     pub value: String,
@@ -93,20 +101,50 @@ fn compile_one(r: &FilterRule) -> Result<CompiledRule, String> {
                     .map_err(|e| format!("路径正则非法（{}）: {:?}", e, r.value))?,
             );
         }
+        RuleMode::Cmdline => {
+            c.re = Some(
+                Regex::new(&r.value)
+                    .map_err(|e| format!("命令行正则非法（{}）: {:?}", e, r.value))?,
+            );
+        }
     }
     Ok(c)
 }
 
-/// 判定一条流是否接管（InterceptConf 语义的 Rust 定本）。
+/// 进程时刻的匹配输入（89 号：**一个模式只匹配一个明确数据源**）。
+/// - `exe`：`/proc/<pid>/exe` 解引用路径（macOS = audit_token 可执行路径）
+/// - `cmdline`：argv 以单空格连接（内核线程/不可得 = `None`，不参与匹配）
+#[derive(Debug, Clone, Copy)]
+pub struct ProcInput<'a> {
+    pub pid: u32,
+    pub exe: Option<&'a str>,
+    pub cmdline: Option<&'a str>,
+}
+
+/// 判定一条流是否接管（macOS NE 每流调用；`rules_claim_proc` 的 exe 单源退化形态）。
 /// path：可执行文件完整路径；pid：发起进程号。
 pub fn rules_claim(rules: &[CompiledRule], pid: u32, path: &str) -> bool {
+    rules_claim_proc(
+        rules,
+        ProcInput {
+            pid,
+            exe: Some(path),
+            cmdline: None,
+        },
+    )
+}
+
+/// 判定一个进程是否选中（Linux /proc 扫描与归属复用）。
+/// 与 `rules_claim` 共用同一份按序求值循环（53 号语义：空 = 全拒（红线）；
+/// 首条定基调；include `||=`，exclude `&&= !hit`）——杜绝两平台语义分叉。
+pub fn rules_claim_proc(rules: &[CompiledRule], input: ProcInput<'_>) -> bool {
     if rules.is_empty() {
         return false; // 空规则 = 全拒（红线）
     }
     // 首条规则定基调：排除打头 = 默认纳
     let mut intercept = rules[0].exclude;
     for r in rules {
-        let hit = rule_matches(r, pid, path);
+        let hit = rule_matches(r, &input);
         if r.exclude {
             intercept = intercept && !hit;
         } else {
@@ -116,13 +154,22 @@ pub fn rules_claim(rules: &[CompiledRule], pid: u32, path: &str) -> bool {
     intercept
 }
 
-fn rule_matches(r: &CompiledRule, pid: u32, path: &str) -> bool {
+fn rule_matches(r: &CompiledRule, input: &ProcInput<'_>) -> bool {
     match r.mode {
-        RuleMode::Name => basename(path)
+        RuleMode::Name => input
+            .exe
+            .and_then(basename)
             .map(|b| r.literal.as_deref() == Some(b))
             .unwrap_or(false),
-        RuleMode::Pid => r.pid == Some(pid),
-        RuleMode::Path => r.re.as_ref().map(|re| re.is_match(path)).unwrap_or(false),
+        RuleMode::Pid => r.pid == Some(input.pid),
+        RuleMode::Path => input
+            .exe
+            .map(|p| r.re.as_ref().map(|re| re.is_match(p)).unwrap_or(false))
+            .unwrap_or(false),
+        RuleMode::Cmdline => input
+            .cmdline
+            .map(|c| r.re.as_ref().map(|re| re.is_match(c)).unwrap_or(false))
+            .unwrap_or(false),
     }
 }
 
@@ -138,7 +185,11 @@ mod tests {
     const WECHAT: &str = "/Applications/WeChat.app/Contents/MacOS/WeChat";
 
     fn rule(mode: RuleMode, value: &str) -> FilterSpec {
-        FilterSpec::Rule(FilterRule { mode, value: value.into(), exclude: false })
+        FilterSpec::Rule(FilterRule {
+            mode,
+            value: value.into(),
+            exclude: false,
+        })
     }
 
     /// 空规则全拒（红线）。
@@ -152,7 +203,11 @@ mod tests {
     fn name_exact_match() {
         let rs = compile_rules(&[rule(RuleMode::Name, "at")]).unwrap();
         assert!(rules_claim(&rs, 1, AT));
-        assert!(!rules_claim(&rs, 1, "/Applications/ATFS.app/Contents/Resources/atfsd"));
+        assert!(!rules_claim(
+            &rs,
+            1,
+            "/Applications/ATFS.app/Contents/Resources/atfsd"
+        ));
         assert!(!rules_claim(&rs, 1, WECHAT));
         assert!(!rules_claim(&rs, 1, "/Users/caihq/atworkspace/x/node"));
     }
@@ -165,7 +220,10 @@ mod tests {
         assert!(!rules_claim(&rs, 1, WECHAT));
         // 元字符按字面量处理（点号被转义，不当"任意字符"通配）
         let dot = compile_rules(&[FilterSpec::Str("at.erve".into())]).unwrap();
-        assert!(!rules_claim(&dot, 1, AT), "at.erve 字面量子串不命中（点号被转义）");
+        assert!(
+            !rules_claim(&dot, 1, AT),
+            "at.erve 字面量子串不命中（点号被转义）"
+        );
     }
 
     /// path 正则：前缀锚定 + 字符类。
@@ -175,33 +233,49 @@ mod tests {
         assert!(rules_claim(&rs, 1, AT));
         assert!(!rules_claim(&rs, 1, WECHAT));
         let alt = compile_rules(&[rule(RuleMode::Path, "(Edge|Chrome)$")]).unwrap();
-        assert!(rules_claim(&alt, 1, "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"));
+        assert!(rules_claim(
+            &alt,
+            1,
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+        ));
         assert!(!rules_claim(&alt, 1, AT));
     }
 
     /// pid 精确 + 排除语义（首规则定基调 / exclude AND 出）。
     #[test]
     fn pid_and_exclude() {
-        let rs = compile_rules(&[
-            FilterSpec::Rule(FilterRule { mode: RuleMode::Pid, value: "42".into(), exclude: false }),
-        ])
+        let rs = compile_rules(&[FilterSpec::Rule(FilterRule {
+            mode: RuleMode::Pid,
+            value: "42".into(),
+            exclude: false,
+        })])
         .unwrap();
         assert!(rules_claim(&rs, 42, AT));
         assert!(!rules_claim(&rs, 43, AT));
 
         // 排除打头 = 默认纳，再排除 slack
         // 注意：name 模式大小写敏感（basename "Slack" ≠ "slack"——文档化语义）
-        let rs = compile_rules(&[
-            FilterSpec::Rule(FilterRule { mode: RuleMode::Name, value: "Slack".into(), exclude: true }),
-        ])
+        let rs = compile_rules(&[FilterSpec::Rule(FilterRule {
+            mode: RuleMode::Name,
+            value: "Slack".into(),
+            exclude: true,
+        })])
         .unwrap();
         assert!(rules_claim(&rs, 1, AT), "默认纳：非 Slack 都要");
-        assert!(!rules_claim(&rs, 1, "/Applications/Slack.app/Contents/MacOS/Slack"));
+        assert!(!rules_claim(
+            &rs,
+            1,
+            "/Applications/Slack.app/Contents/MacOS/Slack"
+        ));
 
         // include + exclude 组合：要 codex 但不要某 pid
         let rs = compile_rules(&[
             rule(RuleMode::Name, "codex"),
-            FilterSpec::Rule(FilterRule { mode: RuleMode::Pid, value: "999".into(), exclude: true }),
+            FilterSpec::Rule(FilterRule {
+                mode: RuleMode::Pid,
+                value: "999".into(),
+                exclude: true,
+            }),
         ])
         .unwrap();
         assert!(rules_claim(&rs, 100, "/usr/local/bin/codex"));
@@ -228,5 +302,101 @@ mod tests {
         assert!(rules_claim(&rs, 1, "/Users/caihq/.local/bin/agy"));
         let out = serde_json::to_string(&v).unwrap();
         assert!(out.contains("\"agy\"") && out.contains("\"mode\":\"name\""));
+    }
+
+    // ――― 89 号：Cmdline 独立模式与单源纪律 ―――
+
+    fn claim_proc(rs: &[CompiledRule], pid: u32, exe: Option<&str>, cmdline: Option<&str>) -> bool {
+        rules_claim_proc(rs, ProcInput { pid, exe, cmdline })
+    }
+
+    /// Cmdline 只读 cmdline 源（解释器脚本场景：exe 是 python，命中靠 argv）。
+    #[test]
+    fn cmdline_mode_matches_joined_argv() {
+        let rs = compile_rules(&[rule(RuleMode::Cmdline, r"agent/run\.py")]).unwrap();
+        assert!(claim_proc(
+            &rs,
+            1,
+            None,
+            Some("python /opt/agent/run.py --port 8000")
+        ));
+        assert!(claim_proc(
+            &rs,
+            1,
+            Some("/usr/bin/python3.12"),
+            Some("python /opt/agent/run.py")
+        ));
+        assert!(
+            !claim_proc(&rs, 1, Some("/opt/agent/run.py"), None),
+            "cmdline 缺失不命中"
+        );
+        // 尾锚在「尾随空格已剥」的连接串上成立
+        let uv = compile_rules(&[rule(RuleMode::Cmdline, r"app:main$")]).unwrap();
+        assert!(claim_proc(&uv, 1, None, Some("uvicorn app:main")));
+    }
+
+    /// Path 只读 exe 源——89 号否决双源混装的决定性用例：
+    /// 配 `claude` 后 `vim claude.md` / `grep claude a.log` 不得被劫持。
+    #[test]
+    fn path_mode_never_reads_cmdline() {
+        let rs = compile_rules(&[rule(RuleMode::Path, "claude")]).unwrap();
+        assert!(claim_proc(
+            &rs,
+            1,
+            Some("/root/.nvm/versions/node/v22/bin/claude"),
+            Some("claude")
+        ));
+        assert!(!claim_proc(
+            &rs,
+            1,
+            Some("/usr/bin/vim"),
+            Some("vim claude.md")
+        ));
+        assert!(!claim_proc(
+            &rs,
+            1,
+            Some("/usr/bin/grep"),
+            Some("grep claude a.log")
+        ));
+        assert!(!claim_proc(&rs, 1, None, Some("claude")), "exe 缺失不命中");
+    }
+
+    /// 空 cmdline（内核线程）不被 `.*` 误中（None 不参与匹配）。
+    #[test]
+    fn missing_cmdline_immune_to_wildcard() {
+        let rs = compile_rules(&[rule(RuleMode::Cmdline, ".*")]).unwrap();
+        assert!(!claim_proc(&rs, 1, Some("/usr/bin/python"), None));
+        let any_path = compile_rules(&[rule(RuleMode::Path, ".*")]).unwrap();
+        assert!(!claim_proc(&any_path, 1, None, Some("python app.py")));
+    }
+
+    /// 流时刻 = 进程时刻的单源退化（防两入口再分叉的锁死测试）。
+    #[test]
+    fn claim_equals_proc_single_source() {
+        let rs = compile_rules(&[
+            rule(RuleMode::Name, "codex"),
+            FilterSpec::Rule(FilterRule {
+                mode: RuleMode::Pid,
+                value: "999".into(),
+                exclude: true,
+            }),
+        ])
+        .unwrap();
+        for (pid, path) in [
+            (1u32, "/usr/local/bin/codex"),
+            (999, "/usr/local/bin/codex"),
+            (2, "/usr/bin/other"),
+        ] {
+            assert_eq!(
+                rules_claim(&rs, pid, path),
+                claim_proc(&rs, pid, Some(path), None)
+            );
+        }
+    }
+
+    /// cmdline 正则编译校验与错误信息。
+    #[test]
+    fn bad_cmdline_regex_rejected() {
+        assert!(compile_rules(&[rule(RuleMode::Cmdline, "([unclosed")]).is_err());
     }
 }

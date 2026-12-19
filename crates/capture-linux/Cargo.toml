@@ -1,0 +1,25 @@
+[package]
+name = "llm-inspector-capture-linux"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+llm-inspector-capture-core.workspace = true
+llm-inspector-tcp-reassembly.workspace = true
+llm-inspector-runtime-config.workspace = true
+llm-inspector-trace-store.workspace = true
+
+# aya 不在 macOS 上编译（依赖 Linux libc 符号）；tun/规则类型仅 Linux 有意义
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = "0.14"
+tun = { version = "0.8", features = ["async"] }
+capture-linux-ebpf-common = { path = "../capture-linux-ebpf-common" }
+
+[dev-dependencies]
+tempfile.workspace = true

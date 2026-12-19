@@ -1,0 +1,21 @@
+[package]
+name = "llm-inspector-api"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+include_dir.workspace = true
+tokio-stream.workspace = true
+serde_json.workspace = true
+llm-inspector-trace-store.workspace = true
+llm-inspector-runtime-config.workspace = true
+llm-inspector-llm-protocol.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

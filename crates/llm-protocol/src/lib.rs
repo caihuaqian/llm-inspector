@@ -12,20 +12,32 @@
 //! 计入 parser_errors，绝不 panic（A05：Raw 已在管道侧保存）。
 
 pub mod anthropic;
+pub mod arbitrate;
+pub mod canonical;
+pub mod chain;
 pub mod detect;
 pub mod gemini;
 pub mod openai;
-pub mod canonical;
+pub mod refs;
+pub mod response_map;
+pub mod responses_norm;
 pub mod sse;
 
 pub use anthropic::{AnthropicAccumulator, AnthropicResponse};
-pub use detect::{Provider, detect_by_body, detect_provider};
-pub use gemini::{GeminiAccumulator, GeminiResponse};
-pub use openai::{ChatCompletionsAccumulator, OpenAiResponse, ResponsesAccumulator};
-pub use canonical::{
-    chain_values, hash_participates, make_content_id, map_request,
-    LisCall, LisHead, LisMessage, MappedRequest,
-    TYPE_ARRAY, TYPE_RAW, TYPE_RESPONSE, TYPE_SYSTEM, TYPE_THINKING, TYPE_TOOL_CALL,
-    TYPE_TOOL_RESULT, TYPE_TOOLS, TYPE_USER,
+pub use arbitrate::{
+    Hints, Outcome, arbitrate_llm_provider, arbitrate_llm_value, peek_response_protocol,
 };
+pub use canonical::{
+    LisCall, LisHead, LisMessage, MappedRequest, TYPE_ARRAY, TYPE_RAW, TYPE_RESPONSE, TYPE_SYSTEM,
+    TYPE_THINKING, TYPE_TOOL_CALL, TYPE_TOOL_RESULT, TYPE_TOOLS, TYPE_USER, hash_participates,
+    make_content_id, map_request, map_request_value_with_transport, map_request_with_transport,
+};
+pub use chain::{chain_values, chain_values_with_seed, decode_chain_digest};
+pub use detect::{Provider, unknown_sample_key};
+pub use gemini::{GeminiAccumulator, GeminiResponse};
+pub use openai::{
+    ChatCompletionsAccumulator, OpenAiResponse, ResponsesAccumulator, is_responses_terminal_event,
+};
+pub use refs::{RequestRefs, extract_request_refs, extract_response_ref};
+pub use responses_norm::{map_responses_output_ids, normalize_responses_item};
 pub use sse::{SseEvent, SseParser};

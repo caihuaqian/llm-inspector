@@ -7,7 +7,8 @@
 //! - 记录队列按字节有界、可配置（默认 64MB），满时**等待**（背压），不丢 chunk（A02）
 //! - 解析失败/存储失败不阻塞转发（A05/A04：写线程持续排空）
 //! - H1/H2 双侧由 hyper 处理（四组合已实测，research/03）
-//! - SSE 只透字节，framing 在 llm-protocol；WS frame 用 tokio-tungstenite 旁路解析
+//! - SSE 只透字节，framing 在 llm-protocol；WS 升级后只搬字节（109 号），
+//!   旁路的只读切分器把完整消息记成 `WsFrame`（permessage-deflate 记明文）
 //!
 //! ## 产品边界（2026-12-04 裁定）
 //!
@@ -17,5 +18,9 @@
 
 pub mod entry;
 pub mod forward;
+pub mod mitm_bypass;
 pub mod observe;
+pub mod routing;
+mod socks5;
+pub mod upstream_conn;
 pub mod ws;

@@ -4,9 +4,16 @@
 use serde_json::Value;
 use std::sync::Arc;
 
-use serde_json::json;
 use crate::observe::events::{JsonlEvent, JsonlRecord};
 use llm_inspector_trace_model::Usage;
+use serde_json::json;
+
+use llm_inspector_runtime_config::RouteTarget;
+
+use super::decode::{
+    DECODED_LIMIT, Decoded, Encoding, StreamDecoder, decode, decoded_copy, starts_json_object,
+};
+use super::keys::{content_text, conversation_key, conversation_key_of};
 
 /// 54 号：第一段缓存（请求解码只做一次，finish 复用结论不重解码）。
 #[derive(Clone)]
@@ -19,9 +26,14 @@ pub(crate) struct Phase1Cache {
 }
 
 pub(crate) struct FlowTracker {
+    /// 107 号：查 routes.json 命中的目标（None = 没命中任何规则）
+    pub(crate) route: Option<RouteTarget>,
+    /// 请求头里带了 anthropic-version / anthropic-beta：形状贫血的 messages 给 Anthropic 投一票
+    pub(crate) anthropic_headers: bool,
+    /// 协议。请求开始时未知；响应开始时按"路由 × 请求体形状"定（见 route_dispatch）
     pub(crate) provider: llm_inspector_llm_protocol::Provider,
     pub(crate) request_body: crate::observe::spool::SpoolBody,
-    /// 层 3 body 指纹待查（路径 Unknown 时置 true，body 到手后持续重试）
+    /// 还没做协议裁决（响应开始时做一次）
     pub(crate) pending_body_check: bool,
     /// 请求体的 content-encoding（"zstd"/"gzip"/"br"/identity）
     pub(crate) request_encoding_kind: Encoding,
@@ -52,9 +64,10 @@ pub(crate) struct FlowTracker {
     /// 60 号：blobs 目录（canonical 映射的 blob 落盘路径——来自 Store，
     /// 不猜 HOME：系统扩展以 root 跑，HOME 是 /var/root）
     pub(crate) blobs_dir: Option<String>,
-    /// v3 流式方言会话（通道类：chunk 到即喂，突发边界即结账）
-    /// 通道响应增量 gunzip（传输层 content-encoding，JS 不可见）
-    pub(crate) dialect_gz: Option<flate2::write::MultiGzDecoder<Vec<u8>>>,
+    /// 方言响应流的增量解码器（112 号：压缩在观测底座解开，JS 只看明文）
+    pub(crate) dialect_dec: Option<StreamDecoder>,
+    /// 请求或响应解码失败：结账时计入解析错误（原始字节仍留在样本里）
+    pub(crate) decode_failed: bool,
     /// 突发累积（无 stopReason 时的 FlowEnd 兜底）
     /// 最后一次收到数据的事件（35 号：idle-flush checkpoint 用）
     pub(crate) last_activity_ms: u64,
@@ -77,6 +90,20 @@ pub(crate) struct CallStartEmit {
 
 pub(crate) enum Finished {
     Llm(Box<(JsonlRecord<'static>, Option<String>, Option<String>)>),
+    /// 69 号：LlmGeneric——"不认识的 LLM 请求"。薄行进 generic_calls 表
+    /// （不进 calls、不参与用量统计）+ 双向原始体（内容寻址 blob）
+    Generic {
+        host: String,
+        path: String,
+        method: String,
+        ts_ms: u64,
+        /// best-effort 从 body 顶层提取（如 "Qwen"）
+        model: String,
+        req_body: Vec<u8>,
+        req_decoded: Option<Vec<u8>>,
+        resp_body: Vec<u8>,
+        resp_decoded: Option<Vec<u8>>,
+    },
     Unknown {
         host: String,
         path: String,
@@ -95,131 +122,25 @@ pub(crate) enum Finished {
     },
 }
 
-/// 观测侧的实体解码（R06：压缩原文已在管道侧完整保留，此处解出语义层）。
-#[derive(Default)]
-pub(crate) struct ContentEncoding {
-    pub(crate) kind: Encoding,
-    /// 解压累计（契约 4：解压后 32MB 上限）
-    decompressed: u64,
-    pending: Vec<u8>,
-}
-
-
-/// 一次性解压（照抄 claude-tap `_decode_request_body_for_trace` 的模式）。
-/// Identity 直通；gzip/zstd/br 全量解压一次；失败返回原始字节（可追溯）。
-fn decompress_once(data: &[u8], kind: Encoding) -> Vec<u8> {
-    match kind {
-        Encoding::Identity => data.to_vec(),
-        Encoding::Gzip => {
-            let mut d = flate2::read::MultiGzDecoder::new(std::io::Cursor::new(data));
-            let mut out = Vec::new();
-            std::io::Read::read_to_end(&mut d, &mut out).unwrap_or_default();
-            out
-        }
-        Encoding::Zstd => {
-            match zstd::stream::read::Decoder::new(std::io::Cursor::new(data)) {
-                Ok(mut d) => {
-                    let mut out = Vec::new();
-                    std::io::Read::read_to_end(&mut d, &mut out).unwrap_or_default();
-                    out
-                }
-                Err(_) => data.to_vec(),
-            }
-        }
-        Encoding::Br => {
-            let mut d = brotli::Decompressor::new(std::io::Cursor::new(data), 4096);
-            let mut out = Vec::new();
-            std::io::Read::read_to_end(&mut d, &mut out).unwrap_or_default();
-            out
-        }
-    }
-}
-
-#[derive(Default, PartialEq, Clone, Copy)]
-pub(crate) enum Encoding {
-    #[default]
-    Identity,
-    Gzip,
-    Zstd,
-    Br,
-}
-
-impl ContentEncoding {
-    pub(crate) fn set_from_headers(headers: &[(String, String)]) -> Self {
-        let v = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-            .map(|(_, v)| v.to_ascii_lowercase())
-            .unwrap_or_default();
-        let kind = if v.contains("zstd") {
-            Encoding::Zstd
-        } else if v.contains("br") {
-            Encoding::Br
-        } else if v.contains("gzip") {
-            Encoding::Gzip
-        } else {
-            Encoding::Identity
-        };
-        ContentEncoding {
-            kind,
-            ..Default::default()
-        }
-    }
-
-    /// 喂入压缩字节，返回**迄今为止的完整解压结果**（调用方用替换而非追加）。
-    ///
-    /// 多 chunk 语义：压缩数据在 `pending` 中持续累积，每次从全量重解。
-    /// 部分 zstd 流解码会失败（返回空），待后续 chunk 补全后一次性成功。
-    /// Identity 模式直接追加到 output 并返回全量。
-    fn push(&mut self, compressed: &[u8]) -> Vec<u8> {
-        match self.kind {
-            Encoding::Identity => {
-                self.decompressed += compressed.len() as u64;
-                self.pending.extend_from_slice(compressed);
-                self.pending.clone()
-            }
-            _ => {
-                self.pending.extend_from_slice(compressed);
-                // 从累积的 pending 全量重解（clone 不消费——partial 流会失败，
-                // 等后续 chunk 到齐后一次性解出）
-                let cursor = std::io::Cursor::new(self.pending.clone());
-                let mut out = Vec::new();
-                let result = match self.kind {
-                    Encoding::Gzip => {
-                        let mut d = flate2::read::MultiGzDecoder::new(cursor);
-                        std::io::Read::read_to_end(&mut d, &mut out).ok()
-                    }
-                    Encoding::Zstd => match zstd::stream::read::Decoder::new(cursor) {
-                        Ok(mut d) => std::io::Read::read_to_end(&mut d, &mut out).ok(),
-                        Err(_) => None,
-                    },
-                    Encoding::Br => {
-                        let mut d = brotli::Decompressor::new(cursor, 4096);
-                        std::io::Read::read_to_end(&mut d, &mut out).ok()
-                    }
-                    Encoding::Identity => unreachable!(),
-                };
-                match result {
-                    Some(_) => {
-                        self.decompressed = out.len() as u64;
-                        out
-                    }
-                    None => {
-                        // 部分 zstd/gzip 流的正常状态——返回空，等下一个 chunk
-                        Vec::new()
-                    }
-                }
-            }
-        }
-    }
-}
-
 pub(crate) enum AccKind {
     Anthropic(llm_inspector_llm_protocol::AnthropicAccumulator),
     Responses(llm_inspector_llm_protocol::ResponsesAccumulator),
     Chat(llm_inspector_llm_protocol::ChatCompletionsAccumulator),
     Gemini(llm_inspector_llm_protocol::GeminiAccumulator),
     None,
+}
+
+/// provider → 累积器路由（FlowTracker::new 与 body 形状分中共用，69 号提取）。
+/// LlmGeneric/Unknown 无解析器（前者 finish 落 generic_calls，后者走采样）。
+pub(crate) fn acc_for(provider: llm_inspector_llm_protocol::Provider) -> AccKind {
+    use llm_inspector_llm_protocol as p;
+    match provider {
+        p::Provider::AnthropicMessages => AccKind::Anthropic(p::AnthropicAccumulator::new()),
+        p::Provider::OpenAiResponses => AccKind::Responses(p::ResponsesAccumulator::new()),
+        p::Provider::OpenAiChatCompletions => AccKind::Chat(p::ChatCompletionsAccumulator::new()),
+        p::Provider::Gemini => AccKind::Gemini(p::GeminiAccumulator::new()),
+        p::Provider::LlmGeneric | p::Provider::Unknown => AccKind::None,
+    }
 }
 
 impl FlowTracker {
@@ -232,29 +153,25 @@ impl FlowTracker {
         start_ms: u64,
     ) -> Self {
         use llm_inspector_llm_protocol as p;
-        let provider = p::detect_provider(host, path);
-        let acc = match provider {
-            p::Provider::AnthropicMessages => AccKind::Anthropic(p::AnthropicAccumulator::new()),
-            p::Provider::OpenAiResponses => AccKind::Responses(p::ResponsesAccumulator::new()),
-            p::Provider::OpenAiChatCompletions => {
-                AccKind::Chat(p::ChatCompletionsAccumulator::new())
-            }
-            p::Provider::LlmGeneric => AccKind::Gemini(p::GeminiAccumulator::new()),
-            p::Provider::Unknown => AccKind::None,
+        let header = |name: &str| {
+            req_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
         };
-        let pending_body_check = matches!(provider, llm_inspector_llm_protocol::Provider::Unknown);
-        let req_enc = ContentEncoding::set_from_headers(req_headers);
-        let content_type = req_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.clone());
+        let anthropic_headers =
+            header("anthropic-version").is_some() || header("anthropic-beta").is_some();
+        let content_type = header("content-type");
+        // 107 号：协议不看 URL。查表与按请求体裁决都在之后（RequestStart / ResponseStart）
         FlowTracker {
-            provider,
-            pending_body_check,
+            route: None,
+            anthropic_headers,
+            provider: p::Provider::Unknown,
+            pending_body_check: true,
             request_body: crate::observe::spool::SpoolBody::new(),
-            request_encoding_kind: req_enc.kind,
+            request_encoding_kind: Encoding::from_headers(req_headers),
             sse: p::SseParser::new(),
-            acc,
+            acc: AccKind::None,
             response_started: false,
             response_encoding_kind: Encoding::Identity,
             response_raw: crate::observe::spool::SpoolBody::new(),
@@ -270,7 +187,8 @@ impl FlowTracker {
             v4: None,
             phase1: None,
             blobs_dir: None,
-            dialect_gz: None,
+            dialect_dec: None,
+            decode_failed: false,
             last_activity_ms: start_ms,
             snapshot_bytes: 0,
         }
@@ -298,10 +216,9 @@ impl FlowTracker {
         };
         let req_raw = self.request_body.read_all();
         let resp_raw = self.response_raw.read_all();
-        let req_decoded = decompress_once(&req_raw, self.request_encoding_kind);
-        let req_decoded = (req_decoded != req_raw).then_some(cap(req_decoded));
-        let resp_decoded = decompress_once(&resp_raw, self.response_encoding_kind);
-        let resp_decoded = (resp_decoded != resp_raw).then_some(cap(resp_decoded));
+        // 进行中的流：解出多少留多少，解码出错不在这里记账（原始字节另存）
+        let req_decoded = decoded_copy(&req_raw, self.request_encoding_kind).map(cap);
+        let resp_decoded = decoded_copy(&resp_raw, self.response_encoding_kind).map(cap);
         let path_only = self.path.split('?').next().unwrap_or("").to_string();
         Finished::Unknown {
             host: self.host.clone(),
@@ -320,43 +237,108 @@ impl FlowTracker {
         }
     }
 
-    /// 54 号两段写·第一段：ResponseStart 时刻调用（HTTP 语义保证请求体已齐）。
-    /// 解码+解析请求一次，产出 Pending 行发射数据；缓存小字段供 finish 复用。
-    /// 幂等（已发过 → None）；非 LLM provider 不发（不写 calls 表）。
-    pub(crate) fn phase1_call_start(&mut self, flow: u64, req_n: u64) -> Option<CallStartEmit> {
-        use llm_inspector_llm_protocol as p;
-        if self.phase1.is_some() || matches!(self.provider, p::Provider::Unknown) {
+    /// 112 号 Step C：解码出错只记一次——结账时计入解析错误，原始字节仍在样本里
+    fn note_decode_failure(&mut self, d: &Decoded) {
+        if let Some(e) = d.error {
+            if !self.decode_failed {
+                tracing::warn!(error = ?e, "观测侧解码失败：内容按解出多少算多少，原始字节已保留");
+            }
+            self.decode_failed = true;
+        }
+    }
+
+    /// 请求体解码 + 解析，只做这一次（107 号：裁决和映射共用同一棵树）。
+    /// 不压缩的请求体先看第一个字节：不是 JSON 对象就不读回来。
+    pub(crate) fn request_value(&mut self) -> Option<serde_json::Value> {
+        if self.request_encoding_kind == Encoding::Identity
+            && !starts_json_object(self.request_body.head())
+        {
             return None;
         }
-        let decoded = decompress_once(&self.request_body.read_all(), self.request_encoding_kind);
-        let value = serde_json::from_slice::<serde_json::Value>(&decoded).ok();
-        let request_json = value.as_ref().map(|v| v.to_string());
+        let raw = self.request_body.read_all();
+        if raw.len() > DECODED_LIMIT {
+            return None;
+        }
+        let decoded = decode(&raw, self.request_encoding_kind);
+        self.note_decode_failure(&decoded);
+        serde_json::from_slice(&decoded.plain).ok()
+    }
+
+    /// 第一段：解码解析 + 映射（单测与不走裁决的调用方用）。
+    pub(crate) fn phase1_call_start(&mut self, flow: u64, req: u64) -> Option<CallStartEmit> {
+        let value = self.request_value();
+        self.call_start_from(flow, req, value.as_ref())
+    }
+
+    /// 54 号两段写·第一段：ResponseStart 时刻调用（HTTP 语义保证请求体已齐）。
+    /// 请求已解析好，这里只做映射，产出 Pending 行发射数据；缓存小字段供 finish 复用。
+    /// 幂等（已发过 → None）；非四家协议不发（不写 calls 表）。
+    pub(crate) fn call_start_from(
+        &mut self,
+        flow: u64,
+        req: u64,
+        value: Option<&serde_json::Value>,
+    ) -> Option<CallStartEmit> {
+        use llm_inspector_llm_protocol as p;
+        if self.phase1.is_some()
+            || matches!(
+                self.provider,
+                p::Provider::Unknown | p::Provider::LlmGeneric
+            )
+        {
+            return None;
+        }
         let model = value
-            .as_ref()
-            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from));
-        let conv = conversation_key(request_json.as_deref());
+            .and_then(|v| v.get("model"))
+            .and_then(|m| m.as_str())
+            .map(String::from);
+        let conv = value.and_then(conversation_key_of);
         let session_key = conv.unwrap_or_else(|| format!("flow:{flow}"));
-        let call_id = format!("rt:{flow}:{req_n}");
+        // 72 号旁修（数据丢失事故）：runtime_key 必须含 boot 分量——
+        // flow 编号每 boot 归零，旧实现 "rt:{flow}:{req}" 跨 boot 撞车：
+        // 旧 boot 同键行让 phase1 的 DO NOTHING 静默跳过 → 无 Pending 行 →
+        // 第二段 UPDATE 落空 → 回退 INSERT 撞 UNIQUE → 调用数据整条丢弃
+        //（2026-12-09 15 时段 222 次 StoreFailed 即此）。
+        // boot_tag 取 observer 进程启动时刻（每 boot 唯一且 boot 内稳定）。
+        let call_id = format!("rt:{}:{}:{}", crate::observe::boot_tag(), flow, req);
 
         // 60 号 v6：canonical 映射（链值 + delta + head）+ blob 落盘
         let provider_str = format!("{:?}", self.provider);
         let blobs = llm_inspector_llm_protocol::canonical::BlobsDir(
-            self.blobs_dir.clone().map(std::path::PathBuf::from));
-        let mapped = request_json
-            .as_deref()
-            .and_then(|json| llm_inspector_llm_protocol::canonical::map_request(&provider_str, json, &blobs));
+            self.blobs_dir.clone().map(std::path::PathBuf::from),
+        );
+        let transport = llm_inspector_llm_protocol::refs::infer_transport(
+            self.response_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.as_str()),
+            value,
+        );
+        let mapped = value.and_then(|v| {
+            llm_inspector_llm_protocol::canonical::map_request_value_with_transport(
+                &provider_str,
+                v,
+                transport,
+                &blobs,
+            )
+        });
 
         self.phase1 = Some(Phase1Cache {
             call_id: call_id.clone(),
             session_key: session_key.clone(),
-            model: model.clone().or_else(|| mapped.as_ref().map(|m| m.head.model.clone()).filter(|m| !m.is_empty())),
+            model: model.clone().or_else(|| {
+                mapped
+                    .as_ref()
+                    .map(|m| m.head.model.clone())
+                    .filter(|m| !m.is_empty())
+            }),
             mapped: mapped.clone(),
         });
         Some(CallStartEmit {
             session_key,
             call_id,
             model,
-            request_json,
+            request_json: value.map(|v| v.to_string()),
             ts_start: self.start_ms,
             mapped,
         })
@@ -366,6 +348,42 @@ impl FlowTracker {
         // A11/33：识别不出的流量不写 calls 表；完整成对原料交 store 分流
         if matches!(self.provider, llm_inspector_llm_protocol::Provider::Unknown) {
             return self.snapshot_unknown(now_ms);
+        }
+        // 69 号：LlmGeneric——"不认识的 LLM 请求"。不走解析器；
+        // 薄行（host/model/体量）+ 双向原始体进 generic_calls
+        if matches!(
+            self.provider,
+            llm_inspector_llm_protocol::Provider::LlmGeneric
+        ) {
+            let req_body = self.request_body.read_all();
+            let resp_body = self.response_raw.read_all();
+            let req = decode(&req_body, self.request_encoding_kind);
+            let resp = decode(&resp_body, self.response_encoding_kind);
+            self.note_decode_failure(&req);
+            self.note_decode_failure(&resp);
+            let model = serde_json::from_slice::<serde_json::Value>(&req.plain)
+                .ok()
+                .map(|v| {
+                    v.get("model")
+                        .or_else(|| v.get("request").and_then(|r| r.get("model")))
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let path = self.path.split('?').next().unwrap_or("").to_string();
+            return Finished::Generic {
+                host: self.host.clone(),
+                path,
+                method: self.method.clone(),
+                ts_ms: self.start_ms,
+                model,
+                // decoded 仅在真解压时保留（Identity 下与原文相同——避免双存）
+                req_decoded: (req.plain != req_body).then_some(req.plain),
+                resp_decoded: (resp.plain != resp_body).then_some(resp.plain),
+                req_body,
+                resp_body,
+            };
         }
         // 54 号两段写：第一段（ResponseStart）已解码过请求 → 复用结论不再解码
         //（请求 blob 已在 Pending 行；两段路径 LlmCall.request_json=None——46 号
@@ -378,9 +396,10 @@ impl FlowTracker {
                 // 请求体（content-encoding → 明文）。解析一次复用：request_json
                 //（落盘/会话键）与 model 提取——49 号：不得读 raw 未解压体
                 let request_decoded =
-                    decompress_once(&self.request_body.read_all(), self.request_encoding_kind);
+                    decode(&self.request_body.read_all(), self.request_encoding_kind);
+                self.note_decode_failure(&request_decoded);
                 let request_value =
-                    serde_json::from_slice::<serde_json::Value>(&request_decoded).ok();
+                    serde_json::from_slice::<serde_json::Value>(&request_decoded.plain).ok();
                 let request_json = request_value.as_ref().map(|v| v.to_string());
                 let conv = conversation_key(request_json.as_deref());
                 (request_json, request_value, None, conv)
@@ -388,8 +407,19 @@ impl FlowTracker {
         };
 
         // 响应体：一次性解压 + 一次性喂给 SSE parser（不再逐 chunk 解压）
-        let response_decoded = decompress_once(&self.response_raw.read_all(), self.response_encoding_kind);
-        for ev in self.sse.feed(&response_decoded) {
+        let response_decoded = decode(&self.response_raw.read_all(), self.response_encoding_kind);
+        self.note_decode_failure(&response_decoded);
+        // 107 号：响应的头几个字节能认出别的协议 → 以响应为准（路由协议配错时的兜底，
+        // 不然整段回答喂给了错的解析器）。落库的提供方随之一并改正
+        if let Some(p) = llm_inspector_llm_protocol::peek_response_protocol(&response_decoded.plain)
+        {
+            if p != self.provider {
+                tracing::debug!(from = ?self.provider, to = ?p, "响应头与请求侧判断的协议不符：以响应为准");
+                self.provider = p.clone();
+                self.acc = acc_for(p);
+            }
+        }
+        for ev in self.sse.feed(&response_decoded.plain) {
             match &mut self.acc {
                 AccKind::Anthropic(a) => a.feed(&ev),
                 AccKind::Responses(a) => a.feed(&ev),
@@ -399,7 +429,10 @@ impl FlowTracker {
             }
         }
 
-        let (usage, errors, stop, content, response_json) = match self.acc {
+        // 换出：把 acc 拿出来跑完，self 保持完整可借用
+        //（69 号：LlmGeneric 消化失败时还要调 self.snapshot_unknown 落采样）
+        let acc = std::mem::replace(&mut self.acc, AccKind::None);
+        let (usage, errors, stop, content, response_json) = match acc {
             AccKind::Anthropic(mut a) => {
                 for ev in self.sse.finish() {
                     a.feed(&ev);
@@ -488,17 +521,9 @@ impl FlowTracker {
                 ts_ms: now_ms,
                 flow,
                 ev: JsonlEvent::LlmCall {
-                    // 43 号：响应裁决后协议升级——LlmGeneric 且由 GeminiAccumulator
-                    // 成功消化（响应 snapshot 有内容）→ 记为 Gemini（展示与统计归族）
-                    provider: if matches!(self.provider, llm_inspector_llm_protocol::Provider::LlmGeneric)
-                        && response_json.is_some()
-                    {
-                        // LlmGeneric 只配 GeminiAccumulator（detect_by_body 路由），
-                        // 解析产出 snapshot 即判 Gemini（43 号）
-                        "Gemini".to_string()
-                    } else {
-                        format!("{:?}", self.provider)
-                    },
+                    // 69 号：43 号"LlmGeneric 赌中升级 Gemini"已废——Gemini 现在是
+                    // 正门 Provider（host/路径/形状分中），LlmGeneric 不再进这条路径
+                    provider: format!("{:?}", self.provider),
                     model,
                     input_tokens: usage.input_tokens,
                     output_tokens: usage.output_tokens,
@@ -506,14 +531,18 @@ impl FlowTracker {
                     cache_write: usage.cache_creation_input_tokens,
                     cache_read_in_input: usage.cache_read_in_input,
                     stop_reason: stop_str,
-                    parser_errors: errors,
+                    parser_errors: errors + u32::from(self.decode_failed),
                     content_preview: content
                         .as_str()
                         .map(|c| c.chars().take(200).collect::<String>()),
                     duration_ms,
                     conversation_key: conv_key,
                     // 54 号：两段写匹配键（第一段发过才非空）
-                    call_id: self.phase1.as_ref().map(|p| p.call_id.clone()).unwrap_or_default(),
+                    call_id: self
+                        .phase1
+                        .as_ref()
+                        .map(|p| p.call_id.clone())
+                        .unwrap_or_default(),
                 },
             },
             request_json,
@@ -522,190 +551,15 @@ impl FlowTracker {
     }
 }
 
-/// 两个 DialectDelta 的 v0 归并（feed + finish 两段）：文本拼接、其余首见优先。
-/// 36 号定罪修复（2026-12-05）：首次归并时 a 是 Null（dialect_pending 初值）
-/// —— 旧版 `as_object_mut().unwrap()` 直接 panic，观察者 task 被 tokio 吞掉，
-/// 两轮 gemini 复现均死于此（tracker.rs:513 / 旧 observe.rs:686）。
-pub(crate) fn merge_delta(mut a: serde_json::Value, b: serde_json::Value) -> serde_json::Value {
-    if !a.is_object() {
-        a = serde_json::json!({});
-    }
-    // 文本：双方都有 → 拼接；仅 b 有 → 直接采用（旧版此处会静默丢弃 b 的文本）
-    match (
-        a.get("deltaText").and_then(|v| v.as_str()),
-        b.get("deltaText").and_then(|v| v.as_str()),
-    ) {
-        (Some(x), Some(y)) => {
-            a["deltaText"] = serde_json::Value::String(format!("{x}{y}"));
-        }
-        (None, Some(y)) => {
-            a["deltaText"] = serde_json::Value::String(y.to_string());
-        }
-        _ => {}
-    }
-    if let (Some(am), Some(obj)) = (a.as_object_mut(), b.as_object()) {
-        for (k, v) in obj {
-            if k == "deltaText" { continue; }
-            am.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-    }
-    a
-}
-
-/// 会话关联键（33+ 号）：
-/// - Responses：previous_response_id 链（有则直接用）
-/// - 其余：sha256(首条用户消息文本)[:16]——同会话各轮共享消息前缀
-pub(crate) fn conversation_key(request_json: Option<&str>) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let v: serde_json::Value = serde_json::from_str(request_json?).ok()?;
-    if let Some(prev) = v.get("previous_response_id").and_then(|p| p.as_str()) {
-        return Some(format!("resp:{prev}"));
-    }
-    let first_user_text = |msgs: &serde_json::Value| -> Option<String> {
-        let arr = msgs.as_array()?;
-        let mut first = arr.first()?.clone();
-        // Responses 形态：input[].content[] 或 role:message
-        if let Some(content) = first.get("content").and_then(|c| c.as_array()) {
-            if content.len() == 1 {
-                if let Some(inner) = content[0].get("input_text").or_else(|| content[0].get("text")) {
-                    first = serde_json::Value::String(
-                        inner.as_str().unwrap_or_default().to_string(),
-                    );
-                }
-            }
-        }
-        first.get("text")
-            .or_else(|| first.get("input_text"))
-            .or_else(|| first.get("parts"))
-            .and_then(|t| {
-                t.as_str().map(String::from).or_else(|| {
-                    // parts: [{text}]
-                    t.as_array().and_then(|a| a.first()).and_then(|p| p.get("text")).and_then(|x| x.as_str()).map(String::from)
-                })
-            })
-    };
-    let text = first_user_text(v.get("messages").or(v.get("input")).or(v.get("contents")).or(v.get("parts")).unwrap_or(&serde_json::Value::Null))?;
-    if text.trim().is_empty() {
-        return None;
-    }
-    let cap: String = text.chars().take(1024).collect();
-    Some(format!("h:{:016x}", {
-        let mut h = Sha256::new();
-        h.update(cap.as_bytes());
-        let d = h.finalize();
-        u64::from_be_bytes(d[..8].try_into().unwrap())
-    }))
-}
-
-/// 提取内容预览（Anthropic content 数组 / Responses output 数组）。
-pub(crate) fn content_text(v: &serde_json::Value) -> serde_json::Value {
-    let Some(arr) = v.as_array() else {
-        return v.clone();
-    };
-    let mut text = String::new();
-    for item in arr {
-        if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
-            text.push_str(t);
-        }
-    }
-    if text.is_empty() {
-        v.clone()
-    } else {
-        serde_json::json!(text)
-    }
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
-
-    /// 49 号回归：codex 请求体 zstd 压缩（content-encoding: zstd）——
-    /// model 必须从**解压后**的 JSON 提取（旧实现对 raw 体 from_slice 必败 → 56 行全空）
-    #[test]
-    fn zstd_request_model_extracted() {
-        let plain = br#"{"model":"gpt-6.1-sol","stream":true,"input":[{"type":"message","role":"user","content":[{"input_text":"hi"}]}]}"#;
-        let mut enc = zstd::Encoder::new(Vec::new(), 3).unwrap();
-        enc.write_all(plain).unwrap();
-        let compressed = enc.finish().unwrap();
-        assert_ne!(&compressed[..8], &plain[..8], "夹具自检:确为压缩字节");
-
-        let headers = vec![
-            ("content-type".to_string(), "application/json".to_string()),
-            ("content-encoding".to_string(), "zstd".to_string()),
-        ];
-        let mut t = FlowTracker::new(
-            "chatgpt.com",
-            "https",
-            "/backend-api/codex/responses",
-            "POST",
-            &headers,
-            1000,
-        );
-        t.request_body.extend_from_slice(&compressed);
-
-        match t.finish_and_take(2000, 7) {
-            Finished::Llm(boxed) => {
-                let (rec, req_json, _) = *boxed;
-                let crate::observe::events::JsonlEvent::LlmCall { model, .. } = &rec.ev else {
-                    panic!("应为 LlmCall 事件");
-                };
-                assert_eq!(model, "gpt-6.1-sol");
-                assert!(req_json.is_some(), "请求 JSON 应可解析（解压后）");
-            }
-            other => panic!("应为 LlmCall，得到 {:?} 变体", std::mem::discriminant(&other)),
-        }
-    }
-
-    /// 54 号两段写：ResponseStart 后 phase1 产出（model/键）；finish 复用缓存
-    ///（model 不空、request_json None——请求 blob 已在第一段持久）。
-    #[test]
-    fn phase1_then_finish_reuses_cache() {
-        let plain = br#"{"model":"GLM-5.3","input":[{"type":"message","role":"user","content":[{"input_text":"hi"}]}]}"#;
-        let mut enc = zstd::Encoder::new(Vec::new(), 3).unwrap();
-        use std::io::Write as _;
-        enc.write_all(plain).unwrap();
-        let compressed = enc.finish().unwrap();
-        let headers = vec![
-            ("content-type".to_string(), "application/json".to_string()),
-            ("content-encoding".to_string(), "zstd".to_string()),
-        ];
-        let mut t = FlowTracker::new(
-            "api.anthropic.com", "https", "/v1/messages", "POST", &headers, 1000,
-        );
-        t.request_body.extend_from_slice(&compressed);
-
-        // 第一段：ResponseStart 时刻
-        let emit = t.phase1_call_start(7, 1).expect("应产出第一段");
-        assert_eq!(emit.call_id, "rt:7:1");
-        assert_eq!(emit.model.as_deref(), Some("GLM-5.3"));
-        assert!(emit.request_json.is_some(), "请求 JSON 随第一段持久");
-        assert!(emit.session_key.len() > 0);
-        // 幂等：再次调用不再产出
-        assert!(t.phase1_call_start(7, 1).is_none());
-
-        // 第二段：finish 复用缓存（model 仍提取成功；request_json=None 不重写 blob）
-        match t.finish_and_take(9000, 7) {
-            Finished::Llm(boxed) => {
-                let (rec, req_json, _) = *boxed;
-                let crate::observe::events::JsonlEvent::LlmCall { model, call_id, .. } = &rec.ev
-                else { panic!("应为 LlmCall") };
-                assert_eq!(model, "GLM-5.3", "finish 用第一段缓存的 model");
-                assert_eq!(call_id, "rt:7:1");
-                assert!(req_json.is_none(), "两段路径不再携带请求 JSON（blob 已持久）");
-            }
-            other => panic!("应为 LlmCall"),
-        }
-    }
 
     /// 对照组：identity 请求体 model 提取照旧。
     #[test]
     fn plain_request_model_extracted() {
         let plain = br#"{"model":"qwen4-max-preview","messages":[{"role":"user","content":"hi"}]}"#;
-        let headers = vec![
-            ("content-type".to_string(), "application/json".to_string()),
-        ];
+        let headers = vec![("content-type".to_string(), "application/json".to_string())];
         let mut t = FlowTracker::new(
             "api.example.com",
             "https",
@@ -715,6 +569,10 @@ mod tests {
             1000,
         );
         t.request_body.extend_from_slice(plain);
+        // 107 号：协议不看 URL——先裁决（走 auto 路由），再结案
+        t.route = Some(llm_inspector_runtime_config::RouteTarget::Auto);
+        t.arbitrate_and_start(8, 1)
+            .expect("Chat 形状的请求应认出来");
         match t.finish_and_take(2000, 8) {
             Finished::Llm(boxed) => {
                 let (rec, _, _) = *boxed;
@@ -723,7 +581,89 @@ mod tests {
                 };
                 assert_eq!(model, "qwen4-max-preview");
             }
-            other => panic!("应为 LlmCall，得到 {:?} 变体", std::mem::discriminant(&other)),
+            other => panic!(
+                "应为 LlmCall，得到 {:?} 变体",
+                std::mem::discriminant(&other)
+            ),
+        }
+    }
+
+    /// 69 号：LlmGeneric（四家形状都不认领）→ Finished::Generic 薄行
+    ///（host/model/双向体），不再赌 Gemini、不再写 calls 空心行
+    #[test]
+    fn llm_generic_goes_generic_row() {
+        let headers = vec![("content-type".to_string(), "application/json".to_string())];
+        let mut t = FlowTracker::new(
+            "chat2.qianwen.com",
+            "https",
+            "/api/v2/chat",
+            "POST",
+            &headers,
+            1000,
+        );
+        t.request_body.extend_from_slice(
+            br#"{"model":"Qwen","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+        );
+        // 模拟 observe/mod.rs 的形状淘汰赛结果：不认领 → LlmGeneric（无累积器）
+        t.provider = llm_inspector_llm_protocol::Provider::LlmGeneric;
+        t.acc = AccKind::None;
+        t.response_raw.extend_from_slice(b"data: {\"x\":1}\n\n");
+
+        match t.finish_and_take(2000, 9) {
+            Finished::Generic {
+                host,
+                model,
+                req_body,
+                ..
+            } => {
+                assert_eq!(host, "chat2.qianwen.com");
+                assert_eq!(model, "Qwen", "model best-effort 提取");
+                assert!(
+                    req_body.windows(7).any(|w| w == b"\"model\""),
+                    "请求体完整保留"
+                );
+            }
+            other => panic!("应为 Generic，得到 {:?}", std::mem::discriminant(&other)),
+        }
+    }
+
+    /// 69 号：Gemini 是正门 Provider（host/路径/形状分中）——Llm 行直接标 Gemini
+    #[test]
+    fn gemini_provider_first_class() {
+        let headers = vec![("content-type".to_string(), "application/json".to_string())];
+        let mut t = FlowTracker::new(
+            "daily-cloudcode-pa.googleapis.com",
+            "https",
+            "/v1internal:generateContent",
+            "POST",
+            &headers,
+            1000,
+        );
+        t.request_body.extend_from_slice(
+            br#"{"model":"gemini-x","contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+        );
+        t.response_raw.extend_from_slice(
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        );
+        t.route = Some(llm_inspector_runtime_config::RouteTarget::Single(
+            llm_inspector_runtime_config::StandardProtocol::Gemini,
+        ));
+        t.arbitrate_and_start(10, 1)
+            .expect("Gemini 形状的请求应认出来");
+
+        match t.finish_and_take(2000, 10) {
+            Finished::Llm(boxed) => {
+                let (rec, ..) = *boxed;
+                let crate::observe::events::JsonlEvent::LlmCall {
+                    provider, model, ..
+                } = &rec.ev
+                else {
+                    panic!()
+                };
+                assert_eq!(provider, "Gemini", "正门 Gemini——不再靠 43 号赌桌升级");
+                assert_eq!(model, "gemini-x");
+            }
+            other => panic!("应为 LlmCall，得到 {:?}", std::mem::discriminant(&other)),
         }
     }
 }

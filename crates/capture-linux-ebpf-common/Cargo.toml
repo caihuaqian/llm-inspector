@@ -1,0 +1,7 @@
+[package]
+name = "capture-linux-ebpf-common"
+version.workspace = true
+edition.workspace = true
+
+# no_std、零依赖：eBPF 侧与用户态共享的拦截规则类型
+[dependencies]

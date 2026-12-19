@@ -27,8 +27,8 @@
 //! cᵢ = H(c_{i-1} ‖ 下一个非 th_ 项的 ID)
 //! ```
 
-use sha2::{Digest, Sha256};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 /// blob 写入目录（Observer 在映射前设置——自动落盘，存在即跳过）
 /// blob 写入目录（传参——tokio .await 会切线程，thread_local 不可靠）
@@ -47,6 +47,8 @@ pub const TYPE_RESPONSE: &str = "rs_";
 pub const TYPE_THINKING: &str = "th_";
 pub const TYPE_RAW: &str = "rw_";
 pub const TYPE_ARRAY: &str = "ar_";
+/// 生成文件（108 号）：回答附带的文件本体，JSON {name, type, content}；只出现在响应 blob 里
+pub const TYPE_FILE: &str = "gf_";
 
 /// 是否参与链哈希（th_ 跳过）
 pub fn hash_participates(type_prefix: &str) -> bool {
@@ -56,7 +58,7 @@ pub fn hash_participates(type_prefix: &str) -> bool {
 // ――― contentId 生成 ―――
 
 /// canonical JSON 序列化（键排序、无空白——确定性输出）
-fn canonical_json(v: &Value) -> String {
+pub(crate) fn canonical_json(v: &Value) -> String {
     let mut sorted = v.clone();
     sort_json_keys(&mut sorted);
     serde_json::to_string(&sorted).unwrap_or_default()
@@ -65,7 +67,10 @@ fn canonical_json(v: &Value) -> String {
 fn sort_json_keys(v: &mut Value) {
     match v {
         Value::Object(map) => {
-            let mut entries: Vec<_> = map.iter().map(|(k, val)| (k.clone(), val.clone())).collect();
+            let mut entries: Vec<_> = map
+                .iter()
+                .map(|(k, val)| (k.clone(), val.clone()))
+                .collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             map.clear();
             for (k, mut val) in entries {
@@ -97,36 +102,11 @@ pub fn make_content_id(type_prefix: &str, content: &Value, blobs: &BlobsDir) -> 
     id
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
-}
-
 // ――― 链值计算 ―――
-
-/// 链值：沿 contentId 序列累积哈希（th_ 跳过）
-/// 返回 (chain_id, 各步的 c 值用于挂载点查)
-pub fn chain_values(content_ids: &[String]) -> (String, Vec<String>) {
-    let mut c: Option<[u8; 32]> = None;
-    let mut steps = Vec::new();
-    for id in content_ids {
-        let prefix = &id[..3.min(id.len())]; // "sy_" 等 3 字符
-        if !hash_participates(prefix) {
-            continue;
-        }
-        let mut hasher = Sha256::new();
-        if let Some(prev) = &c {
-            hasher.update(prev);
-        }
-        hasher.update(id.as_bytes());
-        c = Some(hasher.finalize().into());
-        steps.push(format!("{}{}", TYPE_ARRAY, hex(&c.unwrap())));
-    }
-    let chain_id = steps.last().cloned().unwrap_or_else(|| {
-        // 空序列（如只有 th_ 项）——定义为空哈希
-        format!("{}{}", TYPE_ARRAY, hex(&Sha256::digest(b"")))
-    });
-    (chain_id, steps)
-}
+// 100 号：实现移入 `chain.rs`（含带种子的增量形态）；此处保留再导出，
+// 既有调用方与单测的 `canonical::chain_values` 路径不变。
+use crate::chain::hex;
+pub use crate::chain::{chain_values, chain_values_with_seed, decode_chain_digest};
 
 // ――― 统一结构 ―――
 
@@ -164,6 +144,11 @@ pub struct MappedRequest {
     pub mount_candidates: Vec<String>,
     /// head（request_head_json 的内容）
     pub head: LisHead,
+    /// 100 号：请求携带的"上一轮响应 ID"（如 OpenAI `previous_response_id`）——
+    /// 写库时用于按 `response_ref` 反查父行填 `prev_id`，不单独落列
+    pub parent_response_ref: Option<String>,
+    /// 100 号：外部会话标识（落 `calls.session_ref` 列）
+    pub session_ref: Option<String>,
 }
 
 /// 每请求小参数
@@ -178,20 +163,59 @@ pub struct LisHead {
 
 // ――― 四 API 映射（请求侧） ―――
 
-/// 将请求 JSON 映射为 MappedRequest
+/// 将请求 JSON 映射为 MappedRequest（兼容包装：不覆盖 transport）
 /// provider 决定走哪个映射函数；非 JSON / 未知 provider 返回 rw_ 单件
 pub fn map_request(provider: &str, body: &str, blobs: &BlobsDir) -> Option<MappedRequest> {
-    let v: Value = serde_json::from_str(body).ok()?;
+    map_request_with_transport(provider, body, None, blobs)
+}
+
+/// 同 [`map_request`]，另如实化 `head.transport`（100 号 §3.2(1)）：
+/// - `transport_override = Some("ws" | "sse" | "http")`：调用方已知传输形态
+/// - `None`：请求顶层 `"stream": true/false` → `"sse"`/`"http"`；
+///   没写 `stream` 则保持各协议原默认值
+///
+/// 同时提取协议级引用（`parent_response_ref` / `session_ref`）。
+pub fn map_request_with_transport(
+    provider: &str,
+    body: &str,
+    transport_override: Option<&str>,
+    blobs: &BlobsDir,
+) -> Option<MappedRequest> {
+    map_request_value_with_transport(
+        provider,
+        &serde_json::from_str::<Value>(body).ok()?,
+        transport_override,
+        blobs,
+    )
+}
+
+/// 同 [`map_request_with_transport`]，但请求已经解析成 `Value`：仲裁用过一次的树直接
+/// 交给映射，不再解析第二遍（107 号）。
+pub fn map_request_value_with_transport(
+    provider: &str,
+    v: &Value,
+    transport_override: Option<&str>,
+    blobs: &BlobsDir,
+) -> Option<MappedRequest> {
     if !v.is_object() {
         return None;
     }
-    match provider {
+    let mut mapped = match provider {
         "AnthropicMessages" => map_anthropic(&v, blobs),
         "OpenAiResponses" => map_responses(&v, blobs),
         "OpenAiChatCompletions" => map_chat(&v, blobs),
         "Gemini" | "LlmGeneric" => map_gemini(&v, blobs),
         _ => map_raw(&v, blobs),
+    }?;
+    if let Some(t) = transport_override {
+        mapped.head.transport = t.to_string();
+    } else if let Some(streaming) = v.get("stream").and_then(|s| s.as_bool()) {
+        mapped.head.transport = if streaming { "sse" } else { "http" }.to_string();
     }
+    let refs = crate::refs::extract_request_refs_value(provider, v);
+    mapped.parent_response_ref = refs.parent_response_ref;
+    mapped.session_ref = refs.session_ref;
+    Some(mapped)
 }
 
 /// Anthropic Messages → contents
@@ -227,7 +251,11 @@ fn map_anthropic(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
             match content {
                 Some(Value::String(text)) => {
                     // 纯文本 → ur_ (user) 或 rs_ (assistant)
-                    let prefix = if role == "assistant" { TYPE_RESPONSE } else { TYPE_USER };
+                    let prefix = if role == "assistant" {
+                        TYPE_RESPONSE
+                    } else {
+                        TYPE_USER
+                    };
                     ids.push(make_content_id(prefix, &Value::String(text.clone()), blobs));
                 }
                 Some(Value::Array(parts)) => {
@@ -237,7 +265,13 @@ fn map_anthropic(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
                             "thinking" | "redacted_thinking" => TYPE_THINKING,
                             "tool_use" => TYPE_TOOL_CALL,
                             "tool_result" => TYPE_TOOL_RESULT,
-                            _ => if role == "assistant" { TYPE_RESPONSE } else { TYPE_USER },
+                            _ => {
+                                if role == "assistant" {
+                                    TYPE_RESPONSE
+                                } else {
+                                    TYPE_USER
+                                }
+                            }
                         };
                         ids.push(make_content_id(prefix, part, blobs));
                     }
@@ -279,25 +313,21 @@ fn map_responses(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
     }
 
     // input → ur_ / tr_ / tc_ / rs_ / th_
+    // 100 号：条目过 responses_norm 归一化——与服务端 `output[]` 同一把尺子，
+    // 历史回显里带不带 `"id"`/`"status"` 等瞬态字段都算出同一个 contentId
     if let Some(input) = v.get("input") {
         match input {
             Value::String(text) => {
-                ids.push(make_content_id(TYPE_USER, &Value::String(text.clone()), blobs));
+                ids.push(make_content_id(
+                    TYPE_USER,
+                    &Value::String(text.clone()),
+                    blobs,
+                ));
             }
             Value::Array(items) => {
                 for item in items {
-                    let it = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                    let prefix = match it {
-                        "message" => {
-                            let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-                            if role == "assistant" { TYPE_RESPONSE } else { TYPE_USER }
-                        }
-                        "function_call" => TYPE_TOOL_CALL,
-                        "function_call_output" => TYPE_TOOL_RESULT,
-                        "reasoning" => TYPE_THINKING,
-                        _ => TYPE_RAW,
-                    };
-                    ids.push(make_content_id(prefix, item, blobs));
+                    let (prefix, norm) = crate::responses_norm::normalize_responses_item(item);
+                    ids.push(make_content_id(prefix, &norm, blobs));
                 }
             }
             _ => {}
@@ -310,6 +340,10 @@ fn map_responses(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
 }
 
 /// OpenAI Chat Completions → contents
+/// 68 号修正：Chat 无独立 system 字段（messages 混装）→ tools 是唯一独立
+/// 顶层内容字段，排 **contents[0]**；messages 原序跟后（穿插 sy_ 原位保留）。
+/// tools 按 function.name 排序——wire 上数组顺序每轮会变（#319/#320 实测），
+/// 排序后同工具集永远同 contentId。
 fn map_chat(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
     let mut ids = Vec::new();
     let mut head = LisHead {
@@ -320,14 +354,21 @@ fn map_chat(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
         extra: Value::Object(Default::default()),
     };
 
-    // messages 内的 system/developer → sy_（保留原位置属性）
-    // Chat Completions 的 system 在 messages 里——按顺序处理
+    // tools → tl_（contents[0]，原样——乱序是框架的事实，忠实记录；
+    // 挂载容忍靠 68 号前缀索引，不靠改写）
+    if let Some(tools) = v.get("tools") {
+        if tools.as_array().is_some_and(|a| !a.is_empty()) {
+            ids.push(make_content_id(TYPE_TOOLS, tools, blobs));
+        }
+    }
+
+    // messages → sy_（原位保留）/ ur_ / tr_ / tc_ / rs_
     if let Some(msgs) = v.get("messages").and_then(|m| m.as_array()) {
         for msg in msgs {
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
             match role {
                 "system" | "developer" => {
-                    // system/developer 消息 → sy_
+                    // system/developer 消息 → sy_（原位置——它们就是这个格式里的消息）
                     if let Some(content) = msg.get("content") {
                         ids.push(make_content_id(TYPE_SYSTEM, content, blobs));
                     }
@@ -364,13 +405,6 @@ fn map_chat(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
         }
     }
 
-    // tools → tl_
-    if let Some(tools) = v.get("tools") {
-        if tools.as_array().is_some_and(|a| !a.is_empty()) {
-            ids.push(make_content_id(TYPE_TOOLS, tools, blobs));
-        }
-    }
-
     extract_head_fields(v, &mut head, &["messages", "tools", "model"]);
 
     Some(build_mapped(ids, head))
@@ -403,7 +437,10 @@ fn map_gemini(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
     };
 
     // systemInstruction → sy_
-    if let Some(si) = inner.get("systemInstruction").or_else(|| inner.get("system_instruction")) {
+    if let Some(si) = inner
+        .get("systemInstruction")
+        .or_else(|| inner.get("system_instruction"))
+    {
         if si.is_object() || si.is_string() {
             ids.push(make_content_id(TYPE_SYSTEM, si, blobs));
         }
@@ -419,14 +456,21 @@ fn map_gemini(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
     // contents → ur_ / tr_ / tc_ / rs_ / th_
     if let Some(contents) = inner.get("contents").and_then(|c| c.as_array()) {
         for content in contents {
-            let role = content.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+            let role = content
+                .get("role")
+                .and_then(|r| r.as_str())
+                .unwrap_or("user");
             if let Some(parts) = content.get("parts").and_then(|p| p.as_array()) {
                 for part in parts {
                     let prefix = if part.get("functionCall").is_some() {
                         TYPE_TOOL_CALL
                     } else if part.get("functionResponse").is_some() {
                         TYPE_TOOL_RESULT
-                    } else if part.get("thought").and_then(|t| t.as_bool()).unwrap_or(false) {
+                    } else if part
+                        .get("thought")
+                        .and_then(|t| t.as_bool())
+                        .unwrap_or(false)
+                    {
                         TYPE_THINKING
                     } else if role == "model" {
                         TYPE_RESPONSE
@@ -440,7 +484,10 @@ fn map_gemini(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
     }
 
     // generationConfig → params
-    if let Some(gc) = inner.get("generationConfig").or_else(|| inner.get("generation_config")) {
+    if let Some(gc) = inner
+        .get("generationConfig")
+        .or_else(|| inner.get("generation_config"))
+    {
         head.params = gc.clone();
     }
 
@@ -463,6 +510,9 @@ fn map_raw(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
     Some(build_mapped(vec![id], head))
 }
 
+// ――― 响应侧映射在 response_map.rs（路径不变）―――
+pub use crate::response_map::{ResponseItem, map_response, map_response_in};
+
 // ――― 辅助 ―――
 
 /// 提取 head 字段（非映射的顶层键 → params / extra）
@@ -471,9 +521,18 @@ fn extract_head_fields(v: &Value, head: &mut LisHead, skip: &[&str]) {
         let mut params = serde_json::Map::new();
         let mut extra = serde_json::Map::new();
         let param_keys = [
-            "temperature", "max_tokens", "top_p", "stop", "stream",
-            "max_output_tokens", "reasoning", "store", "metadata",
-            "generationConfig", "generation_config", "thinkingConfig",
+            "temperature",
+            "max_tokens",
+            "top_p",
+            "stop",
+            "stream",
+            "max_output_tokens",
+            "reasoning",
+            "store",
+            "metadata",
+            "generationConfig",
+            "generation_config",
+            "thinkingConfig",
         ];
         for (k, val) in obj {
             if skip.contains(&k.as_str()) {
@@ -504,7 +563,11 @@ fn build_mapped(ids: Vec<String>, head: LisHead) -> MappedRequest {
 
     // K=2 去尾哈希：倒数第 2、第 3 步的链值
     let n = steps.len();
-    let chain_m1 = if n >= 2 { steps[n - 2].clone() } else { String::new() };
+    let chain_m1 = if n >= 2 {
+        steps[n - 2].clone()
+    } else {
+        String::new()
+    };
 
     MappedRequest {
         content_ids: ids,
@@ -512,155 +575,14 @@ fn build_mapped(ids: Vec<String>, head: LisHead) -> MappedRequest {
         mount_candidates,
         chain_m1,
         head,
+        // 协议级引用由 map_request_with_transport 统一补齐
+        parent_response_ref: None,
+        session_ref: None,
     }
 }
 
 // ――― 测试 ―――
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn content_id_deterministic() {
-        let v = json!({"text": "hello"});
-        let id1 = make_content_id(TYPE_USER, &v, &BlobsDir::default());
-        let id2 = make_content_id(TYPE_USER, &v, &BlobsDir::default());
-        assert_eq!(id1, id2, "同内容同类型 → 同 ID");
-        assert!(id1.starts_with("ur_"));
-        assert_eq!(id1.len(), 67, "定长 67 字符");
-    }
-
-    #[test]
-    fn type_participates_in_hash() {
-        assert!(hash_participates(TYPE_USER));
-        assert!(hash_participates(TYPE_SYSTEM));
-        assert!(!hash_participates(TYPE_THINKING), "th_ 跳过");
-    }
-
-    #[test]
-    fn chain_th_skip() {
-        // 带 th_ 和不带 th_ 的序列 → 同一 chain_id
-        let with_th = vec![
-            "ur_abc".to_string(),
-            "th_think".to_string(),
-            "tc_call".to_string(),
-        ];
-        let without_th = vec![
-            "ur_abc".to_string(),
-            "tc_call".to_string(),
-        ];
-        let (id1, _) = chain_values(&with_th);
-        let (id2, _) = chain_values(&without_th);
-        assert_eq!(id1, id2, "th_ 跳过 → 带不带思维链同一链");
-    }
-
-    #[test]
-    fn chain_incremental() {
-        let ids = vec!["ur_a".to_string(), "tc_b".to_string(), "tr_c".to_string()];
-        let (id_full, steps_full) = chain_values(&ids);
-        let (id_prefix, _) = chain_values(&ids[..2]);
-        assert_eq!(steps_full[1], id_prefix, "前缀链值 = 截断序列的链值");
-        assert_ne!(id_full, id_prefix);
-    }
-
-    #[test]
-    fn anthropic_mapping() {
-        let body = json!({
-            "model": "claude-sonnet-5-5",
-            "system": "You are a coding agent",
-            "tools": [{"name": "grep", "input_schema": {"type": "object"}}],
-            "messages": [
-                {"role": "user", "content": "find main"},
-                {"role": "assistant", "content": [
-                    {"type": "thinking", "thinking": "let me search"},
-                    {"type": "tool_use", "id": "t1", "name": "grep", "input": {"q": "main"}}
-                ]},
-                {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "t1", "content": "src/main.rs"}
-                ]}
-            ]
-        });
-        let req = map_anthropic(&body, &BlobsDir::default()).unwrap();
-        // sy_ + tl_ + ur_ + th_ + tc_ + tr_ = 6 items
-        assert_eq!(req.content_ids.len(), 6);
-        assert!(req.content_ids[0].starts_with("sy_"));
-        assert!(req.content_ids[1].starts_with("tl_"));
-        assert!(req.content_ids[2].starts_with("ur_"));
-        assert!(req.content_ids[3].starts_with("th_"));
-        assert!(req.content_ids[4].starts_with("tc_"));
-        assert!(req.content_ids[5].starts_with("tr_"));
-        assert_eq!(req.head.model, "claude-sonnet-5-5");
-        // th_ 跳过 → 链值只算 5 个非 th_ 项
-        // mount_candidates 应有 4 个（去掉自己的）
-        assert_eq!(req.mount_candidates.len(), 4);
-    }
-
-    #[test]
-    fn gemini_envelope() {
-        let body = json!({
-            "model": "gemini-4-carbon-medium",
-            "project": "test",
-            "request": {
-                "systemInstruction": {"parts": [{"text": "你是 agy"}]},
-                "contents": [
-                    {"role": "user", "parts": [{"text": "hello"}]},
-                    {"role": "model", "parts": [
-                        {"thought": true, "text": "thinking..."},
-                        {"functionCall": {"name": "read", "args": {"path": "x"}}}
-                    ]}
-                ]
-            }
-        });
-        let req = map_gemini(&body, &BlobsDir::default()).unwrap();
-        assert!(req.content_ids[0].starts_with("sy_"));
-        assert!(req.content_ids[1].starts_with("ur_"));
-        assert!(req.content_ids[2].starts_with("th_"));
-        assert!(req.content_ids[3].starts_with("tc_"));
-        assert_eq!(req.head.model, "gemini-4-carbon-medium");
-        assert!(req.head.extra.get("envelope").is_some());
-    }
-
-    #[test]
-    fn responses_mapping() {
-        let body = json!({
-            "model": "gpt-6.1-sol",
-            "instructions": "You are Codex",
-            "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "fix test"}]},
-                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "run test"}]},
-                {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{}"},
-                {"type": "function_call_output", "call_id": "c1", "output": "ok"}
-            ]
-        });
-        let req = map_responses(&body, &BlobsDir::default()).unwrap();
-        assert!(req.content_ids[0].starts_with("sy_"));
-        assert!(req.content_ids[1].starts_with("ur_"));
-        assert!(req.content_ids[2].starts_with("th_"));
-        assert!(req.content_ids[3].starts_with("tc_"));
-        assert!(req.content_ids[4].starts_with("tr_"));
-    }
-
-    #[test]
-    fn chat_mapping() {
-        let body = json!({
-            "model": "qwen4-max",
-            "messages": [
-                {"role": "system", "content": "You are helpful"},
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": "", "tool_calls": [
-                    {"id": "t1", "function": {"name": "search", "arguments": "{\"q\":\"x\"}"}}
-                ]},
-                {"role": "tool", "content": "result"}
-            ],
-            "tools": [{"type": "function", "function": {"name": "search"}}]
-        });
-        let req = map_chat(&body, &BlobsDir::default()).unwrap();
-        assert!(req.content_ids[0].starts_with("sy_"));
-        assert!(req.content_ids[1].starts_with("ur_"));
-        assert!(req.content_ids[2].starts_with("tc_"));
-        assert!(req.content_ids[3].starts_with("tr_"));
-    }
-}
-
+#[path = "canonical_tests.rs"]
+mod tests;

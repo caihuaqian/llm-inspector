@@ -23,6 +23,12 @@ export interface CallDetail extends CallRow {
   request_blob_ref: string | null
   response_blob_ref: string | null
   raw_events_ref: string | null
+  /** v6：每请求小参数（LisHead JSON——「请求」页签展示） */
+  request_head_json?: string | null
+  /** 100 号：协议级会话标识——这条记录属于哪个对话 */
+  session_ref?: string | null
+  /** 100 号：本次响应的标识 */
+  response_ref?: string | null
 }
 
 export interface ProviderSummary {
@@ -32,9 +38,11 @@ export interface ProviderSummary {
   output_tokens: number
   cache_read: number
   avg_duration_ms: number
+  /** 逐行缓存命中率分母（老 serve 未返回时前端按协议口径兜底） */
+  hit_denom?: number
 }
 
-/** 47 号 B：模型汇总行（表 + CSV）。 */
+/** 47 号 B：模型汇总行（表 + CSV）。hit_denom = 命中率逐行分母（与卡片同口径）。 */
 export interface ModelSummary {
   model: string
   providers: string
@@ -43,6 +51,7 @@ export interface ModelSummary {
   output_tokens: number
   cache_read: number
   avg_duration_ms: number
+  hit_denom: number
 }
 
 /** 44 号：统一范围统计（47 号：series = provider 或 model 维度）。 */
@@ -55,6 +64,8 @@ export interface RangeStats {
   rows: { bucket: string; series: string; calls: number; input_tokens: number; output_tokens: number; cache_read: number }[]
 }
 
+export { type DeltaItem, type PrevPointer, type CallContent } from './api'
+
 /** 47 号 B：/api/model-summary 响应。 */
 export interface ModelSummaryResp {
   rows: ModelSummary[]
@@ -62,7 +73,7 @@ export interface ModelSummaryResp {
 }
 
 /** 53 号：监听规则（结构化；旧字符串形态 = 路径子串） */
-export type RuleMode = 'name' | 'path' | 'pid'
+export type RuleMode = 'name' | 'path' | 'cmdline' | 'pid'
 export interface FilterRule {
   mode: RuleMode
   value: string
@@ -77,20 +88,13 @@ export interface RuntimeConfig {
   unknown: 'sample' | 'full' | 'off'
   redact: boolean
   record_host: string
-  plugins: { id: string; enabled: boolean; reload_token: number }[]
-}
-
-export interface PluginState {
-  id: string
-  name: string
-  api_version: number
-  domains: string
-  loaded: boolean
-  enabled: boolean
-  error: string | null
+  /** 107 号：兼容字段，服务端不再写出（方言开关在 routes.json 里） */
+  plugins?: { id: string; enabled: boolean; reload_token: number }[]
 }
 
 export interface RuntimeConfigResp {
+  /** 89 号：捕获后端平台（"macos" | "linux" | "windows"；老 serve 未报告 = undefined → 按 mac 呈现） */
+  platform?: string
   saved: RuntimeConfig | null
   applied: {
     version: number
@@ -99,6 +103,103 @@ export interface RuntimeConfigResp {
     unknown: string
     redact: boolean
     record_host: string
-    plugins: PluginState[]
   } | null
+}
+
+/** 107 号：协议分流路由表（routes.json）。哪个 URL 归哪个协议、哪个 JS 方言，只由它决定。 */
+export interface RouteMatch {
+  /** 忽略大小写，去掉默认端口后精确相等；空 = 任意域名 */
+  hosts?: string[]
+  /** 忽略大小写；空 = 任意方法 */
+  methods?: string[]
+  /** 去掉查询串和末尾 `/` 后精确相等 */
+  path?: string
+  /** 去掉查询串后以前缀开头 */
+  path_prefix?: string
+  /** 去掉查询串和末尾 `/` 后任一结尾 */
+  path_suffix?: string[]
+  /** 去掉查询串后任一包含 */
+  path_contains?: string[]
+}
+
+/** "ignore" | "auto" | "dialect:<文件名>" | 标准协议名 | 标准协议名数组 */
+export type RouteTarget = string | string[]
+
+export interface RouteRule {
+  id: string
+  /** 全系统唯一的路由与方言启停开关 */
+  enabled: boolean
+  note?: string
+  match: RouteMatch
+  target: RouteTarget
+  conversation_key?: string
+  source?: string
+  provider?: string
+}
+
+export interface RoutesConfig {
+  version: number
+  seeded_dialects?: string[]
+  routes: RouteRule[]
+}
+
+/** dialects/ 目录下一个脚本此刻的状态（宿主回执） */
+export interface AppliedDialect {
+  id: string
+  /** 引用它的规则 id（停用的也在内） */
+  bound_routes: string[]
+  loaded: boolean
+  error: string | null
+}
+
+export interface RoutesApplied {
+  version: number
+  applied_at: number
+  dialects: AppliedDialect[]
+}
+
+export interface RoutesResp {
+  saved: RoutesConfig | null
+  applied: RoutesApplied | null
+}
+
+/** 123 号：TLS MITM 免解密绕过配置（mitm-bypass.json）与自动熔断实时回执 */
+export interface BypassRule {
+  host: string
+  process?: string
+  port?: number
+  enabled: boolean
+  note?: string
+}
+
+export type BypassRuleSpec = string | BypassRule
+
+export interface MitmBypassConfig {
+  version: number
+  auto_bypass: boolean
+  rules: BypassRuleSpec[]
+}
+
+export interface AutoTrippedSnapshot {
+  process: string
+  host: string
+  ch_fp: string
+  state: 'open' | 'half_open'
+  reason: string
+  trips: number
+  bypassed_flows: number
+  expires_at_ms: number
+}
+
+export interface MitmBypassApplied {
+  version: number
+  applied_at: number
+  auto_bypass: boolean
+  rules: BypassRuleSpec[]
+  auto_tripped: AutoTrippedSnapshot[]
+}
+
+export interface MitmBypassResp {
+  saved: MitmBypassConfig | null
+  applied: MitmBypassApplied | null
 }

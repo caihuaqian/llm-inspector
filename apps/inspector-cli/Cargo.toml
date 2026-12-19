@@ -10,6 +10,8 @@ name = "llm-inspector"
 path = "src/main.rs"
 
 [dependencies]
+llm-inspector-api = { path = "../../crates/inspector-api" }
+llm-inspector-runtime.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
@@ -21,6 +23,7 @@ llm-inspector-transport.workspace = true
 llm-inspector-capture-spike.workspace = true
 llm-inspector-trace-model.workspace = true
 llm-inspector-trace-store.workspace = true
+llm-inspector-llm-protocol.workspace = true
 llm-inspector-dialect-js.workspace = true
 llm-inspector-runtime-config.workspace = true
 tokio-stream.workspace = true
@@ -29,6 +32,9 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
 llm-inspector-export.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+llm-inspector-capture-linux.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true

@@ -64,7 +64,10 @@ impl CaptureBackend for SpikeBackend {
     async fn start(&self, filter: CaptureFilter) -> Result<CaptureSession> {
         // 双实例防呆（2026-12-05 事故）：旧实例活着时，两边的 File::create 会互踩
         // traces.jsonl / sqlite。socket 能连上 = 有活实例 → 拒启。
-        if tokio::net::UnixStream::connect(&self.socket_path).await.is_ok() {
+        if tokio::net::UnixStream::connect(&self.socket_path)
+            .await
+            .is_ok()
+        {
             anyhow::bail!(
                 "已有 capture 实例在运行（{} 可连通）。请先停止旧实例：\
                  pkill -x llm-inspector，或 bash scripts/lis-off.sh",
@@ -216,6 +219,7 @@ fn tcp_connection(
         source: "127.0.0.1:0".parse().unwrap(),
         destination,
         stream: CapturedStream::new(stream),
+        preconnected: None,
     })
 }
 

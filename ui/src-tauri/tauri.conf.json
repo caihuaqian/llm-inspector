@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "LLM Inspector",
-  "version": "0.1.0",
-  "identifier": "dev.llminspector.app.ui",
+  "version": "0.30.5",
+  "identifier": "dev.llminspector.app",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5174",
@@ -25,7 +25,19 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app"],
-    "icon": ["icons/app-icon.png", "icons/AppIcon.icns"]
+    "targets": [
+      "app"
+    ],
+    "icon": [
+      "icons/app-icon.png",
+      "icons/AppIcon.icns"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "bundleVersion": "42",
+      "entitlements": "../../macos-app/Resources/App.entitlements",
+      "infoPlist": "Info.plist",
+      "hardenedRuntime": false
+    }
   }
 }

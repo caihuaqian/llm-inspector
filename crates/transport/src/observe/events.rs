@@ -114,7 +114,6 @@ fn preview(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(head).into_owned())
 }
 
-
 pub(crate) fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a>> {
     let (flow, ev) = match ev {
         SinkEvent::Flow(ObsEvent::FlowStart { flow }) => (
@@ -184,7 +183,12 @@ pub(crate) fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a
         SinkEvent::Http(HttpObsEvent::RequestComplete { flow, req }) => {
             (flow.0, JsonlEvent::RequestComplete { req: *req })
         }
-        SinkEvent::Http(HttpObsEvent::RequestChunk { flow, req, seq, bytes }) => (
+        SinkEvent::Http(HttpObsEvent::RequestChunk {
+            flow,
+            req,
+            seq,
+            bytes,
+        }) => (
             flow.0,
             JsonlEvent::Chunk {
                 dir: "c2s",
@@ -193,7 +197,12 @@ pub(crate) fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a
                 preview: preview(bytes),
             },
         ),
-        SinkEvent::Http(HttpObsEvent::ResponseChunk { flow, req, seq, bytes }) => (
+        SinkEvent::Http(HttpObsEvent::ResponseChunk {
+            flow,
+            req,
+            seq,
+            bytes,
+        }) => (
             flow.0,
             JsonlEvent::Chunk {
                 dir: "s2c",

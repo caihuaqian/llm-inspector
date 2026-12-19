@@ -1,11 +1,9 @@
-import type { ReactNode } from 'react'
 import {
   AppstoreOutlined, BarChartOutlined, DatabaseOutlined, DesktopOutlined, SettingOutlined,
-  InboxOutlined, ThunderboltOutlined, UploadOutlined, DownloadOutlined,
 } from '@ant-design/icons'
 import { fmtTokens } from './display'
 
-export type WorkspaceView = 'calls' | 'dash' | 'settings'
+export type WorkspaceView = 'calls' | 'dash' | 'settings' | 'flows'
 
 export function Sidebar({ view, onChange }: {
   view: WorkspaceView; onChange: (view: WorkspaceView) => void
@@ -28,6 +26,10 @@ export function Sidebar({ view, onChange }: {
           aria-current={view === 'dash' ? 'page' : undefined} onClick={() => onChange('dash')}>
           <BarChartOutlined /><span>用量统计</span>
         </button>
+        <button className={view === 'flows' ? 'nav-item active' : 'nav-item'}
+          aria-current={view === 'flows' ? 'page' : undefined} onClick={() => onChange('flows')}>
+          <span className="nav-icon">◎</span><span>流观测</span>
+        </button>
         <button className={view === 'settings' ? 'nav-item active' : 'nav-item'}
           aria-label="运行设置"
           aria-current={view === 'settings' ? 'page' : undefined} onClick={() => onChange('settings')}>
@@ -48,24 +50,44 @@ export function ConnectionStatus({ live }: { live: boolean }) {
   </span>
 }
 
-function Metric({ title, value, note, icon, accent, unit }: {
-  title: string; value: number; note: string; icon: ReactNode; accent?: boolean; unit?: string
-}) {
-  const u = unit ?? (title === 'LLM 调用' ? '次' : 'tokens')
-  return <article className={`metric ${accent ? 'metric-accent' : ''}`}>
-    <div className="metric-heading"><span>{title}</span><span className="metric-icon">{icon}</span></div>
-    <div className="metric-value" title={value.toLocaleString()}>{unit === '%' ? value.toFixed(1) : fmtTokens(value)}<span>{u}</span></div>
-    <div className="metric-note">{note}</div>
-  </article>
+export interface UsageCardsProps {
+  calls: number
+  inputTokens: number
+  outputTokens: number
+  cacheRead: number
+  /** 逐行口径缓存命中率（与 #stats / 模型汇总一致） */
+  cacheHit?: { num: number; denom: number } | null
+  cacheHitNote?: string
 }
 
-export function Metrics({ totals }: { totals: { calls: number; inTok: number; outTok: number; cache: number } }) {
-  const totalIn = totals.inTok + totals.cache
-  const hit = totalIn > 0 ? (totals.cache / totalIn) * 100 : 0
-  return <section className="metrics" aria-label="所选范围 LLM 用量">
-    <Metric title="LLM 调用" value={totals.calls} note="所选范围内的调用次数" icon={<ThunderboltOutlined />} accent />
-    <Metric title="输入用量" value={totalIn} note="含缓存读取与新读（上下文总量）" icon={<UploadOutlined />} />
-    <Metric title="输出用量" value={totals.outTok} note="模型生成的内容" icon={<DownloadOutlined />} />
-    <Metric title="缓存命中" value={hit} unit="%" note={`缓存读取 ${fmtTokens(totals.cache)} / 输入总量 ${fmtTokens(totalIn)}`} icon={<InboxOutlined />} />
-  </section>
+/** #stats 与 #calls 复用的四联用量指标卡片（统一紧凑样式与口径） */
+export function UsageCards({
+  calls, inputTokens, outputTokens, cacheRead, cacheHit, cacheHitNote,
+}: UsageCardsProps) {
+  // 按逐行口径 hit_denom 计算总输入，避免把 OpenAI/Gemini 已含在 input_tokens 里的 cache_read 重复相加
+  const totalIn = cacheHit ? cacheHit.denom : inputTokens + cacheRead
+  const hit = cacheHit ?? (totalIn > 0 ? { num: cacheRead, denom: totalIn } : null)
+  const hitPct = hit && hit.denom > 0 ? (hit.num / hit.denom) * 100 : null
+  const note = cacheHitNote ?? (
+    hit && hit.denom > 0
+      ? `缓存读取 ${fmtTokens(hit.num)} / 输入分母 ${fmtTokens(hit.denom)}（逐行口径）`
+      : '该范围无用量数据'
+  )
+  const cards: Array<[string, string, string?]> = [
+    ['LLM 调用', fmtTokens(calls)],
+    ['输入用量', fmtTokens(totalIn), '含缓存读取与非缓存输入（逐行口径）'],
+    ['输出用量', fmtTokens(outputTokens)],
+    ['缓存命中', hitPct === null ? '—' : `${hitPct.toFixed(1)}%`, note],
+  ]
+  return (
+    <section className="dash-cards" aria-label="所选范围 LLM 用量">
+      {cards.map(([label, v, sub]) => (
+        <div key={label} className="dash-card">
+          <span>{label}</span>
+          <strong className="mono">{v}</strong>
+          {sub ? <em className="dash-card-note">{sub}</em> : null}
+        </div>
+      ))}
+    </section>
+  )
 }
