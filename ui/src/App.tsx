@@ -36,7 +36,7 @@ import { CallTable } from './CallTable'
 import { CallDetailDrawer } from './CallDetailDrawer'
 import { ConnectionStatus, Sidebar, UsageCards } from './WorkspaceChrome'
 import type { WorkspaceView } from './WorkspaceChrome'
-import { RangeFilterBar, civilCN, defaultRange, type FilterDim, type Gran } from './RangeFilterBar'
+import { RangeFilterBar, bucketOfGran, civilCN, defaultRange, type FilterDim, type Gran } from './RangeFilterBar'
 import { UNRECORDED_MODEL_KEY, currentIntlLocale, fmtTokens, modelLabel, protocolLabel } from './display'
 import { Dashboard } from './Dashboard'
 import { SettingsView } from './SettingsView'
@@ -55,15 +55,17 @@ export default function App() {
   const [allProviders, setAllProviders] = useState<ProviderSummary[]>([])
   const [rangeStats, setRangeStats] = useState<RangeStats | null>(null)
   const [cacheHit, setCacheHit] = useState<{ num: number; denom: number } | null>(null)
+  const [statsLoadedAt, setStatsLoadedAt] = useState<number | null>(null)
+  const [statsError, setStatsError] = useState(false)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [refreshKey, setRefreshKey] = useState(0)
-  // 与 #stats 复用同一套北京时间范围 + 维度 + 多选过滤器
+  // #calls 与 #stats 共享同一套北京时间范围 + 维度 + 多选过滤器状态与顶部卡片
   const today = useMemo(() => civilCN(Date.now()), [])
-  const [gran, setGran] = useState<Gran>('day')
+  const [gran, setGran] = useState<Gran>('week')
   const [dim, setDim] = useState<FilterDim>('provider')
   const [anchor, setAnchor] = useState(today)
-  const [range, setRange] = useState<[number, number]>(() => defaultRange('day', today))
+  const [range, setRange] = useState<[number, number]>(() => defaultRange('week', today))
   const [selectedProviders, setSelectedProviders] = useState<string[]>([])
   const [selectedModels, setSelectedModels] = useState<string[]>([])
   const [page, setPage] = useState(1)
@@ -90,11 +92,13 @@ export default function App() {
     setView(v)
     window.location.hash = v === 'dash' ? '#stats' : v === 'settings' ? '#settings' : v === 'flows' ? '#flows' : '#calls'
   }
-  /** 统计页「查看调用」下钻：切到调用页并带模型+范围筛选（服务端查询） */
-  const drillDown = (model: string, from: number, to: number) => {
-    setDrill({ model, from, to })
+  /** 统计页「查看调用」下钻：共享同一套顶部筛选器，直接切到「按模型 + 选中该模型」并跳到 #calls */
+  const drillDown = (model: string) => {
+    setDrill(null)
+    setDim('model')
+    setSelectedModels([model])
     setView('calls')
-    window.location.hash = `#calls?model=${encodeURIComponent(model)}&from_ms=${from}&to_ms=${to}`
+    window.location.hash = '#calls'
   }
   const clearDrill = () => {
     setDrill(null)
@@ -137,10 +141,12 @@ export default function App() {
   )
   const effectiveFrom = drill ? drill.from : range[0]
   const effectiveTo = drill ? drill.to : range[1]
+  const rangeBoundsRef = useRef<[number, number]>([effectiveFrom, effectiveTo])
+  useEffect(() => { rangeBoundsRef.current = [effectiveFrom, effectiveTo] }, [effectiveFrom, effectiveTo])
 
   useEffect(() => {
     fetchSummary().then(setAllProviders).catch(() => { /* 忽略瞬时失败 */ })
-  }, [])
+  }, [refreshKey])
 
   const [drillTotal, setDrillTotal] = useState(0)
   const [filterFallback, setFilterFallback] = useState(false)
@@ -157,7 +163,7 @@ export default function App() {
         fetchCalls(80, callFilter),
         fetchSummary(effectiveFrom, effectiveTo),
         fetchModelSummary(effectiveFrom, effectiveTo).catch(() => null),
-        fetchStats(gran, effectiveFrom, effectiveTo, dim).catch(() => null),
+        fetchStats(bucketOfGran(gran), effectiveFrom, effectiveTo, dim).catch(() => null),
       ])
       const ignoredByServer = !drill && (
         (activeProviders.length > 0 && c.some((r) => !activeProviders.includes(r.provider))) ||
@@ -170,6 +176,8 @@ export default function App() {
       setRangeModels(ms?.rows ?? [])
       setRangeStats(st)
       setCacheHit(ms?.cache_hit ?? null)
+      setStatsError(!ms || !st)
+      if (ms && st) setStatsLoadedAt(Date.now())
       // 搜索 / 下钻 / 多选筛选时拉服务端匹配数
       if (!ignoredByServer && (drill || debouncedQ || activeModels.length > 0 || activeProviders.length > 0)) {
         void fetchCallsCount(callFilter).then(setDrillTotal).catch(() => setDrillTotal(c.length))
@@ -177,6 +185,7 @@ export default function App() {
       setError('')
     } catch {
       setError(t('calls.readError'))
+      setStatsError(true)
     } finally {
       setLoading(false)
       setRefreshing(false)
@@ -240,14 +249,18 @@ export default function App() {
         .sort((a, b) => b.id - a.id)
         .slice(0, 200))
       if (isUpdate) return
+      const [fromBound, toBound] = rangeBoundsRef.current
+      if (call.provider === 'Unknown' || call.ts_ms < fromBound || call.ts_ms >= toBound) return
+      const deltaDenom = call.provider === 'AnthropicMessages'
+        ? call.input_tokens + call.cache_read + (call.cache_write ?? 0)
+        : call.input_tokens
+      setCacheHit((prev) => prev ? { num: prev.num + call.cache_read, denom: prev.denom + deltaDenom } : prev)
       setSummary((prev) => {
-        const deltaDenom = call.provider === 'AnthropicMessages'
-          ? call.input_tokens + call.cache_read + (call.cache_write ?? 0)
-          : call.input_tokens
         const existing = prev.find((item) => item.provider === call.provider)
         if (!existing) return [...prev, {
           provider: call.provider, calls: 1, input_tokens: call.input_tokens,
-          output_tokens: call.output_tokens, cache_read: call.cache_read, avg_duration_ms: call.duration_ms,
+          output_tokens: call.output_tokens, cache_read: call.cache_read,
+          hit_denom: deltaDenom, avg_duration_ms: call.duration_ms,
         }]
         return prev.map((item) => item.provider !== call.provider ? item : {
           ...item, calls: item.calls + 1,
@@ -339,20 +352,19 @@ export default function App() {
           : t('common.noData'),
       }
     }
-    const pickedRows = (rangeStats?.rows ?? []).filter((r) => r.series !== '__none' && activeSelSet.has(r.series))
-    const totals = pickedRows.reduce(
-      (acc, r) => ({
-        calls: acc.calls + r.calls, inTok: acc.inTok + r.input_tokens,
-        outTok: acc.outTok + r.output_tokens, cache: acc.cache + r.cache_read,
+    const pickedModels = rangeModels.filter((m) => activeSelSet.has(m.model))
+    const totals = pickedModels.reduce(
+      (acc, m) => ({
+        calls: acc.calls + m.calls, inTok: acc.inTok + m.input_tokens,
+        outTok: acc.outTok + m.output_tokens, cache: acc.cache + m.cache_read,
       }), { calls: 0, inTok: 0, outTok: 0, cache: 0 },
     )
-    const pickedModels = rangeModels.filter((m) => activeSelSet.has(m.model))
     const hit = pickedModels.reduce(
       (acc, m) => ({ num: acc.num + m.cache_read, denom: acc.denom + m.hit_denom }),
       { num: 0, denom: 0 },
     )
     return { totals, hit, hitNote: undefined as string | undefined }
-  }, [summary, cacheHit, dim, activeSelSet, rangeStats, rangeModels, t])
+  }, [summary, cacheHit, dim, activeSelSet, rangeModels, t])
 
   const totals = cardData.totals
 
@@ -382,11 +394,20 @@ export default function App() {
     for (const p of summary) {
       if (p.provider && p.provider !== 'Unknown' && !counts.has(p.provider)) counts.set(p.provider, p.calls)
     }
+    for (const r of rangeStats?.rows ?? []) {
+      if (dim === 'provider' && r.series !== '__none' && !counts.has(r.series)) counts.set(r.series, 0)
+    }
+    for (const m of rangeModels) {
+      for (const p of m.providers.split(',')) {
+        const clean = p.trim()
+        if (clean && !counts.has(clean)) counts.set(clean, 0)
+      }
+    }
     for (const p of selectedProviders) if (!counts.has(p)) counts.set(p, 0)
     return [...counts.entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .map(([value]) => ({ value, label: protocolLabel(value) }))
-  }, [allProviders, summary, selectedProviders])
+  }, [allProviders, summary, rangeStats, dim, rangeModels, selectedProviders])
 
   const modelOptions = useMemo(() => {
     const counts = new Map<string, number>()
@@ -423,7 +444,7 @@ export default function App() {
         </header>
         <main className="workspace-content">
           {error && <Alert className="service-alert" type="warning" showIcon title={error} />}
-          {view === 'settings' ? <SettingsView /> : view === 'flows' ? <FlowsView /> : view === 'dash' ? <Dashboard refreshKey={refreshKey} onDrillDown={drillDown} /> : <div className="page-stack">
+          {view === 'settings' ? <SettingsView /> : view === 'flows' ? <FlowsView /> : <div className="page-stack">
             <RangeFilterBar
               gran={gran}
               onGranChange={switchGran}
@@ -447,8 +468,23 @@ export default function App() {
               cacheHit={cardData.hit}
               cacheHitNote={cardData.hitNote}
             />
+            {view === 'dash' ? (
+              <Dashboard
+                dim={dim}
+                range={range}
+                selectedProviders={selectedProviders}
+                selectedModels={selectedModels}
+                data={rangeStats}
+                models={rangeModels}
+                providers={summary}
+                loading={loading}
+                error={statsError}
+                loadedAt={statsLoadedAt}
+                onDrillDown={drillDown}
+              />
+            ) : (
             <section className="calls-panel" aria-label={t('calls.panelAria')}>
-            <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>{drill ? t('calls.modelFilterPrefix') : gran === 'hour' ? t('calls.headingHour') : gran === 'day' ? t('calls.headingDay') : t('calls.headingYear')}</h2><span className="count-badge" title={filtered ? t('calls.matchCountTitle') : undefined}>{drill || debouncedQ ? drillTotal : totals.calls}</span></div>
+            <div className="panel-heading"><div className="panel-title"><AppstoreOutlined /><h2>{drill ? t('calls.modelFilterPrefix') : gran === 'day' ? t('calls.headingDayScope') : gran === 'week' ? t('calls.headingWeekScope') : gran === 'month' ? t('calls.headingMonthScope') : t('calls.headingYearScope')}</h2><span className="count-badge" title={filtered ? t('calls.matchCountTitle') : undefined}>{drill || debouncedQ ? drillTotal : totals.calls}</span></div>
               <span className="panel-hint">{t('calls.clickHint')}</span></div>
             {drill && (
               <Alert className="drill-banner" type="info" showIcon closable onClose={clearDrill}
@@ -486,6 +522,7 @@ export default function App() {
             <div className="panel-footer"><span><span className={live ? 'footer-dot connected' : 'footer-dot'} />{live ? t('calls.liveAutoUpdate') : t('calls.liveWaiting')}</span>
               <span>{t('common.localTime')}</span></div>
           </section>
+            )}
           </div>}
           <footer className="workspace-footer"><span>LLM Inspector</span><span><BarChartOutlined />{t('nav.footerTagline')}</span></footer>
         </main>

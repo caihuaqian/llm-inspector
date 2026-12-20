@@ -8,7 +8,7 @@ import i18n from './i18n'
  * #stats 与 #calls 复用的北京时间（UTC+8）范围 + 维度 + 多选过滤器控制栏。
  */
 
-export type Gran = 'hour' | 'day' | 'week' | 'month'
+export type Gran = 'day' | 'week' | 'month' | 'year'
 export type FilterDim = 'provider' | 'model'
 export interface DayAnchor { y: number; m: number; d: number }
 export interface SelectOption { value: string; label: string }
@@ -41,13 +41,26 @@ function daysFromCivil(y: number, m: number, d: number): number {
 export const dayStartCN = (y: number, m: number, d: number) =>
   daysFromCivil(y, m, d) * 86_400_000 - 8 * 3600 * 1000
 
-/** 粒度决定范围（hour=某天、day=某月、week/month=某年） */
+/** 范围档位对应的图表分桶粒度（日→按小时，周/月→按天，年→按月） */
+export function bucketOfGran(g: Gran): 'hour' | 'day' | 'month' {
+  if (g === 'day') return 'hour'
+  if (g === 'year') return 'month'
+  return 'day'
+}
+
+/** 范围档位决定 [fromMs, toMs) 半开区间（北京时间 UTC+8，自然周以周一 00:00 起始） */
 export function defaultRange(g: Gran, anchorDay: DayAnchor): [number, number] {
-  if (g === 'hour') {
+  if (g === 'day') {
     const s = dayStartCN(anchorDay.y, anchorDay.m, anchorDay.d)
     return [s, s + 86_400_000]
   }
-  if (g === 'day') {
+  if (g === 'week') {
+    const days = daysFromCivil(anchorDay.y, anchorDay.m, anchorDay.d)
+    const dow = ((days % 7) + 7 + 3) % 7 // 1970-01-01 为周四 → 周一=0 .. 周日=6
+    const monStart = (days - dow) * 86_400_000 - 8 * 3600 * 1000
+    return [monStart, monStart + 7 * 86_400_000]
+  }
+  if (g === 'month') {
     const [ny, nm] = anchorDay.m === 12 ? [anchorDay.y + 1, 1] : [anchorDay.y, anchorDay.m + 1]
     return [dayStartCN(anchorDay.y, anchorDay.m, 1), dayStartCN(ny, nm, 1)]
   }
@@ -60,7 +73,10 @@ export function fmtRangeDay(ms: number): string {
 }
 
 export function granLabelCN(g: Gran): string {
-  return g === 'hour' ? i18n.t('range.granHour') : g === 'day' ? i18n.t('range.granDay') : i18n.t('range.granYear')
+  if (g === 'day') return i18n.t('range.granDayScope')
+  if (g === 'week') return i18n.t('range.granWeekScope')
+  if (g === 'month') return i18n.t('range.granMonthScope')
+  return i18n.t('range.granYearScope')
 }
 
 export interface RangeFilterBarProps {
@@ -93,10 +109,10 @@ export function RangeFilterBar({
         value={gran}
         onChange={(v) => onGranChange(v as Gran)}
         options={[
-          { label: t('range.hour'), value: 'hour' },
           { label: t('range.day'), value: 'day' },
           { label: t('range.week'), value: 'week' },
           { label: t('range.month'), value: 'month' },
+          { label: t('range.year'), value: 'year' },
         ]}
       />
       <Segmented

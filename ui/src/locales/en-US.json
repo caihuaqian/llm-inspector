@@ -74,18 +74,19 @@
     "modeProtocolFallback": "protocol fallback"
   },
   "range": {
-    "hour": "Hour",
     "day": "Day",
     "week": "Week",
     "month": "Month",
+    "year": "Year",
     "byModel": "By Model",
     "byProvider": "By Protocol",
     "allProviders": "All protocols",
     "allModels": "All models",
     "today": "Today",
-    "granHour": "day",
-    "granDay": "month",
-    "granYear": "year",
+    "granDayScope": "day",
+    "granWeekScope": "week",
+    "granMonthScope": "month",
+    "granYearScope": "year",
     "rangeNote": "{{from}} ~ {{to}} (UTC+8 {{gran}})"
   },
   "protocol": {
@@ -104,10 +105,10 @@
   },
   "calls": {
     "panelAria": "Calls list",
-    "heading": "{{prefix}}",
-    "headingHour": "Daily Calls",
-    "headingDay": "Monthly Calls",
-    "headingYear": "Yearly Calls",
+    "headingDayScope": "Daily Calls",
+    "headingWeekScope": "Weekly Calls",
+    "headingMonthScope": "Monthly Calls",
+    "headingYearScope": "Yearly Calls",
     "modelFilterPrefix": "Filtered Calls",
     "matchCountTitle": "Matching calls",
     "clickHint": "Click a row to inspect details",

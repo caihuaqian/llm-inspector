@@ -88,6 +88,7 @@ export function modelLabel(model: string): string {
 export function fmtTokens(n?: number): string {
   // 全函数：undefined/NaN 一律按 0（字段缺失不炸页面——67 号前后端窗口期教训）
   const v = Number(n) || 0
+  if (v >= 1_000_000_000) return (v / 1_000_000_000).toFixed(2) + 'B'
   if (v >= 1_000_000) return (v / 1_000_000).toFixed(1) + 'M'
   if (v >= 1_000) return (v / 1_000).toFixed(1) + 'k'
   return v.toLocaleString()

@@ -5,9 +5,7 @@ import { DownloadOutlined, EyeOutlined } from '@ant-design/icons'
 import { useTranslation } from 'react-i18next'
 import i18n from './i18n'
 import { UNRECORDED_MODEL_KEY, currentIntlLocale, fmtTokens, modelLabel, protocolLabel } from './display'
-import { UsageCards } from './WorkspaceChrome'
-import { RangeFilterBar, civilCN, defaultRange, fmtRangeDay, type FilterDim, type Gran } from './RangeFilterBar'
-import { fetchStats, fetchModelSummary, fetchSummary } from './api'
+import { fmtRangeDay, type FilterDim } from './RangeFilterBar'
 import type { RangeStats, ModelSummary, ProviderSummary } from './types'
 
 /**
@@ -175,49 +173,27 @@ function StackedBars({
   )
 }
 
-export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number; onDrillDown: (model: string, from: number, to: number) => void }) {
+export interface DashboardProps {
+  dim: FilterDim
+  range: [number, number]
+  selectedProviders: string[]
+  selectedModels: string[]
+  data: RangeStats | null
+  models: ModelSummary[]
+  providers: ProviderSummary[]
+  loading: boolean
+  error: boolean
+  loadedAt: number | null
+  onDrillDown: (model: string) => void
+}
+
+export function Dashboard({
+  dim, range, selectedProviders, selectedModels,
+  data, models, providers, loading, error, loadedAt, onDrillDown,
+}: DashboardProps) {
   const { t } = useTranslation()
-  const [gran, setGran] = useState<Gran>('hour')
-  const [dim, setDim] = useState<'provider' | 'model'>('provider')
-  const today = civilCN(Date.now())
-  const [anchor, setAnchor] = useState(today)
-  const [range, setRange] = useState<[number, number]>(() => defaultRange('hour', today))
-  const [data, setData] = useState<RangeStats | null>(null)
-  const [models, setModels] = useState<ModelSummary[]>([])
-  const [rangeProviders, setRangeProviders] = useState<ProviderSummary[]>([])
-  const [hit, setHit] = useState<{ num: number; denom: number } | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState(false)
-  const [loadedAt, setLoadedAt] = useState<number | null>(null)
   const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(new Set())
-  const [selectedProviders, setSelectedProviders] = useState<string[]>([])
-  const [selectedModels, setSelectedModels] = useState<string[]>([])
-  const [allProviders, setAllProviders] = useState<ProviderSummary[]>([])
-
-  // 全部协议/方言候选：拉全库 summary（仅几行，不新开接口），确保「Gemini Web（方言）」等低频方言也在下拉里
-  useEffect(() => {
-    fetchSummary().then(setAllProviders).catch(() => { /* 忽略瞬时失败，回落到当前范围 */ })
-  }, [refreshKey])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    setLoading(true); setError(false)
-    Promise.all([
-      fetchStats(gran, range[0], range[1], dim, controller.signal),
-      fetchModelSummary(range[0], range[1], controller.signal),
-      fetchSummary(range[0], range[1], controller.signal),
-    ])
-      .then(([stats, ms, ps]) => {
-        setData(stats)
-        setModels(ms.rows)
-        setRangeProviders(ps.filter((p) => p.provider && p.provider !== 'Unknown'))
-        setHit(ms.cache_hit)
-        setLoadedAt(Date.now())
-      })
-      .catch(() => { if (!controller.signal.aborted) { setError(true); setData(null); setLoadedAt(null) } })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
-    return () => controller.abort()
-  }, [gran, range, dim, refreshKey])
+  useEffect(() => { setHiddenSeries(new Set()) }, [dim])
 
   const toggleSeries = (name: string) => {
     setHiddenSeries((prev) => {
@@ -227,55 +203,15 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
     })
   }
 
-  const switchDim = (next: FilterDim) => {
-    setDim(next)
-    setHiddenSeries(new Set())
-  }
-  const switchGran = (g: Gran) => {
-    setGran(g)
-    setRange(defaultRange(g, anchor))
-  }
-  const gotoDay = (y: number, m: number, d: number) => {
-    const a = { y, m, d }
-    setAnchor(a); setRange(defaultRange(gran, a))
-  }
   const fmtRange = fmtRangeDay
+  const rangeProviders = useMemo(
+    () => providers.filter((p) => p.provider && p.provider !== 'Unknown'),
+    [providers],
+  )
 
   const rawRows = data?.rows ?? []
   const activeSelection = dim === 'provider' ? selectedProviders : selectedModels
   const selSet = useMemo(() => new Set(activeSelection), [activeSelection])
-
-  // 下拉候选项：协议取全库 summary（含方言）+ 当前范围 + 已选项，按调用次数降序
-  const providerOptions = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (const p of allProviders) {
-      if (p.provider && p.provider !== 'Unknown') counts.set(p.provider, p.calls)
-    }
-    for (const r of rawRows) {
-      if (dim === 'provider' && r.series !== '__none' && !counts.has(r.series)) {
-        counts.set(r.series, 0)
-      }
-    }
-    for (const m of models) {
-      for (const p of m.providers.split(',')) {
-        const clean = p.trim()
-        if (clean && !counts.has(clean)) counts.set(clean, 0)
-      }
-    }
-    for (const p of selectedProviders) if (!counts.has(p)) counts.set(p, 0)
-    return [...counts.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([p]) => ({ value: p, label: protocolLabel(p) }))
-  }, [allProviders, rawRows, dim, models, selectedProviders])
-
-  const modelOptions = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (const m of models) counts.set(m.model, m.calls)
-    for (const m of selectedModels) if (!counts.has(m)) counts.set(m, 0)
-    return [...counts.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([name]) => ({ value: name, label: modelLabel(name) }))
-  }, [models, selectedModels])
 
   const filteredRows = useMemo(() => {
     if (selSet.size === 0) return rawRows
@@ -283,16 +219,6 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
   }, [rawRows, selSet])
 
   const buckets = useMemo(() => toBuckets(filteredRows), [filteredRows])
-
-  const filteredTotals = useMemo(() => {
-    if (selSet.size === 0) return data?.totals ?? null
-    return filteredRows.reduce((acc, r) => ({
-      calls: acc.calls + r.calls,
-      input_tokens: acc.input_tokens + r.input_tokens,
-      output_tokens: acc.output_tokens + r.output_tokens,
-      cache_read: acc.cache_read + r.cache_read,
-    }), { calls: 0, input_tokens: 0, output_tokens: 0, cache_read: 0 })
-  }, [data, filteredRows, selSet])
 
   const filteredModels = useMemo(() => {
     if (selSet.size === 0) return models
@@ -323,21 +249,6 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
         ? p.input_tokens + p.cache_read
         : p.input_tokens
 
-  const filteredHit = useMemo(() => {
-    if (selSet.size === 0) return hit
-    if (dim === 'provider') {
-      return filteredProviders.reduce(
-        (acc, p) => ({ num: acc.num + p.cache_read, denom: acc.denom + providerDenomOf(p) }),
-        { num: 0, denom: 0 },
-      )
-    }
-    return filteredModels.reduce(
-      (acc, m) => ({ num: acc.num + m.cache_read, denom: acc.denom + m.hit_denom }),
-      { num: 0, denom: 0 },
-    )
-  }, [selSet, hit, dim, filteredProviders, filteredModels])
-
-  const totals = filteredTotals
   const empty = !loading && !error && buckets.length === 0
 
   // 模型维度的系列可能很多：Top8+其他（合计不漏）
@@ -426,7 +337,7 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
     {
       title: '', key: 'act', width: 110,
       render: (_, m) => <Button size="small" icon={<EyeOutlined />}
-        onClick={() => onDrillDown(m.model, range[0], range[1])}>{t('stats.viewCalls')}</Button>,
+        onClick={() => onDrillDown(m.model)}>{t('stats.viewCalls')}</Button>,
     },
   ]
 
@@ -460,39 +371,8 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
   ]
 
   return (
-    <div className="dash">
-      <RangeFilterBar
-        gran={gran}
-        onGranChange={switchGran}
-        dim={dim}
-        onDimChange={switchDim}
-        anchor={anchor}
-        onGotoDay={gotoDay}
-        range={range}
-        selectedProviders={selectedProviders}
-        onProvidersChange={setSelectedProviders}
-        providerOptions={providerOptions}
-        selectedModels={selectedModels}
-        onModelsChange={setSelectedModels}
-        modelOptions={modelOptions}
-      />
-      <UsageCards
-        calls={totals?.calls ?? 0}
-        inputTokens={totals?.input_tokens ?? 0}
-        outputTokens={totals?.output_tokens ?? 0}
-        cacheRead={totals?.cache_read ?? 0}
-        cacheHit={filteredHit}
-        cacheHitNote={
-          filteredHit && filteredHit.denom > 0
-            ? t('cards.cacheHitNote', {
-                num: fmtTok(filteredHit.num),
-                denom: fmtTok(filteredHit.denom),
-                mode: selSet.size > 0 && dim === 'provider' && filteredProviders.some((p) => p.hit_denom === undefined) ? t('cards.modeProtocolFallback') : t('cards.modeRow'),
-              })
-            : t('common.noData')
-        }
-      />
-      {loading ? <div className="dash-empty center"><Spin /></div>
+    <>
+      {loading && !data ? <div className="dash-empty center"><Spin /></div>
         : error ? <Alert type="warning" showIcon title={t('stats.readError')} />
         : empty ? <div className="dash-empty"><Empty description={t('stats.empty')} /></div> : (
         <div className="dash-grid">
@@ -509,7 +389,7 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
             hidden={hiddenSeries} onToggle={toggleSeries} />
         </div>
       )}
-      {!loading && !error && (
+      {(!loading || data) && !error && (
         <section className="dash-models">
           <div className="panel-heading">
             <div className="panel-title"><h3>{dim === 'provider' ? t('stats.summaryProvider') : t('stats.summaryModel')}</h3>
@@ -572,6 +452,6 @@ export function Dashboard({ refreshKey = 0, onDrillDown }: { refreshKey?: number
           )}
         </section>
       )}
-    </div>
+    </>
   )
 }
