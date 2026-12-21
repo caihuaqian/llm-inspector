@@ -17,9 +17,9 @@ import type { FilterRule, FilterSpec, RuntimeConfig, RuleMode } from './types'
  * JS 方言的启停、重载并进了「协议分流路由」卡片（107 号）——开关就是路由上的 enabled。
  */
 
-// 53 号：预设走 name 模式（basename 精确——这些进程名唯一；Edge 的 helper
-// 名带后缀不适合 name 模式，故不在预设里）
 const PRESETS = ['codex', 'claude', 'agy']
+// Windows 桌面端与 agy.exe 分开匹配，避免选中其他软件的 language_server.exe。
+const AGY_WINDOWS_PATH = String.raw`(?i)\\Programs\\antigravity\\(Antigravity|resources\\bin\\language_server)\.exe$`
 
 // 89 号：Linux 预设走 path 尾锚/目录成分正则——claude 的宽式同时覆盖
 // npm 布局（claude.exe）与自更新版本目录（share/claude/versions/x.y.z）。
@@ -33,9 +33,6 @@ const LINUX_PRESETS: { label: string; value: string }[] = [
 const MODE_LABEL_KEY: Record<RuleMode, 'settings.modeName' | 'settings.modePath' | 'settings.modeCmdline' | 'settings.modePid'> = {
   name: 'settings.modeName', path: 'settings.modePath', cmdline: 'settings.modeCmdline', pid: 'settings.modePid',
 }
-
-/** 89 号：Linux 双模式（path=exe 真实路径 / cmdline=完整启动命令） */
-type Platform = 'macos' | 'linux' | 'other'
 
 /** 旧字符串规则 → 展示用结构（值 = path 子串语义） */
 function asRule(spec: FilterSpec): FilterRule {
@@ -70,7 +67,7 @@ export function SettingsView() {
   const [newRule, setNewRule] = useState('')
   const [newMode, setNewMode] = useState<RuleMode>('name')
   // 89 号：按捕获后端平台因地制宜（老 serve 不报告 platform → 按 mac 呈现）
-  const [platform, setPlatform] = useState<Platform>('macos')
+  const [platform, setPlatform] = useState('macos')
   const [routesRefreshKey, setRoutesRefreshKey] = useState(0)
   const isLinux = platform === 'linux'
   const backendWord = platform === 'macos' ? t('settings.backendMacos') : t('settings.backendLinux')
@@ -82,7 +79,7 @@ export function SettingsView() {
     setLoadError('')
     try {
       const resp = await fetchRuntimeConfig()
-      setPlatform(resp.platform === 'linux' ? 'linux' : resp.platform === 'macos' ? 'macos' : 'other')
+      setPlatform(resp.platform ?? 'macos')
       setSaved(resp.saved)
       setAppliedVersion(resp.applied ? resp.applied.version : null)
       setAppliedAt(resp.applied ? resp.applied.applied_at : null)
@@ -161,12 +158,28 @@ export function SettingsView() {
 
   const revert = useCallback(() => { void load(); setMessage(null) }, [load])
 
-  const addRule = (mode: RuleMode, value: string, exclude = false) => {
-    const v = value.trim()
-    if (!v) return
-    setRules((prev) => [...prev, { mode, value: v, exclude }])
+  const addRules = (...items: FilterRule[]) => {
+    setRules((prev) => [...prev, ...items])
     setNewRule('')
     setDirty(true)
+  }
+  const addManualRule = () => {
+    const value = newRule.trim()
+    if (value) addRules({ mode: newMode, value, exclude: false })
+  }
+  const missingPresetRules = (name: string) => {
+    const items: FilterRule[] = [{ mode: 'name', value: name, exclude: false }]
+    if (platform === 'windows' && name === 'agy') {
+      items.push({ mode: 'path', value: AGY_WINDOWS_PATH, exclude: false })
+    }
+    // 已有的排除规则也算已配置，避免追加同一条包含规则覆盖用户选择。
+    return items.filter((item) => !rules.some((rule) => {
+      if (typeof rule === 'string' || rule.mode !== item.mode) return false
+      if (platform === 'windows' && rule.mode === 'name') {
+        return rule.value.toLowerCase().replace(/\.exe$/, '') === item.value
+      }
+      return rule.value === item.value
+    }))
   }
   const toggleExclude = (i: number) => {
     setRules((prev) => prev.map((r, j) => (j === i ? { ...asRule(r), exclude: !asRule(r).exclude } : r)))
@@ -264,15 +277,18 @@ export function SettingsView() {
               ? (newMode === 'cmdline' ? t('settings.placeholderCmdline') : t('settings.placeholderLinuxPath'))
               : (newMode === 'name' ? t('settings.placeholderName') : newMode === 'path' ? t('settings.placeholderMacPath') : t('settings.placeholderPid'))}
               value={newRule} onChange={(e) => setNewRule(e.target.value)}
-              onPressEnter={() => addRule(newMode, newRule)} />
-            <Button onClick={() => addRule(newMode, newRule)}>{t('common.add')}</Button>
+              onPressEnter={addManualRule} />
+            <Button onClick={addManualRule}>{t('common.add')}</Button>
             {isLinux
               ? LINUX_PRESETS.filter((p) => !rules.some((r) => asRule(r).mode === 'path' && asRule(r).value === p.value)).map((p) => (
-                  <Button key={p.label} size="small" type="dashed" onClick={() => addRule('path', p.value)}>{p.label}</Button>
+                  <Button key={p.label} size="small" type="dashed" onClick={() => addRules({ mode: 'path', value: p.value, exclude: false })}>{p.label}</Button>
                 ))
-              : PRESETS.filter((p) => !rules.some((r) => asRule(r).mode === 'name' && asRule(r).value === p)).map((p) => (
-                  <Button key={p} size="small" type="dashed" onClick={() => addRule('name', p)}>+{p}</Button>
-                ))}
+              : PRESETS.map((p) => {
+                  const missing = missingPresetRules(p)
+                  return missing.length > 0 && (
+                    <Button key={p} size="small" type="dashed" onClick={() => addRules(...missing)}>+{p}</Button>
+                  )
+                })}
           </div>
         </div>
       </section>
