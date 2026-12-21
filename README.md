@@ -1,6 +1,6 @@
 # LLM Inspector
 
-**English** · [简体中文](./README.zh-CN.md)　|　[Download (GitHub)](https://github.com/caihuaqian/llm-inspector/releases) · [Mirror (Gitee)](https://gitee.com/tlaic/llm-inspector/releases) · [Quick Start](#quick-start-macos) · [Web Chats & Dialects](#web-chats--dialect-plugins) · [How It Works](#how-it-works) · [Privacy & Uninstall](#privacy--uninstall) · [Changelog](./CHANGELOG.en.md)
+**English** · [简体中文](./README.zh-CN.md)　|　[Download (GitHub)](https://github.com/caihuaqian/llm-inspector/releases) · [Mirror (Gitee)](https://gitee.com/tlaic/llm-inspector/releases) · [Quick Start](#quick-start-macos) · [Gateways & Dialects](#custom-gateways--dialect-plugins) · [How It Works](#how-it-works) · [Privacy & Uninstall](#privacy--uninstall) · [Changelog](./CHANGELOG.en.md)
 
 ![LLM Inspector · OS-level transparent observability for LLM calls](./docs/images/readme-banner-en.png)
 
@@ -18,7 +18,7 @@ Select the process making requests (`claude`, `codex`, an IDE, or a browser) to 
 | --- | --- | --- |
 | **SDK instrumentation / Gateway URL swap**<br>(Langfuse, LiteLLM, etc.) | Requires code changes or overriding Base URLs; closed CLI agents and IDEs with hardcoded endpoints cannot connect | **OS-level per-process transparent capture** (macOS NetworkExtension) — zero app reconfiguration, original endpoints preserved |
 | **Explicit proxy / Wrapper launcher**<br>([claude-tap](https://github.com/liaohch3/claude-tap), [ccglass](https://github.com/jianshuo/ccglass), [mitmproxy](https://docs.mitmproxy.org/stable/concepts/modes/#local-capture)) | Requires wrapping every launch command or relying on `HTTP_PROXY`; strict certificate-pinned sidecar APIs break easily | **Per-process routing + auto circuit-breaker bypass + Node CA compatibility** — non-target processes and pinned endpoints pass straight through |
-| **Local session files / Browser extensions**<br>([Tacket](https://github.com/maddiedreese/tacket), etc.) | Local transcripts miss actual wire system prompts, tool schemas, and cache metrics; web capture requires browser extensions | **Reconstructs real wire payloads + hot-swappable [JS dialect plugins](#web-chats--dialect-plugins)** — view API calls and ChatGPT / Gemini web chats side by side |
+| **Local session files / Browser extensions**<br>([Tacket](https://github.com/maddiedreese/tacket), etc.) | Local transcripts miss actual wire system prompts, tool schemas, and cache metrics; web capture requires browser extensions | **Reconstructs real wire payloads + hot-swappable [JS dialect plugins](#custom-gateways--dialect-plugins)** — view API calls and ChatGPT / Gemini web chats side by side |
 | **Linux eBPF kernel probes**<br>([AgentSight](https://github.com/eunomia-bpf/agentsight)) | Linux-only and dependent on target TLS library layout | **Native to macOS desktop & terminal workflows**, with **Blob + Delta deduplication** for 100-turn agent loops |
 
 https://github.com/user-attachments/assets/f10527a4-77d2-4d74-a191-df2f860b3519
@@ -49,6 +49,8 @@ The coding agent ran `cargo test --test cart`. In the next turn, the tool result
 ---
 
 ## Custom Gateways & Dialect Plugins
+
+[Dialect developer guide (Chinese)](./docs/dialects/README.md) · [JS callbacks](./docs/dialects/runtime.md) · [Output schema](./docs/dialects/emit.md) · [Offline tests](./docs/dialects/testing.md)
 
 Standard APIs (**Anthropic Messages**, **OpenAI Responses incl. WebSocket**, **OpenAI Chat Completions**, and **Google Gemini**) work out of the box. For custom internal LLM gateways or non-standard streaming endpoints, LIS loads standalone **JavaScript dialect packages (`.zip`)** inside a sandboxed QuickJS runtime — add or update parsers without rebuilding LIS.
 

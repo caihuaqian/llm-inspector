@@ -2,6 +2,20 @@
 
 [Back to README](./README.md) · [中文](./CHANGELOG.md) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases) · [Gitee Releases](https://gitee.com/tlaic/llm-inspector/releases)
 
+## 0.31.0
+
+### Added
+
+- **Native Windows 10/11 (x64) support**: Added WinDivert 2.2.2 + `smoltcp` user-space TCP reassembly for per-process transparent capture (compatible with Win11 HVCI), plus NSIS installer (`setup.exe`) and portable zip (`portable.zip`) packaging scripts under `windows-app/`.
+- **Antigravity desktop support in Windows `+agy` preset**: Clicking `+agy` in Settings on Windows now adds both `agy` CLI and path-scoped rules for Antigravity Desktop (`Antigravity.exe` and `resources\bin\language_server.exe`), skipping existing or excluded rules (PR #1).
+- **Unified `#calls` / `#stats` top bar with week scope**: Shared filter bar and usage summary cards across Calls and Usage views, including a new "This Week" range.
+- **Dialect developer guide & neutral template**: Replaced site-specific web dialects in the main repository with the neutral `dialects/example-sse` template and added the dialect developer documentation under `docs/dialects/`.
+
+### Fixed
+
+- **Preserved TCP write order when send buffer fills**: Updated `crates/tcp-reassembly` to track `send_offset` on the queue head and update backpressure byte counts under the same lock, preventing chunk reordering when the 64 KiB send buffer fills up, with regression tests (PR #1).
+- **macOS transparent proxy tunnel watchdog**: Improved anomaly detection and recovery resilience.
+
 ## 0.30.8
 
 ### Added

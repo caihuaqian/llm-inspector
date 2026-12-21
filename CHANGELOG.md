@@ -2,6 +2,20 @@
 
 [返回首页](./README.zh-CN.md) · [English](./CHANGELOG.en.md) · [Gitee 发行说明](https://gitee.com/tlaic/llm-inspector/releases) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases)
 
+## 0.31.0
+
+### 新增
+
+- **Windows 10/11 (x64) 原生支持**：基于 WinDivert 2.2.2 + `smoltcp` 用户态重组栈实现按进程透明捕获（兼容 Win11 HVCI 内存完整性保护），提供 NSIS 图形安装向导（`setup.exe`）与免安装绿色包（`portable.zip`）打包脚本（`windows-app/`）。
+- **Windows `+agy` 快捷预设支持桌面端**：在运行设置点击 `+agy` 时自动补齐 `agy` CLI 与 Antigravity 桌面端（限定安装目录路径正则，避免误匹配其他应用的 `language_server.exe`），跳过已有或已排除规则（PR #1）。
+- **统一 `#calls` 与 `#stats` 顶栏与“本周”统计口径**：调用记录与用量统计页面共用一致的时间范围筛选与汇总卡片，新增“本周”维度。
+- **方言插件开发文档与中立教学模板**：主仓移除特定商业网站方言，仅保留中立的 `dialects/example-sse` 模板，并补充 `docs/dialects/` 全套中文开发指南（路由配置、JS 回调、`emit` 字段与离线回放测试）。
+
+### 修复
+
+- **修复 TCP 发送缓冲区满时的数据乱序**：`crates/tcp-reassembly` 引入 `send_offset` 并仅推进队列头部，在同一把锁下维护积压字节计数，根治 64 KiB 写满时后续数据块倒序插入导致客户端黑屏或断流的问题，并补齐回归测试（PR #1）。
+- **macOS 透明代理隧道看门狗**：增强异常状态检测与恢复稳定性。
+
 ## 0.30.8
 
 ### 新增

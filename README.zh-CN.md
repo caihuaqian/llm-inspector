@@ -1,6 +1,6 @@
 # LLM Inspector
 
-[English](./README.md) · **简体中文**　|　[下载（Gitee）](https://gitee.com/tlaic/llm-inspector/releases) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases) · [快速开始](#快速开始macos) · [网页与方言插件](#网页对话与方言插件) · [工作原理](#工作原理) · [隐私与卸载](#隐私与撤销授权) · [更新日志](./CHANGELOG.md)
+[English](./README.md) · **简体中文**　|　[下载（Gitee）](https://gitee.com/tlaic/llm-inspector/releases) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases) · [快速开始](#快速开始macos) · [自定义网关与方言插件](#自定义网关与方言插件) · [工作原理](#工作原理) · [隐私与卸载](#隐私与撤销授权) · [更新日志](./CHANGELOG.md)
 
 ![LLM Inspector · 操作系统级透明 LLM 观测器](./docs/images/readme-banner.png)
 
@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | **SDK 埋点 / 网关改地址**<br>（Langfuse、LiteLLM 等） | 需改代码或替换 Base URL；写死端点的商业 CLI / IDE 无法接入 | **OS 级按进程透明接管**（macOS NetworkExtension），目标应用零配置、保持原连接地址 |
 | **显式代理 / 专用启动器**<br>（[claude-tap](https://github.com/liaohch3/claude-tap)、[ccglass](https://github.com/jianshuo/ccglass)、[mitmproxy](https://docs.mitmproxy.org/stable/concepts/modes/#local-capture)） | 需套启动命令或要求客户端遵循 `HTTP_PROXY`；强校验证书的周边接口易报错 | **按进程精准分流 + 拒签自动熔断 + Node 证书兼容**，非目标进程与强校验接口原样直连 |
-| **读本地会话文件 / 浏览器插件**<br>（[Tacket](https://github.com/maddiedreese/tacket) 等） | 会话文件看不到真实发出的 System、工具定义与缓存命中；网页端需装浏览器扩展 | **直接还原真实网络载荷 + 可热插拔 [JS 方言包](#网页对话与方言插件)**，API 调用与 ChatGPT / Gemini 网页对话同屏查看 |
+| **读本地会话文件 / 浏览器插件**<br>（[Tacket](https://github.com/maddiedreese/tacket) 等） | 会话文件看不到真实发出的 System、工具定义与缓存命中；网页端需装浏览器扩展 | **直接还原真实网络载荷 + 可热插拔 [JS 方言包](#自定义网关与方言插件)**，API 调用与 ChatGPT / Gemini 网页对话同屏查看 |
 | **Linux eBPF 内核探针**<br>（[AgentSight](https://github.com/eunomia-bpf/agentsight)） | 仅支持 Linux，受限于目标 TLS 运行库形态 | **原生支持 macOS 桌面与终端生态**，并对百轮长会话做 **Blob + Delta 增量去重存储** |
 
 ![调用记录中同时显示 Codex、Claude Code、ChatGPT 网页版和 Gemini 网页版](./docs/images/overview.png)
@@ -45,6 +45,8 @@
 ---
 
 ## 自定义网关与方言插件
+
+[方言开发指南](./docs/dialects/README.md) · [插件包与路由](./docs/dialects/routing.md) · [JS 回调与内置函数](./docs/dialects/runtime.md) · [emit 字段与多轮关联](./docs/dialects/emit.md) · [离线回放](./docs/dialects/testing.md)
 
 标准协议（**Anthropic Messages**、**OpenAI Responses 含 WebSocket**、**OpenAI Chat Completions**、**Google Gemini**）开箱即用。对于自研内部网关或非标准流式接口，LIS 通过独立的 **JavaScript 方言包（`.zip`）** 在 QuickJS 沙箱内按需解析，新增或升级解析器无需重编译主程序。
 
