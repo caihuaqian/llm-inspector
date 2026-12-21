@@ -526,3 +526,48 @@ async fn async_io_adapter_roundtrip() {
     )
     .await;
 }
+
+/// 一次排入多个响应块，分别让 64 KiB 发送缓冲在块边界和块内写满。
+/// 末尾的字节必须按原顺序出现在 FIN 前面。
+#[tokio::test]
+async fn queued_writes_preserve_order_when_send_buffer_fills() {
+    use tokio::io::AsyncWriteExt;
+
+    for extra in [0, 3] {
+        let (handle, mut incoming) = spawn();
+        let mut outbound = handle.outbound;
+        let mut client = TestClient::new();
+        let sock = client.connect(dst(), 40010);
+        let writer = tokio::spawn(async move {
+            let mut stream = incoming.recv().await.unwrap().accept();
+            // 单线程下连续写入，避免栈在各次写入之间提前排空队列。
+            let mut first = vec![0x5a; 64 * 1024];
+            first.extend_from_slice(&b"ABC"[..extra]);
+            stream.write_all(&first).await.unwrap();
+            stream.write_all(b"DEF").await.unwrap();
+            stream.write_all(b"GHI").await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "等待数据与 FIN 超时");
+            client.pump(&handle.packets, &mut outbound).await;
+            let socket = client.socket(sock);
+            while socket.can_recv() {
+                let mut buf = [0u8; 4096];
+                let n = socket.recv_slice(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            if socket.state() == tcp::State::CloseWait {
+                break;
+            }
+        }
+        writer.await.unwrap();
+        assert_eq!(got.len(), 64 * 1024 + extra + 6);
+        let (prefix, tail) = got.split_at(64 * 1024);
+        assert!(prefix.iter().all(|&b| b == 0x5a));
+        assert_eq!(tail, &b"ABCDEFGHI"[3 - extra..]);
+    }
+}

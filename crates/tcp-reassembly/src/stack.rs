@@ -31,6 +31,8 @@ pub(crate) enum ConnCmd {
 struct Conn {
     gated: bool,
     handle: Option<SocketHandle>,
+    /// from_app 队头中已交给发送缓冲区的字节数，仅由栈线程更新。
+    send_offset: usize,
     shared: Arc<ConnShared>,
     /// 门控期间扣住的原始 SYN 包（含可能的 TFO 数据）
     held_syn: Option<Vec<u8>>,
@@ -183,6 +185,7 @@ impl TcpStack {
                     let conn = Conn {
                         gated: true,
                         handle: None,
+                        send_offset: 0,
                         shared,
                         held_syn: Some(raw.to_vec()),
                     };
@@ -245,15 +248,13 @@ impl TcpStack {
     fn process_sockets(&mut self) {
         let tuples: Vec<(SocketAddr, SocketAddr)> = self.conns.keys().copied().collect();
         for tuple in tuples {
-            let (handle, shared) = {
-                let Some(conn) = self.conns.get(&tuple) else {
-                    continue;
-                };
-                let Some(handle) = conn.handle else {
-                    continue; // 仍门控
-                };
-                (handle, Arc::clone(&conn.shared))
+            let Some(conn) = self.conns.get_mut(&tuple) else {
+                continue;
             };
+            let Some(handle) = conn.handle else {
+                continue; // 仍门控
+            };
+            let shared = &conn.shared;
             let socket = self.sockets.get_mut::<tcp::Socket>(handle);
 
             // ① 栈 → 应用：数据 + FIN 通知
@@ -278,41 +279,27 @@ impl TcpStack {
                 shared.wake_all();
             }
 
-            // ② 应用 → 栈：from_app 进发送缓冲；app_eof → FIN
+            // ② 只推进队头。缓冲区写满时保留偏移，后面的块不能越过未发完的块。
             if socket.can_send() {
-                let queued = {
-                    let mut q = shared.from_app.lock().unwrap();
-                    let taken = std::mem::take(&mut *q);
-                    if !taken.is_empty() {
-                        let drained: usize = taken.iter().map(|c| c.len()).sum();
-                        shared
-                            .from_app_bytes
-                            .fetch_sub(drained, std::sync::atomic::Ordering::SeqCst);
+                let mut queue = shared.from_app.lock().unwrap();
+                let mut sent = 0;
+                while let Some(chunk) = queue.front() {
+                    let n = socket.send_slice(&chunk[conn.send_offset..]).unwrap_or(0);
+                    sent += n;
+                    conn.send_offset += n;
+                    if conn.send_offset < chunk.len() {
+                        break;
                     }
-                    taken
-                };
-                for chunk in queued {
-                    let mut off = 0;
-                    while off < chunk.len() {
-                        let n = socket.send_slice(&chunk[off..]).unwrap_or(0);
-                        if n == 0 {
-                            // 发送缓冲满：剩余回队下轮再发
-                            let rest = chunk.len() - off;
-                            shared
-                                .from_app_bytes
-                                .fetch_add(rest, std::sync::atomic::Ordering::SeqCst);
-                            shared
-                                .from_app
-                                .lock()
-                                .unwrap()
-                                .push_front(chunk[off..].to_vec());
-                            break;
-                        }
-                        off += n;
-                    }
+                    queue.pop_front();
+                    conn.send_offset = 0;
                 }
-                // 排空过队列：释放写背压
-                shared.wake_write();
+                if sent > 0 {
+                    shared
+                        .from_app_bytes
+                        .fetch_sub(sent, std::sync::atomic::Ordering::SeqCst);
+                    drop(queue);
+                    shared.wake_write();
+                }
             }
             if shared.app_eof.load(std::sync::atomic::Ordering::SeqCst)
                 && matches!(socket.state(), Established | CloseWait)

@@ -306,6 +306,9 @@ impl AsyncWrite for ReassembledStream {
                 "重组连接已被重置",
             )));
         }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         // 软背压：积压超限时等栈排空（注册后复查，防丢唤醒）
         if shared.from_app_bytes.load(Ordering::SeqCst) >= WRITE_BACKPRESSURE {
             let mut slot = shared.write_waker.lock().unwrap();
@@ -315,7 +318,10 @@ impl AsyncWrite for ReassembledStream {
             }
         }
         let n = buf.len();
-        shared.from_app.lock().unwrap().push_back(buf.to_vec());
+        // 入队和计数必须在同一把锁下完成，栈线程才能按实际发送量扣减。
+        let chunk = buf.to_vec();
+        let mut queue = shared.from_app.lock().unwrap();
+        queue.push_back(chunk);
         shared.from_app_bytes.fetch_add(n, Ordering::SeqCst);
         Poll::Ready(Ok(n))
     }
