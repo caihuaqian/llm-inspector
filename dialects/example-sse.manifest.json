@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "example-sse",
+  "name": "Example Internal SSE Gateway",
+  "version": "1.0.0",
+  "author": "llm-inspector",
+  "description": "Minimal reference template showing how to write a v4 JavaScript dialect plugin (.zip) for a custom internal SSE chat endpoint",
+  "entry": "index.js",
+  "route": {
+    "match": {
+      "hosts": ["chat.example.internal"],
+      "methods": ["POST"],
+      "path": "/api/chat/stream"
+    },
+    "conversation_key": "flow",
+    "provider": "example-gateway",
+    "source": "chat.example.internal"
+  }
+}

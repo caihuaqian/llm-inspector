@@ -48,20 +48,20 @@ The coding agent ran `cargo test --test cart`. In the next turn, the tool result
 
 ---
 
-## Web Chats & Dialect Plugins
+## Custom Gateways & Dialect Plugins
 
-Standard APIs (**Anthropic Messages**, **OpenAI Responses incl. WebSocket**, **OpenAI Chat Completions**, and **Google Gemini**) work out of the box. For web AI chats or custom internal gateways, LIS loads standalone **JavaScript dialect packages (`.zip`)** at runtime — add or update parsers without rebuilding LIS.
+Standard APIs (**Anthropic Messages**, **OpenAI Responses incl. WebSocket**, **OpenAI Chat Completions**, and **Google Gemini**) work out of the box. For custom internal LLM gateways or non-standard streaming endpoints, LIS loads standalone **JavaScript dialect packages (`.zip`)** inside a sandboxed QuickJS runtime — add or update parsers without rebuilding LIS.
 
 ![A dialect zip contains manifest.json and index.js, validated and loaded at runtime](./docs/images/dialect-plugin-en.png)
 
-Starting with `0.30.7`, ChatGPT Web and Gemini Web parsers ship as separate plugins:
+Official releases ship zero site-specific web parsers. To build or load a dialect plugin:
 
-1. Obtain `web-chatgpt-*.zip` / `web-gemini-*.zip`, or pack the bundled examples from the repo root:
+1. Use [`dialects/example-sse.manifest.json`](./dialects/example-sse.manifest.json) and [`dialects/example-sse.js`](./dialects/example-sse.js) as a template (or obtain an external `.zip` dialect package), and pack it with:
    ```bash
-   bash scripts/pack-dialects.sh   # outputs to dist/dialects/
+   bash scripts/pack-dialects.sh   # outputs dist/dialects/<id>-<version>.zip
    ```
 2. In **Settings → Dialects**, click **Import dialect (.zip)**. You can inspect source code, edit matched hosts/paths, toggle, or hot-upgrade each plugin at any time.
-3. Add the browser's networking process to **Capture Targets** and save. New web conversations will appear alongside CLI and IDE calls (past web chats are not imported; token counts display `0` or `—` when omitted by web endpoints).
+3. Add the target client or browser networking process to **Capture Targets** and save. New conversations will appear alongside CLI and IDE calls (token counts display `0` or `—` when omitted by the upstream endpoint).
 
 ---
 

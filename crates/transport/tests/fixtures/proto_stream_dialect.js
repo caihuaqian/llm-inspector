@@ -1,25 +1,6 @@
-// Gemini 网页版方言（v4）。emit 契约见 100 号工单 §4.1。
-//
-// 一轮对话 = 几个 POST + 一个 GET 回答流，共用一个 gsessionid（conversationKey，每轮换新）。
-// 路径是 protobuf 字段号，从 FULL 样本实测得出：
-//   POST ofs=0  头部   [1,8,5,1,72,1] 会话 id c_…；[1,8,5,1,1,1] 提问（部分轮次）
-//                          [1,8,5,1,85,2] 自动起的标题，不要
-//   POST ofs=1  新输入 [2,9,1] 提问（多数轮次）
-//   POST 7B 探针 / ofs=2 控制包 / TYPE=terminate 收尾   无内容
-//   GET         回答流 帧 = "<长度>\n[[序号,["<b64>"]]]"，每帧一个到此刻为止的快照：
-//                          [2,7,1,2,1] 响应 id r_…；回答正文在候选 [2,7,1,4,4,5] 之下，
-//                          12-06 的实录在 [38,1,1]，12-14 起在 [2,1]——路径随版本变过；
-//                          同一候选下的 31 是回答附带的生成文件：31.10 文件名、31.5 正文、
-//                          31.14.5 类型（108 号）；正文和文件都是"后一帧覆盖前一帧"
-// JS 只交当轮的新提问和新回答，不做压缩。
+// v4 管线端到端测试夹具（长度前缀帧 + base64 protobuf 多连接快照解码器）。
+// 纯测试夹具，不含任何真实域名或商业站点耦合。
 
-// 这个脚本不声明自己匹配哪条 URL：主机、路径、会话键、来源都在 routes.json 的
-// dialect-web-gemini 路由里（107 号）。方言的身份就是文件名 web-gemini。
-
-// ―― protobuf：按字段号下钻 ――
-// 宿主的 Lis.b64decode 返回"每字符一个字节"的二进制字符串，这里直接在它上面走。
-
-// 字段号为 want 的全部子消息（同一字段号可以出现多次，比如一轮里的多个生成文件）
 function children(buf, want) {
   const out = [];
   let i = 0;
@@ -39,7 +20,6 @@ function children(buf, want) {
   return out;
 }
 
-// 逐层下钻，取第一个子消息
 function dig(buf, path) {
   for (const n of path) {
     buf = children(buf, n)[0];
@@ -52,13 +32,11 @@ function utf8(buf) {
   try { return Lis.utf8decode(buf); } catch { return ""; }
 }
 
-// 叶子文本（去首尾空白）
 function text(buf, path) {
   const leaf = dig(buf, path);
   return leaf ? utf8(leaf).trim() : "";
 }
 
-// 回答流的帧解析（跨 chunk 缓冲）：返回 [新偏移, 本批载荷]
 function frames(buf, from) {
   const out = [];
   let i = from;
@@ -70,29 +48,29 @@ function frames(buf, from) {
     try {
       const pair = JSON.parse(buf.slice(i + m[0].length, end))[0];
       if (typeof pair?.[1]?.[0] === "string") out.push(pair[1][0]);
-    } catch { /* 坏帧丢弃 */ }
+    } catch {}
     i = end;
   }
   return [i, out];
 }
 
 const promptPaths = [[1, 8, 5, 1, 1, 1], [2, 9, 1]];
-const candidate = [2, 7, 1, 4, 4, 5];   // 回答容器
+const candidate = [2, 7, 1, 4, 4, 5];
 const answerPaths = [[...candidate, 2, 1], [...candidate, 38, 1, 1]];
-const FILE_QUIET = 2000;   // 收尾包之后，生成文件多久不变算写完
-const IDLE = 8000;         // 回答多久没有新内容算结束
+const FILE_QUIET = 2000;
+const IDLE = 8000;
 
 export function createAccumulator(handlers) {
-  let round = null;              // { callId, tsStart, flowId }
-  let answer = "";               // 回答正文（后一帧快照覆盖前一帧）
-  const files = new Map();       // 文件名 → { name, type, content }
+  let round = null;
+  let answer = "";
+  const files = new Map();
   let responseRef = null;
-  let buf = "", off = 0;         // 回答流帧缓冲
-  let lastTs = 0;                // 最后一个带来正文的帧，或文件最后一次变化（noop 心跳不算）
-  let lastFileTs = 0;            // 文件最后一次变化
-  let ending = false;            // 收尾包到了，但文件还在长：等它停了再结案
-  let answerFlow = null;         // 承载回答的连接（一轮里还有几个 POST 连接，它们关闭不算）
-  let sessionRef = "";           // 会话 id 只在头部包里出现；提问多半在后面的包里，所以记在会话上
+  let buf = "", off = 0;
+  let lastTs = 0;
+  let lastFileTs = 0;
+  let ending = false;
+  let answerFlow = null;
+  let sessionRef = "";
   let seq = 0;
 
   function finish(ts, stopReason) {
@@ -107,10 +85,8 @@ export function createAccumulator(handlers) {
     answerFlow = null; ending = false;
   }
 
-  // 一帧快照里的正文和生成文件
   function take(payload, ev) {
     responseRef ||= text(payload, [2, 7, 1, 2, 1]);
-    // 新对话第 1 轮 POST 还没有 c_...，服务端在 GET 回答流的 [2,7,1,4,4,2,1] 返回
     sessionRef ||= text(payload, [2, 7, 1, 4, 4, 2, 1]);
     const t = answerPaths.map((path) => text(payload, path)).filter(Boolean).sort((a, b) => b.length - a.length)[0];
     if (t) { answer = t; lastTs = ev.ts; answerFlow = ev.flowId; }
@@ -119,18 +95,18 @@ export function createAccumulator(handlers) {
       const name = text(f, [10]);
       const leaf = dig(f, [5]);
       const content = leaf ? utf8(leaf) : "";
-      if (!name || files.get(name)?.content === content) continue; // 没名字的不算；这帧没变
+      if (!name || files.get(name)?.content === content) continue;
       files.set(name, { name, type: text(f, [14, 5]), content });
       lastTs = lastFileTs = ev.ts; answerFlow = ev.flowId;
     }
   }
 
   function start(ev, prompts, sessionRef) {
-    finish(ev.ts, "superseded"); // 上一轮还没结：新提问到来即结案
-    round = { callId: `g-${++seq}`, tsStart: ev.ts, flowId: ev.flowId };
+    finish(ev.ts, "superseded");
+    round = { callId: `p-${++seq}`, tsStart: ev.ts, flowId: ev.flowId };
     handlers.emit(JSON.stringify({
       type: "call_start", callId: round.callId, tsStart: ev.ts, flowId: round.flowId,
-      model: "gemini-web", prompts, sessionRef,
+      model: "proto-fixture", prompts, sessionRef,
     }));
   }
 
@@ -138,7 +114,6 @@ export function createAccumulator(handlers) {
     onRequest(ev) {
       if (ev.method !== "POST") return;
       if (/TYPE=terminate/.test(ev.url)) {
-        // 文件是流式写的，尾部可能晚于收尾包：还在变就先不结案，交给 onTick
         if (files.size && ev.ts - lastFileTs < FILE_QUIET) return void (ending = true);
         return finish(ev.ts, "done");
       }

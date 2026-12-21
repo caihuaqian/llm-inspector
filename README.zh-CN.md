@@ -44,20 +44,20 @@
 
 ---
 
-## 网页对话与方言插件
+## 自定义网关与方言插件
 
-标准协议（**Anthropic Messages**、**OpenAI Responses 含 WebSocket**、**OpenAI Chat Completions**、**Google Gemini**）开箱即用。对于网页版 AI 或自研私有网关，LIS 通过独立的 **JavaScript 方言包（`.zip`）** 在运行时解析，新增或升级解析器无需重编译主程序。
+标准协议（**Anthropic Messages**、**OpenAI Responses 含 WebSocket**、**OpenAI Chat Completions**、**Google Gemini**）开箱即用。对于自研内部网关或非标准流式接口，LIS 通过独立的 **JavaScript 方言包（`.zip`）** 在 QuickJS 沙箱内按需解析，新增或升级解析器无需重编译主程序。
 
 ![方言包由 manifest.json 和 index.js 组成，可在运行时加载](./docs/images/dialect-plugin.png)
 
-从 `0.30.7` 起，ChatGPT Web 与 Gemini Web 解析器拆分为独立插件包：
+官方主仓与安装包不内置任何具体商业网站方言：
 
-1. 获取 `web-chatgpt-*.zip` / `web-gemini-*.zip`，或在仓库根目录用自带示例一键打包：
+1. 参考仓库内的教学模板 [`dialects/example-sse.manifest.json`](./dialects/example-sse.manifest.json) 与 [`dialects/example-sse.js`](./dialects/example-sse.js) 编写自定义解析器（或获取外部社区 `.zip` 方言包），一键打包：
    ```bash
-   bash scripts/pack-dialects.sh   # 输出到 dist/dialects/
+   bash scripts/pack-dialects.sh   # 输出 dist/dialects/<id>-<version>.zip
    ```
 2. 在 **运行设置 → 方言插件（Dialects）** 点击「导入方言包（.zip）」，可随时查看源码、修改匹配域名/路径、启停或热升级。
-3. 将浏览器实际负责联网的进程加入「监听目标」并保存，新发起的网页对话即可与 CLI / IDE 调用同屏查看（不会导入历史网页聊天；网页未返回用量时 Token 显示为 `0` 或 `—`）。
+3. 将实际负责联网的客户端或浏览器进程加入「监听目标」并保存，新发起的对话即可与 CLI / IDE 调用同屏查看（接口未返回用量时 Token 显示为 `0` 或 `—`）。
 
 ---
 

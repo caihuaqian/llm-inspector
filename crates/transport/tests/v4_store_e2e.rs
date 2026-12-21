@@ -13,7 +13,7 @@ use llm_inspector_transport::observe::v4::{FlowMetas, V4Dialect, V4Dispatcher};
 
 const SESSION: &str = "c_7854d394b1037b8f";
 const URL: &str =
-    "https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&gsessionid=G1&SID=S1";
+    "https://proto.example.internal/v1/processSession?VER=8&gsessionid=G1&SID=S1";
 const IDLE: u64 = 10 * 60 * 1000 + 2_000; // conv 回收阈值（10 分钟）+ 一拍
 
 struct Rig {
@@ -24,28 +24,26 @@ struct Rig {
 }
 
 fn rig() -> Rig {
-    let dialects = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dialects");
-    // 125 号：官方默认路由表不再硬编码方言；测试里显式装配 web-gemini 路由
-    let source = std::fs::read_to_string(dialects.join("web-gemini.js")).unwrap();
+    let source = include_str!("fixtures/proto_stream_dialect.js");
     let rule = llm_inspector_runtime_config::RouteRule {
-        id: "dialect-web-gemini".into(),
+        id: "dialect-proto-fixture".into(),
         enabled: true,
         note: None,
         r#match: llm_inspector_runtime_config::RouteMatch {
-            hosts: vec!["geminiweb-pa.clients6.google.com".into()],
+            hosts: vec!["proto.example.internal".into()],
             methods: vec!["POST".into(), "GET".into()],
             path_prefix: Some("/v1/processSession".into()),
             ..Default::default()
         },
-        target: llm_inspector_runtime_config::RouteTarget::Dialect("web-gemini".into()),
+        target: llm_inspector_runtime_config::RouteTarget::Dialect("proto-fixture".into()),
         conversation_key: Some("query:gsessionid".into()),
-        source: Some("gemini.google.com".into()),
+        source: Some("proto.example.internal".into()),
         provider: Some("google".into()),
     };
     let dir = tempfile::tempdir().unwrap();
     let store = StoreEndpoint::Local(Store::open_with(dir.path(), StoreConfig::default()).unwrap());
     Rig {
-        d: V4Dispatcher::new(vec![V4Dialect::start(&rule, &source).unwrap()]),
+        d: V4Dispatcher::new(vec![V4Dialect::start(&rule, source).unwrap()]),
         store,
         dir,
         ts: 1_000,
@@ -58,7 +56,7 @@ fn metas() -> FlowMetas {
         (
             Some(42),
             Some("Edge Helper".into()),
-            "geminiweb-pa.clients6.google.com".into(),
+            "proto.example.internal".into(),
         ),
     )]
     .into()
@@ -699,7 +697,7 @@ fn first_turn_backfills_session_ref_from_response_and_links_second_turn() {
     r.tick(1_000);
 
     // 第 2 轮：换新 gsessionid，POST 携带第 1 轮服务端下发的会话 id
-    let url2 = "https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&gsessionid=G2&SID=S2";
+    let url2 = "https://proto.example.internal/v1/processSession?VER=8&gsessionid=G2&SID=S2";
     r.ts += 100;
     r.d.on_request(
         0,

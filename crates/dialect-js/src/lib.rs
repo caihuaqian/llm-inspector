@@ -216,29 +216,25 @@ mod tests {
         assert!(scan_dialects_dir(&dir.path().join("missing")).is_empty());
     }
 
-    /// 仓库里的方言不带任何 URL 声明：匹配规则只在 routes.json 里
+    /// 仓库里的教学模板方言不带任何写死的 URL 声明：匹配规则只在 manifest.json / routes.json 里
     #[test]
     fn repo_dialect_declares_no_urls() {
         let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dialects");
         let found = scan_dialects_dir(&js);
-        let gemini = found
+        let tpl = found
             .iter()
-            .find(|d| d.id == "web-gemini")
-            .expect("dialects/web-gemini.js");
+            .find(|d| d.id == "example-sse")
+            .expect("dialects/example-sse.js");
         assert!(
-            gemini.source.contains("export function createAccumulator"),
+            tpl.source.contains("export function createAccumulator"),
             "只导出解码器"
         );
         assert!(
-            !gemini.source.contains("export const meta"),
+            !tpl.source.contains("export const meta"),
             "不再在脚本里声明 meta"
         );
-        for url in [
-            "clients6.google.com",
-            "gemini.google.com",
-            "/v1/processSession",
-        ] {
-            assert!(!gemini.source.contains(url), "{url} 不该写死在脚本里");
+        for url in ["chat.example.internal", "/api/chat/stream"] {
+            assert!(!tpl.source.contains(url), "{url} 不该写死在脚本里");
         }
     }
 }

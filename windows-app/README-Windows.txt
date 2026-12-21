@@ -15,9 +15,8 @@ LLM Inspector for Windows (x64) - 快速上手指南 / Quick Start Guide
    (2) 添加目标进程：在「监听规则」中添加进程名，例如：
        `msedge`、`chrome`、`codex`、`claude`、`ollama`（无需带 `.exe`，保存后对新连接即时生效；
        浏览器如已有长连接，刷新页面或重开浏览器即可）。
-   (3) 可选网页方言插件：标准 LLM API（Anthropic / OpenAI / Gemini）开箱即用；如需解析网页版
-       ChatGPT 或 Gemini 对话，请下载独立方言包（`web-chatgpt-*.zip` / `web-gemini-*.zip`），
-       在「方言插件」卡片点击「导入插件 (.zip)」导入。
+   (3) 可选方言插件：标准 LLM API（Anthropic / OpenAI / Gemini）开箱即用；如需解析自研内部网关或
+       自定义流式协议，可在「方言插件」卡片点击「导入插件 (.zip)」加载外部方言插件包。
 
 --------------------------------------------------------------------
 
@@ -35,9 +34,9 @@ LLM Inspector for Windows (x64) - 快速上手指南 / Quick Start Guide
        `NODE_EXTRA_CA_CERTS` for Node.js / Electron agents such as Claude Code, then restart the target app).
    (2) Add Target Processes: Add process names such as `msedge`, `chrome`, `codex`, `claude`, `ollama`.
        Refresh existing browser tabs or restart the target app so new TCP connections enter capture.
-   (3) Optional Web Dialect Plugins: Standard LLM APIs (Anthropic / OpenAI / Gemini) work out of the box.
-       To inspect ChatGPT Web or Gemini Web conversations, download the standalone dialect plugin
-       (`web-chatgpt-*.zip` / `web-gemini-*.zip`) and click "Import Plugin (.zip)" under Dialect Plugins.
+   (3) Optional Dialect Plugins: Standard LLM APIs (Anthropic / OpenAI / Gemini) work out of the box.
+       To inspect custom internal gateways or non-standard streaming protocols, click
+       "Import Plugin (.zip)" under Dialect Plugins to load an external `.zip` dialect package.
 
 --------------------------------------------------------------------
 
