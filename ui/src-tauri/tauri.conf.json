@@ -30,7 +30,8 @@
     ],
     "icon": [
       "icons/app-icon.png",
-      "icons/AppIcon.icns"
+      "icons/AppIcon.icns",
+      "icons/icon.ico"
     ],
     "macOS": {
       "minimumSystemVersion": "12.0",

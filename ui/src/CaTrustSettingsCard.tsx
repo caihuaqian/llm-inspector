@@ -72,7 +72,8 @@ export function CaTrustSettingsCard() {
   }
 
   if (!state) return null
-  const isMac = state.platform === 'macos'
+  const canManage = state.platform === 'macos' || state.platform === 'windows'
+  const isWin = state.platform === 'windows'
   const shortFp = state.fingerprint ? `${state.fingerprint.slice(0, 16)}…` : ''
 
   return (
@@ -93,7 +94,7 @@ export function CaTrustSettingsCard() {
 
         <div className="rule-list">
           <div className="rule-row" style={{ flexWrap: 'wrap', rowGap: 6 }}>
-            {isMac ? (
+            {canManage ? (
               state.system_trusted ? (
                 <Popconfirm
                   title={t('caTrust.removeConfirmTitle')}
@@ -113,8 +114,8 @@ export function CaTrustSettingsCard() {
             ) : (
               <Switch size="small" checked={false} disabled />
             )}
-            <strong>{t('caTrust.systemRowTitle')}</strong>
-            {isMac ? (
+            <strong>{t(isWin ? 'caTrust.systemRowTitleWin' : 'caTrust.systemRowTitle')}</strong>
+            {canManage ? (
               state.system_trusted
                 ? <Tag variant="filled" color="green">{t('caTrust.statusTrusted')}</Tag>
                 : <Tag variant="filled" color="gold">{t('caTrust.statusUntrusted')}</Tag>
@@ -128,7 +129,7 @@ export function CaTrustSettingsCard() {
             </Tooltip>
           </div>
 
-          {isMac && (
+          {canManage && (
             <div className="rule-row" style={{ flexWrap: 'wrap', rowGap: 6 }}>
               <Switch
                 size="small"
@@ -155,7 +156,7 @@ export function CaTrustSettingsCard() {
         </div>
 
         <div className="settings-row" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <span className="cc-meta">{t('caTrust.cliExportHintPrefix')}<code>~/.zshrc</code>{t('caTrust.cliExportHintSuffix')}</span>
+          <span className="cc-meta">{t('caTrust.cliExportHintPrefix')}<code>{isWin ? '$PROFILE' : '~/.zshrc'}</code>{t('caTrust.cliExportHintSuffix')}</span>
           <code className="mono cc-meta" style={{ userSelect: 'all' }}>{state.shell_export}</code>
           <Button size="small" icon={copied ? <CheckOutlined /> : <CopyOutlined />} onClick={() => void onCopyExport()}>
             {copied ? t('common.copied') : t('common.copy')}

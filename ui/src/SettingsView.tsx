@@ -73,7 +73,7 @@ export function SettingsView() {
   const [platform, setPlatform] = useState<Platform>('macos')
   const [routesRefreshKey, setRoutesRefreshKey] = useState(0)
   const isLinux = platform === 'linux'
-  const backendWord = isLinux ? t('settings.backendLinux') : t('settings.backendMacos')
+  const backendWord = platform === 'macos' ? t('settings.backendMacos') : t('settings.backendLinux')
   const timeFmt = (ts: number) => new Date(ts).toLocaleTimeString(i18n.resolvedLanguage ?? 'zh-CN', { hour12: false })
   const pollTimer = useRef<number | null>(null)
 

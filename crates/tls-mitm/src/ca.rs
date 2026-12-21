@@ -81,7 +81,9 @@ pub struct CaStore {
 
 impl CaStore {
     pub fn default_dir() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".into());
         Path::new(&home).join(".llm-inspector").join("ca")
     }
 

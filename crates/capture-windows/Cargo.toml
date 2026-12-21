@@ -1,0 +1,31 @@
+[package]
+name = "llm-inspector-capture-windows"
+description = "Windows 瘦特权捕获前端：WinDivert 2.2 + tcp-reassembly SYN 门控 + Named Pipe IPC（132 号）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "lis-capture-windows"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+llm-inspector-capture-ipc = { path = "../capture-ipc" }
+llm-inspector-runtime-config.workspace = true
+llm-inspector-tcp-reassembly.workspace = true
+tokio.workspace = true
+windivert = "0.6.0"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

@@ -16,15 +16,22 @@
 pub mod ipc;
 
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result, anyhow};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, anyhow};
+#[cfg(unix)]
 use llm_inspector_capture_core::{
-    CaptureBackend, CaptureFilter, CaptureSession, CapturedConnection, CapturedStream,
-    ConnectionId, Destination, ProcessIdentity,
+    CapturedStream, ConnectionId, Destination, ProcessIdentity,
 };
+use llm_inspector_capture_core::{CaptureBackend, CaptureFilter, CaptureSession, CapturedConnection};
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
 pub struct SpikeBackend {
@@ -50,6 +57,7 @@ impl SpikeBackend {
     }
 }
 
+#[cfg(unix)]
 fn filter_actions(filter: &CaptureFilter) -> Vec<String> {
     match filter {
         CaptureFilter::Pid(pid) => vec![pid.to_string()],
@@ -60,6 +68,14 @@ fn filter_actions(filter: &CaptureFilter) -> Vec<String> {
     }
 }
 
+#[cfg(not(unix))]
+impl CaptureBackend for SpikeBackend {
+    async fn start(&self, _filter: CaptureFilter) -> Result<CaptureSession> {
+        Err(anyhow!("SpikeBackend 仅用于 macOS/Unix 研发环境"))
+    }
+}
+
+#[cfg(unix)]
 impl CaptureBackend for SpikeBackend {
     async fn start(&self, filter: CaptureFilter) -> Result<CaptureSession> {
         // 双实例防呆（2026-12-05 事故）：旧实例活着时，两边的 File::create 会互踩
@@ -134,6 +150,7 @@ impl CaptureBackend for SpikeBackend {
     }
 }
 
+#[cfg(unix)]
 async fn hold_control(mut control: UnixStream) {
     // 挂住控制通道直到对端关闭（扩展停止）
     let mut sink = [0u8; 512];
@@ -146,6 +163,7 @@ async fn hold_control(mut control: UnixStream) {
     tracing::debug!("控制通道关闭");
 }
 
+#[cfg(unix)]
 async fn send_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
     stream
         .write_all(&(payload.len() as u32).to_be_bytes())
@@ -153,6 +171,7 @@ async fn send_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<
     stream.write_all(payload).await
 }
 
+#[cfg(unix)]
 async fn read_frame(stream: &mut UnixStream) -> std::io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
     match stream.read_exact(&mut len_buf).await {
@@ -173,6 +192,7 @@ pub enum FlowOutcome {
 }
 
 /// 每条 flow 连接：读 NewFlow 握手 → TCP 产出 CapturedConnection / UDP 直通中继。
+#[cfg(unix)]
 async fn handle_flow(mut stream: UnixStream, next_id: Arc<AtomicU64>) -> Option<FlowOutcome> {
     let frame = match read_frame(&mut stream).await {
         Ok(Some(f)) => f,
@@ -194,6 +214,7 @@ async fn handle_flow(mut stream: UnixStream, next_id: Arc<AtomicU64>) -> Option<
     }
 }
 
+#[cfg(unix)]
 fn tcp_connection(
     host: String,
     port: u32,
@@ -224,6 +245,7 @@ fn tcp_connection(
 }
 
 /// UDP 请求-响应直通（DNS 场景足够；scratch listener 验证过的模式）。
+#[cfg(unix)]
 async fn udp_relay(mut stream: UnixStream) {
     let socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
         Ok(s) => s,
@@ -260,6 +282,7 @@ async fn udp_relay(mut stream: UnixStream) {
     }
 }
 
+#[cfg(unix)]
 async fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
     stream
         .write_all(&(payload.len() as u32).to_be_bytes())

@@ -77,6 +77,7 @@ impl Clone for RemoteStore {
 
 impl RemoteStore {
     /// 连 agent（data_dir/agent.sock）。连不上返回 None（调用方回退本地 Store）。
+    #[cfg(unix)]
     pub fn connect(data_dir: &Path) -> Option<Self> {
         let path = agent_socket_path(data_dir);
         // sysext 的 blobs 直写本地目录（内容寻址，与 agent 共目录不冲突）
@@ -97,6 +98,11 @@ impl RemoteStore {
             blobs_dir,
             dropped,
         })
+    }
+
+    #[cfg(not(unix))]
+    pub fn connect(_data_dir: &Path) -> Option<Self> {
+        None
     }
 
     pub fn send(&self, ev: StoreEvent) {
@@ -125,6 +131,7 @@ impl RemoteStore {
 }
 
 /// 发送线程：序列化 → 帧 → socket；断连重连（2s），断连期丢弃
+#[cfg(unix)]
 fn writer_loop(
     initial: std::os::unix::net::UnixStream,
     path: std::path::PathBuf,
@@ -175,6 +182,7 @@ fn writer_loop(
 
 /// agent 侧服务：监听 socket，收帧 → StoreEvent → 本地 Store。
 /// 一个 agent 服务一个 sysext（单客户端循环 accept）。
+#[cfg(unix)]
 pub fn serve_agent(data_dir: &Path) -> anyhow::Result<()> {
     let path = agent_socket_path(data_dir);
     let _ = std::fs::remove_file(&path); // 旧 socket 残留
@@ -217,6 +225,14 @@ pub fn serve_agent(data_dir: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn serve_agent(_data_dir: &Path) -> anyhow::Result<()> {
+    let _ = frame::STORE_EVENT;
+    let _ = frame::encode;
+    let _ = frame::decode::<std::io::Empty>;
+    anyhow::bail!("serve_agent UDS 服务仅用于 Unix 平台")
 }
 
 /// 75 号 Phase 1：Store 端点切换器——观察侧代码只持有这个，
@@ -286,7 +302,9 @@ impl StoreEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::net::{UnixListener, UnixStream};
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     fn cfg() -> crate::store::SamplesCfg {
@@ -297,6 +315,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn remote_policy_is_sent_and_shared_between_clones() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -328,6 +347,7 @@ mod tests {
         store.close();
     }
 
+    #[cfg(unix)]
     #[test]
     fn reconnect_survives_idle_uses_original_path_and_restores_policy() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();

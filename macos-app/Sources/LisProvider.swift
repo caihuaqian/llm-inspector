@@ -42,6 +42,20 @@ private final class ReadyContinuationBox {
     }
 }
 
+/// 121 号方案 B+C：一次性原子门闩，彻底替代 `try await tcpFlow.open` 的隐式 Swift async continuation，
+/// 防止 macOS NetworkExtension 在对端并发重置流时二次触发 completionHandler 踩已释放的 AsyncTask (SIGSEGV 0x28)。
+private final class OnceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    func tryFire() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if fired { return false }
+        fired = true
+        return true
+    }
+}
+
 private let lisReadyTrampoline: LisReadyCallback = { ctx, flowId, verdict in
     guard let ctx else { return }
     let box = Unmanaged<ReadyContinuationBox>.fromOpaque(ctx).takeRetainedValue()
@@ -177,14 +191,20 @@ class TransparentProxyProvider: NETransparentProxyProvider {
                 Self.closeRefused(tcpFlow)
                 return
             }
-            do {
-                try await tcpFlow.open(withLocalEndpoint: nil)
-                FlowPump.attach(flow: tcpFlow, fd: pumpFd, flowId: flowId)
-            } catch {
-                close(pumpFd)
-                log.error("flow error: \(String(describing: error), privacy: .public)")
-                tcpFlow.closeReadWithError(error)
-                tcpFlow.closeWriteWithError(error)
+            let openGate = OnceGate()
+            tcpFlow.open(withLocalEndpoint: nil) { error in
+                guard openGate.tryFire() else {
+                    log.warning("[121-GUARD] duplicate tcpFlow.open completion ignored flow#\(flowId) err=\(String(describing: error), privacy: .public)")
+                    return
+                }
+                if let error {
+                    close(pumpFd)
+                    log.error("flow error: \(String(describing: error), privacy: .public)")
+                    tcpFlow.closeReadWithError(error)
+                    tcpFlow.closeWriteWithError(error)
+                } else {
+                    FlowPump.attach(flow: tcpFlow, fd: pumpFd, flowId: flowId)
+                }
             }
         }
         return true

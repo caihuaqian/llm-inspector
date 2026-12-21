@@ -5,7 +5,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agent_receives_metadata_and_forwards_a_real_request() {
+    #[cfg(unix)]
     let dir = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(not(unix))]
+    let dir = tempfile::tempdir().unwrap();
     llm_inspector_tls_mitm::CaStore::new(dir.path().join("ca"))
         .init_at()
         .unwrap();
@@ -36,9 +39,7 @@ async fn agent_receives_metadata_and_forwards_a_real_request() {
             .await
             .unwrap();
     });
-    let mut pipe = tokio::net::UnixStream::connect(ipc::socket_path(dir.path()))
-        .await
-        .unwrap();
+    let mut pipe = ipc::connect_endpoint(dir.path()).await.unwrap();
     ipc::open_flow(
         &mut pipe,
         &ipc::FlowOpen {
@@ -65,12 +66,11 @@ async fn agent_receives_metadata_and_forwards_a_real_request() {
     server.await.unwrap();
     // 第二个实例不得接管仍存活实例的套接字或数据库。
     assert!(llm_inspector_runtime::run(dir.path()).await.is_err());
+    #[cfg(unix)]
     assert!(ipc::socket_path(dir.path()).exists());
     // 暂停时拒绝新的观测握手，捕获侧可在未交付应用字节时走直连。
     std::fs::write(dir.path().join("agent.paused"), b"").unwrap();
-    let mut paused_pipe = tokio::net::UnixStream::connect(ipc::socket_path(dir.path()))
-        .await
-        .unwrap();
+    let mut paused_pipe = ipc::connect_endpoint(dir.path()).await.unwrap();
     let rejected = tokio::time::timeout(
         Duration::from_secs(3),
         ipc::open_flow(

@@ -28,6 +28,105 @@ pub fn socket_path(dir: &Path) -> PathBuf {
     dir.join("agent-flow.sock")
 }
 
+/// Windows Named Pipe 名称：基于规范化 `data_dir` 计算稳定 64 位散列，
+/// 既允许同一机器多个隔离测试目录并发运行，也保证普通用户宿主与提权捕获前端推导出同一端点。
+pub fn pipe_name(dir: &Path) -> String {
+    let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let norm = resolved
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in norm.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!(r"\\.\pipe\lis-agent-flow-{hash:016x}")
+}
+
+#[cfg(unix)]
+pub struct IpcListener {
+    inner: tokio::net::UnixListener,
+}
+
+#[cfg(unix)]
+impl IpcListener {
+    pub fn bind(dir: &Path) -> io::Result<Self> {
+        let path = socket_path(dir);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        let inner = tokio::net::UnixListener::bind(&path)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Self { inner })
+    }
+
+    pub async fn accept(&mut self) -> io::Result<tokio::net::UnixStream> {
+        let (stream, _) = self.inner.accept().await?;
+        Ok(stream)
+    }
+}
+
+#[cfg(unix)]
+pub async fn connect_endpoint(dir: &Path) -> io::Result<tokio::net::UnixStream> {
+    tokio::net::UnixStream::connect(socket_path(dir)).await
+}
+
+#[cfg(windows)]
+pub struct IpcListener {
+    name: String,
+    next: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+#[cfg(windows)]
+impl IpcListener {
+    pub fn bind(dir: &Path) -> io::Result<Self> {
+        let name = pipe_name(dir);
+        let next = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .in_buffer_size(65536)
+            .out_buffer_size(65536)
+            .create(&name)?;
+        Ok(Self { name, next })
+    }
+
+    /// Cancel-safe inside `tokio::select!`: only `.connect().await` suspends;
+    /// replacement instance is pre-created immediately after a client attaches.
+    pub async fn accept(
+        &mut self,
+    ) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        self.next.connect().await?;
+        let replacement = tokio::net::windows::named_pipe::ServerOptions::new()
+            .reject_remote_clients(true)
+            .in_buffer_size(65536)
+            .out_buffer_size(65536)
+            .create(&self.name)?;
+        Ok(std::mem::replace(&mut self.next, replacement))
+    }
+}
+
+#[cfg(windows)]
+pub async fn connect_endpoint(
+    dir: &Path,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    let name = pipe_name(dir);
+    let mut attempts = 0u32;
+    loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(&name) {
+            Ok(client) => return Ok(client),
+            // ERROR_PIPE_BUSY = 231
+            Err(e) if e.raw_os_error() == Some(231) && attempts < 100 => {
+                attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     stream: &mut W,
     kind: u8,

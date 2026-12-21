@@ -159,7 +159,8 @@ fn rule_matches(r: &CompiledRule, input: &ProcInput<'_>) -> bool {
         RuleMode::Name => input
             .exe
             .and_then(basename)
-            .map(|b| r.literal.as_deref() == Some(b))
+            .zip(r.literal.as_deref())
+            .map(|(b, lit)| name_matches(b, lit))
             .unwrap_or(false),
         RuleMode::Pid => r.pid == Some(input.pid),
         RuleMode::Path => input
@@ -174,7 +175,32 @@ fn rule_matches(r: &CompiledRule, input: &ProcInput<'_>) -> bool {
 }
 
 fn basename(path: &str) -> Option<&str> {
-    path.rsplit('/').next().filter(|s| !s.is_empty())
+    #[cfg(windows)]
+    {
+        path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty())
+    }
+    #[cfg(not(windows))]
+    {
+        path.rsplit('/').next().filter(|s| !s.is_empty())
+    }
+}
+
+fn name_matches(base: &str, lit: &str) -> bool {
+    #[cfg(windows)]
+    {
+        if base.eq_ignore_ascii_case(lit) {
+            return true;
+        }
+        // Windows 用户常直接输入 `msedge` / `codex`（省略 `.exe`），自动兼容
+        if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+            return base[..base.len() - 4].eq_ignore_ascii_case(lit);
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        base == lit
+    }
 }
 
 #[cfg(test)]

@@ -634,6 +634,7 @@ fn generic_call_row_written() {
 
 use llm_inspector_trace_store::{Store, StoreEvent};
 
+#[cfg(unix)]
 #[test]
 fn remote_store_bridge_roundtrip() {
     let dir = tempfile::tempdir().unwrap();

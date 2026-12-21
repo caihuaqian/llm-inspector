@@ -362,6 +362,7 @@
     "removeConfirmTitle": "移除本地根证书信任？",
     "removeConfirmDesc": "移除后浏览器与桌面应用的 HTTPS 流量将无法解密观测。",
     "systemRowTitle": "系统根证书（登录钥匙串）",
+    "systemRowTitleWin": "系统根证书（当前用户根证书库）",
     "statusTrusted": "已信任",
     "statusUntrusted": "未信任",
     "statusManual": "手动信任",

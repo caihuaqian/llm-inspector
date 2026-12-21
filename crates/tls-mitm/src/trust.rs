@@ -74,14 +74,28 @@ pub fn is_system_ca_trusted(ca_pem: &Path) -> bool {
             .output()
             .is_ok_and(|o| o.status.success())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let Some(thumb) = pem_sha1_thumbprint(ca_pem) else {
+            return false;
+        };
+        win_hidden_cmd("certutil")
+            .args(["-user", "-verifystore", "Root", &thumb])
+            .output()
+            .is_ok_and(|o| o.status.success())
+            || win_hidden_cmd("certutil")
+                .args(["-verifystore", "Root", &thumb])
+                .output()
+                .is_ok_and(|o| o.status.success())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = ca_pem;
         false
     }
 }
 
-/// 显式信任本地根证书（用户域 login.keychain-db，免 sudo，系统自行弹密码/指纹确认框）。
+/// 显式信任本地根证书（macOS 用户域 login.keychain-db / Windows LocalMachine 或 CurrentUser Root）。
 pub fn trust_system_ca(ca_pem: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -103,10 +117,36 @@ pub fn trust_system_ca(ca_pem: &Path) -> Result<()> {
             )
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        // 管理员上下文优先写 LocalMachine\Root（免模态阻塞弹窗），非提权回退 CurrentUser\Root
+        if let Ok(machine_out) = win_hidden_cmd("certutil")
+            .args(["-addstore", "-f", "Root"])
+            .arg(ca_pem)
+            .output()
+        {
+            if machine_out.status.success() {
+                return Ok(());
+            }
+        }
+        let out = win_hidden_cmd("certutil")
+            .args(["-user", "-addstore", "Root"])
+            .arg(ca_pem)
+            .output()
+            .context("执行 certutil -user -addstore Root 失败")?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            bail!(
+                "信任根证书未完成（exit {:?}，可能取消了系统安全确认框）",
+                out.status.code()
+            )
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = ca_pem;
-        bail!("当前仅支持在 macOS 设置页直接写入钥匙串信任")
+        bail!("当前平台暂不支持从设置页直接写入系统根证书信任")
     }
 }
 
@@ -128,10 +168,28 @@ pub fn untrust_system_ca(ca_pem: &Path) -> Result<()> {
             bail!("移除根证书信任失败（exit {:?}）", status.code())
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if !is_system_ca_trusted(ca_pem) {
+            return Ok(());
+        }
+        let thumb = pem_sha1_thumbprint(ca_pem).context("解析 CA PEM 指纹失败")?;
+        let _ = win_hidden_cmd("certutil")
+            .args(["-delstore", "Root", &thumb])
+            .output();
+        let _ = win_hidden_cmd("certutil")
+            .args(["-user", "-delstore", "Root", &thumb])
+            .output();
+        if !is_system_ca_trusted(ca_pem) {
+            Ok(())
+        } else {
+            bail!("移除根证书信任未完全生效（请以管理员权限重试或在 certmgr.msc 中移除）")
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = ca_pem;
-        bail!("当前仅支持在 macOS 设置页直接移除钥匙串信任")
+        bail!("当前平台暂不支持从设置页直接移除系统根证书信任")
     }
 }
 
@@ -148,13 +206,36 @@ pub fn get_launchctl_node_ca() -> Option<String> {
         let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (!val.is_empty()).then_some(val)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let out = win_hidden_cmd("reg")
+            .args(["query", r"HKCU\Environment", "/v", "NODE_EXTRA_CA_CERTS"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("NODE_EXTRA_CA_CERTS") {
+                if let Some((_, rest)) = trimmed.split_once("REG_SZ")
+                    .or_else(|| trimmed.split_once("REG_EXPAND_SZ"))
+                {
+                    let val = rest.trim().to_string();
+                    return (!val.is_empty()).then_some(val);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         None
     }
 }
 
-/// 同步 macOS `launchctl` 会话中的 `NODE_EXTRA_CA_CERTS`。
+/// 同步桌面会话中的 `NODE_EXTRA_CA_CERTS`（macOS `launchctl` / Windows `HKCU\Environment`）。
 /// 若存在用户自定义的其他路径，返回 `Ok(Some(custom_path))` 且不改写。
 pub fn sync_node_ca_env(ca_pem: &Path, enabled: bool) -> Result<Option<String>> {
     #[cfg(target_os = "macos")]
@@ -185,10 +266,114 @@ pub fn sync_node_ca_env(ca_pem: &Path, enabled: bool) -> Result<Option<String>> 
             EnvAction::Noop => Ok(None),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let cur = get_launchctl_node_ca();
+        match decide_node_env_action(cur.as_deref(), ca_pem, enabled) {
+            EnvAction::ConflictCustom(custom) => Ok(Some(custom)),
+            EnvAction::Set(val) => {
+                let out = win_hidden_cmd("reg")
+                    .args([
+                        "add",
+                        r"HKCU\Environment",
+                        "/v",
+                        "NODE_EXTRA_CA_CERTS",
+                        "/t",
+                        "REG_SZ",
+                        "/d",
+                        &val,
+                        "/f",
+                    ])
+                    .output()
+                    .context("执行 reg add HKCU\\Environment 失败")?;
+                if !out.status.success() {
+                    bail!("写入用户环境变量失败：{:?}", out.status.code());
+                }
+                broadcast_win_env_change();
+                Ok(None)
+            }
+            EnvAction::Unset => {
+                let out = win_hidden_cmd("reg")
+                    .args([
+                        "delete",
+                        r"HKCU\Environment",
+                        "/v",
+                        "NODE_EXTRA_CA_CERTS",
+                        "/f",
+                    ])
+                    .output()
+                    .context("执行 reg delete HKCU\\Environment 失败")?;
+                if !out.status.success() {
+                    bail!("清理用户环境变量失败：{:?}", out.status.code());
+                }
+                broadcast_win_env_change();
+                Ok(None)
+            }
+            EnvAction::Noop => Ok(None),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (ca_pem, enabled);
         Ok(None)
+    }
+}
+
+/// 解析 PEM 第一张证书的 DER 并计算 SHA-1 hex 指纹（供 Windows `certutil` 精确核验与移除）。
+pub fn pem_sha1_thumbprint(ca_pem: &Path) -> Option<String> {
+    use base64::Engine;
+    use sha1::{Digest, Sha1};
+    let text = std::fs::read_to_string(ca_pem).ok()?;
+    let mut b64 = String::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with("-----BEGIN CERTIFICATE-----") {
+            inside = true;
+            continue;
+        }
+        if l.starts_with("-----END CERTIFICATE-----") {
+            break;
+        }
+        if inside {
+            b64.push_str(l);
+        }
+    }
+    if b64.is_empty() {
+        return None;
+    }
+    let der = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let digest = Sha1::digest(&der);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(target_os = "windows")]
+fn win_hidden_cmd(program: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(target_os = "windows")]
+fn broadcast_win_env_change() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    };
+    let env_wide: Vec<u16> = "Environment\0".encode_utf16().collect();
+    let mut result: usize = 0;
+    // SAFETY: broadcasting standard WM_SETTINGCHANGE with null-terminated UTF-16 "Environment".
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            env_wide.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            1000,
+            &mut result,
+        );
     }
 }
 

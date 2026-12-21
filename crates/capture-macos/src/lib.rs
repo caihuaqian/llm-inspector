@@ -1,5 +1,7 @@
 //! 系统扩展的轻量捕获入口：规则判断、逐流 IPC、失败时原字节直连。
 //! TLS、协议解析、插件和存储均运行于用户态 agent。
+#![cfg(target_os = "macos")]
+
 mod diagnostics;
 pub mod runtime_config;
 use llm_inspector_capture_core::Destination;

@@ -103,9 +103,10 @@ fn store() -> CaStore {
 }
 
 fn base() -> std::path::PathBuf {
-    std::env::var("HOME")
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|h| std::path::PathBuf::from(h).join(".llm-inspector"))
-        .unwrap_or_else(|_| ".".into())
+        .unwrap_or_else(|| ".".into())
 }
 
 /// 透明捕获主循环（10 号：SpikeBackend 研发后端 + 观测管道 + JSONL 落盘）。
@@ -131,9 +132,7 @@ async fn run_capture(
         llm_inspector_tls_mitm::CLIENT_ALPN,
     ));
 
-    let base = std::env::var("HOME")
-        .map(|h| std::path::PathBuf::from(h).join(".llm-inspector"))
-        .unwrap_or_else(|_| ".".into());
+    let base = base();
     let jsonl = base.join("traces.jsonl");
     let sqlite = llm_inspector_trace_store::remote::StoreEndpoint::Local(
         llm_inspector_trace_store::Store::open_with(&base, cfg).context("打开 trace-store 失败")?,
@@ -330,12 +329,7 @@ async fn main() -> Result<()> {
             run_capture(filter, bpf_obj, cfg).await
         }
         Command::Runtime { data_dir } => {
-            let dir = data_dir.unwrap_or_else(|| {
-                std::env::var_os("HOME")
-                    .map(std::path::PathBuf::from)
-                    .map(|h| h.join(".llm-inspector"))
-                    .unwrap_or_default()
-            });
+            let dir = data_dir.unwrap_or_else(base);
             std::fs::create_dir_all(&dir)?;
             return llm_inspector_runtime::run(&dir).await;
         }

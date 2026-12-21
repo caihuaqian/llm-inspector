@@ -59,8 +59,13 @@ pub fn run() {
             let separator = PredefinedMenuItem::separator(app)?;
             let menu = Menu::with_items(app, &[&open, &separator, &state, &pause, &login, &quit])?;
             let login_action = login.clone();
-            TrayIconBuilder::with_id("inspector")
-                .icon_templated(tauri::include_image!("icons/status-template.png"))
+            let tray_builder = TrayIconBuilder::with_id("inspector");
+            #[cfg(target_os = "macos")]
+            let tray_builder =
+                tray_builder.icon_templated(tauri::include_image!("icons/status-template.png"));
+            #[cfg(not(target_os = "macos"))]
+            let tray_builder = tray_builder.icon(tauri::include_image!("icons/32x32.png"));
+            tray_builder
                 .tooltip("LLM Inspector · 正在启动")
                 .menu(&menu)
                 .show_menu_on_left_click(true)

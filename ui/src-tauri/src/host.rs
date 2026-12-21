@@ -23,6 +23,7 @@ impl Options {
     pub fn parse(arguments: impl Iterator<Item = String>) -> anyhow::Result<Self> {
         let mut options = Self {
             directory: std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from)
                 .ok_or_else(|| anyhow::anyhow!("无法确定用户目录"))?
                 .join(".llm-inspector"),
@@ -213,6 +214,9 @@ impl Host {
         });
         let host = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
+            let mut seen_alive_once = false;
+            let mut stale_secs: u32 = 0;
+            let recovering = Arc::new(AtomicBool::new(false));
             loop {
                 if host.stopping.load(Ordering::Relaxed) {
                     break;
@@ -231,6 +235,35 @@ impl Host {
                             .ok()
                             .and_then(|t| t.elapsed().ok())
                             .is_some_and(|age| age < Duration::from_secs(4));
+                    if capture_alive {
+                        seen_alive_once = true;
+                        stale_secs = 0;
+                    } else if seen_alive_once
+                        && status.running
+                        && !recovering.load(Ordering::Relaxed)
+                    {
+                        stale_secs = stale_secs.saturating_add(1);
+                        // 121 号方案 A：曾正常工作的捕获扩展/前端若心跳连续中断满 10s，自动重拉隧道会话恢复
+                        if stale_secs >= 10 {
+                            stale_secs = 0;
+                            recovering.store(true, Ordering::Relaxed);
+                            host.record("看门狗检测到 capture-status.json 心跳超时（>=10s），自动请求重拉捕获会话");
+                            let recover_host = Arc::clone(&host);
+                            let recover_flag = Arc::clone(&recovering);
+                            tauri::async_runtime::spawn(async move {
+                                match crate::platform::start(&recover_host.options.directory).await {
+                                    Ok(()) => {
+                                        recover_host.phase("观测服务正常 · 等待捕获扩展");
+                                        recover_host.record("看门狗重拉捕获会话请求已完成");
+                                    }
+                                    Err(err) => {
+                                        recover_host.record(&format!("看门狗重拉捕获会话失败：{err:#}"));
+                                    }
+                                }
+                                recover_flag.store(false, Ordering::Relaxed);
+                            });
+                        }
+                    }
                     if !status.running {
                         text = "观测服务已停止，请重新启动应用".into();
                     } else if !services.api.is_running() {

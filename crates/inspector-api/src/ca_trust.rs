@@ -42,6 +42,12 @@ pub(crate) fn snapshot(base: &Path) -> Result<Value, String> {
         .filter(|v| !v.is_empty() && *v != expected)
         .map(str::to_string);
 
+    let shell_export = if cfg!(target_os = "windows") {
+        format!("$env:NODE_EXTRA_CA_CERTS=\"{}\"", ca_pem.display())
+    } else {
+        format!("export NODE_EXTRA_CA_CERTS=\"{}\"", ca_pem.display())
+    };
+
     Ok(json!({
         "platform": std::env::consts::OS,
         "ca_pem": expected,
@@ -51,7 +57,7 @@ pub(crate) fn snapshot(base: &Path) -> Result<Value, String> {
         "launchctl_value": launchctl_val,
         "node_env_active": node_env_active,
         "custom_conflict": custom_conflict,
-        "shell_export": format!("export NODE_EXTRA_CA_CERTS=\"{}\"", ca_pem.display()),
+        "shell_export": shell_export,
     }))
 }
 

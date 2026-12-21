@@ -80,7 +80,6 @@ impl RuntimeHandle {
         data_dir: &Path,
         cli: &runtime_config::CliOverrides,
     ) -> anyhow::Result<Self> {
-        use std::os::fd::AsRawFd;
         std::fs::create_dir_all(data_dir)?;
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -89,7 +88,7 @@ impl RuntimeHandle {
             .write(true)
             .open(data_dir.join("agent.lock"))?;
         // 获取独占锁后才允许改配置、清理自有端点；开发 CLI 同样遵守。
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if !try_lock_exclusive(&lock) {
             return Err(AlreadyRunning(data_dir.to_path_buf()).into());
         }
         let log = logging::RollingFile::new(data_dir.join("agent.log"), 50 * 1024 * 1024, 3);
@@ -141,15 +140,7 @@ impl RuntimeHandle {
         let (rx, obs) = observe::ObsSink::new(8192);
         let status: observe::FlowStatusSlot = Arc::new(std::sync::Mutex::new((0, Vec::new())));
         let mitm_bypass = llm_inspector_transport::mitm_bypass::load(data_dir)?;
-        let path = ipc::socket_path(data_dir);
-        if path.exists() {
-            std::fs::remove_file(&path)?;
-        }
-        let listener = tokio::net::UnixListener::bind(&path)?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        let mut listener = ipc::IpcListener::bind(data_dir)?;
         let gate_dir = data_dir.to_path_buf();
         let gate_rules = Arc::clone(&shared);
         let ctx = Arc::new(PipelineCtx {
@@ -231,7 +222,7 @@ impl RuntimeHandle {
                 tokio::select! {
                     _ = stopped.changed() => break Ok(()),
                     accepted = listener.accept() => {
-                        let (stream, _) = match accepted { Ok(v) => v, Err(e) => break Err(e.into()) };
+                        let stream = match accepted { Ok(v) => v, Err(e) => break Err(e.into()) };
                         if flows.len() >= 1024 || !worker_control.ready.load(Ordering::Relaxed) { continue; }
                         let ctx = Arc::clone(&ctx);
                         let id = NEXT_FLOW_ID.fetch_add(1, Ordering::Relaxed);
@@ -379,12 +370,44 @@ pub async fn run(data_dir: &Path) -> anyhow::Result<()> {
     }
 }
 
-async fn receive_connection(
-    mut stream: tokio::net::UnixStream,
+#[cfg(unix)]
+fn try_lock_exclusive(lock: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: valid file descriptor owned by `lock` for the lifetime of this call.
+    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+#[cfg(windows)]
+fn try_lock_exclusive(lock: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    // SAFETY: valid file handle owned by `lock` and zeroed OVERLAPPED for byte-0 exclusive lock.
+    let ok = unsafe {
+        LockFileEx(
+            lock.as_raw_handle() as _,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    ok != 0
+}
+
+async fn receive_connection<S>(
+    mut stream: S,
     ctx: Arc<PipelineCtx>,
     id: u64,
     paused: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     if paused {
         anyhow::bail!("observation paused");
     }

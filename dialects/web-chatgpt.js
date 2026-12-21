@@ -1,20 +1,17 @@
-// ChatGPT 网页版方言（v4）。emit 契约见 100 号工单 §4.1，实测分析见 124 号工单。
-// @default-route: {"match":{"hosts":["chatgpt.com"],"methods":["POST"],"path":"/backend-api/f/conversation"},"conversation_key":"flow","provider":"openai-web","source":"chatgpt.com"}
+// ChatGPT 网页版方言（v4, v1.1.0）。emit 契约见 100 号工单 §4.1，实测分析见 124 号工单。
+// @default-route: {"match":{"hosts":["chatgpt.com"],"methods":["POST"],"pathSuffix":["/backend-api/f/conversation","/backend-anon/f/conversation","/unauth-mweb/conversation/updates","/mweb/conversation/updates"]},"conversation_key":"flow","provider":"openai-web","source":"chatgpt.com"}
 //
-// 协议特征（基于 2026-12-18 实测 9 份 /backend-api/f/conversation FULL 样本）：
-//   POST body  JSON：{ action, model, conversation_id, parent_message_id, messages: [{ id, author, content, metadata }] }
-//   RESP body  SSE（event: delta_encoding / data: "v1"），event: delta 使用粘性 p / o（省略即沿用上一帧）：
-//                - p="" o="add"  v={ message }        切换当前消息上下文（role/content_type/recipient）
-//                - p="/message/content/parts/0" o="append"|"replace"|"truncate"  增量更新正文
-//                - p="" o="patch" v=[{ p, o, v }, ...] 批量子操作
-//                - p="/message/content/thoughts/<i>/summary"  推理摘要
-//                - data: {"type":"message_stream_complete"} / data: [DONE]  正常收尾
-//
-// 仅保留 role==="assistant" && content_type==="text" && recipient∈{"","all"} 的文本作为回答正文，
-// 跳过 tool / web.run 内部调用消息。
+// 兼容两套协议：
+// 1. 已登录 / 经典匿名网页版（POST /backend-api/f/conversation | /backend-anon/f/conversation）：
+//    - POST body JSON：{ action, model, conversation_id, parent_message_id, messages }
+//    - RESP body SSE（event: delta_encoding / data: "v1"），粘性 p / o 增量拼接
+// 2. 未登录访客 / mweb 架构（POST /unauth-mweb/conversation/updates | /mweb/conversation/updates）：
+//    - POST body x-www-form-urlencoded（或 JSON）：prompt=...&conversationState={"backendConversationId", "parentMessageId"}
+//    - RESP body NDJSON（application/vnd.openai.conversation-source+ndjson）：
+//        - {"type":"control","detail":{"kind":"conversation-id","conversationId":"..."}}
+//        - {"type":"content","messageId":"...","dil":{"fallbackMarkdown":"累积全文"},"markdown":"..."}
+//        - {"type":"end","version":2}
 
-// ChatGPT 网页版可能长时间思考 / 搜索 / 生图，流结束靠 message_stream_complete / [DONE] / onFlowClose，
-// IDLE 仅作挂死兜底（不能像 Gemini 那样设成 8s，否则 preamble 后工具调用期间会提前结案）
 const IDLE = 180000;
 
 function fmtBytes(n) {
@@ -24,9 +21,40 @@ function fmtBytes(n) {
   return `${n}B`;
 }
 
-function isExactConvPath(url) {
+function detectConvMode(url) {
   const path = String(url || "").split("?")[0].replace(/\/+$/, "");
-  return path.endsWith("/backend-api/f/conversation");
+  if (path.endsWith("/backend-api/f/conversation") || path.endsWith("/backend-anon/f/conversation")) {
+    return "sse";
+  }
+  if (path.endsWith("/unauth-mweb/conversation/updates") || path.endsWith("/mweb/conversation/updates")) {
+    return "ndjson";
+  }
+  return null;
+}
+
+function safeDecodeFormComponent(s) {
+  const plusReplaced = String(s || "").replace(/\+/g, " ");
+  try {
+    return decodeURIComponent(plusReplaced);
+  } catch {
+    return plusReplaced;
+  }
+}
+
+function parseFormUrlEncoded(raw) {
+  const out = {};
+  for (const pair of String(raw || "").split("&")) {
+    if (!pair) continue;
+    const eq = pair.indexOf("=");
+    if (eq === -1) {
+      out[safeDecodeFormComponent(pair)] = "";
+    } else {
+      const k = safeDecodeFormComponent(pair.slice(0, eq));
+      const v = safeDecodeFormComponent(pair.slice(eq + 1));
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 function extractPrompts(messages) {
@@ -65,16 +93,59 @@ function extractPrompts(messages) {
   return prompts;
 }
 
+function parseNdjsonRequest(rawBody) {
+  const trimmed = String(rawBody || "").trim();
+  let params = {};
+  if (trimmed.startsWith("{")) {
+    try { params = JSON.parse(trimmed); } catch { return null; }
+  } else {
+    params = parseFormUrlEncoded(rawBody);
+  }
+  let convState = {};
+  if (typeof params.conversationState === "string" && params.conversationState.trim()) {
+    try { convState = JSON.parse(params.conversationState); } catch {}
+  } else if (params.conversationState && typeof params.conversationState === "object") {
+    convState = params.conversationState;
+  }
+
+  const prompts = [];
+  if (typeof params.prompt === "string" && params.prompt.trim()) {
+    prompts.push(params.prompt);
+  }
+  let imgAtts = params.imageAttachments;
+  if (typeof imgAtts === "string" && imgAtts.trim().startsWith("[")) {
+    try { imgAtts = JSON.parse(imgAtts); } catch { imgAtts = null; }
+  }
+  if (Array.isArray(imgAtts)) {
+    for (const img of imgAtts) {
+      const name = img?.name || img?.fileName || "";
+      prompts.push(name ? `[图片: ${name}]` : "[图片]");
+    }
+  }
+
+  const model = typeof params.model === "string" && params.model
+    ? params.model
+    : (typeof convState.model === "string" ? convState.model : "");
+  const sessionRef = typeof convState.backendConversationId === "string" && convState.backendConversationId
+    ? convState.backendConversationId
+    : (typeof convState.conversationId === "string" ? convState.conversationId : "");
+  const rawParent = typeof convState.parentMessageId === "string" ? convState.parentMessageId : "";
+  const parentResponseRef = rawParent && rawParent !== "client-created-root" ? rawParent : "";
+
+  return { prompts, model, sessionRef, parentResponseRef };
+}
+
 export function createAccumulator(handlers) {
-  let round = null;        // { callId, flowId, tsStart }
-  let buf = "";            // 跨 chunk SSE 文本缓冲
+  let round = null;        // { callId, flowId, tsStart, mode }
+  let buf = "";            // 跨 chunk 文本缓冲（SSE 或 NDJSON）
   let curP = "", curO = "";
   let curRole = "", curCtype = "", curRecip = "", curMsgId = "";
-  let curText = "";        // 当前 assistant/text/all 消息文本
-  let segments = [];       // 本轮已切换走的非空 assistant/text/all 段落
+  let curText = "";        // 当前 assistant 消息累积文本
+  let segments = [];       // 本轮已切换走的非空 assistant 段落
   let thinking = [];       // 去重后的推理摘要
   let thinkingSet = new Set();
   let responseRef = null;
+  let ndSessionRef = "";   // NDJSON 响应流里下发的 conversationId（供首轮 call_end 回填）
   let lastTs = 0;
   let seq = 0;
 
@@ -87,6 +158,7 @@ export function createAccumulator(handlers) {
     thinking = [];
     thinkingSet = new Set();
     responseRef = null;
+    ndSessionRef = "";
     lastTs = 0;
   }
 
@@ -114,6 +186,7 @@ export function createAccumulator(handlers) {
       callId: round.callId,
       tsEnd: ts,
       responseRef,
+      ...(ndSessionRef ? { sessionRef: ndSessionRef } : {}),
       thinking: thinking.join("\n"),
       text,
       stopReason,
@@ -220,18 +293,118 @@ export function createAccumulator(handlers) {
     }
   }
 
+  function handleNdjsonLine(line, ts) {
+    const raw = line.trim();
+    if (!raw) return;
+    let obj;
+    try { obj = JSON.parse(raw); } catch {
+      handlers.emit(JSON.stringify({ type: "error" }));
+      return;
+    }
+    if (!obj || typeof obj !== "object") return;
+
+    if (obj.type === "control") {
+      const d = obj.detail || {};
+      if (typeof d.conversationId === "string" && d.conversationId) {
+        ndSessionRef = d.conversationId;
+      }
+      if (typeof d.messageId === "string" && d.messageId && !responseRef) {
+        responseRef = d.messageId;
+      }
+      return;
+    }
+
+    if (obj.type === "state") {
+      if (!ndSessionRef && obj.conversationState) {
+        let cs = obj.conversationState;
+        if (typeof cs === "string") {
+          try { cs = JSON.parse(cs); } catch { cs = null; }
+        }
+        if (cs && typeof cs.backendConversationId === "string" && cs.backendConversationId) {
+          ndSessionRef = cs.backendConversationId;
+        }
+      }
+      return;
+    }
+
+    if (obj.type === "content") {
+      const mid = typeof obj.messageId === "string" ? obj.messageId : "";
+      if (mid) {
+        if (curMsgId && curMsgId !== mid && curText.trim()) {
+          segments.push(curText.trim());
+          curText = "";
+        }
+        curMsgId = mid;
+        responseRef = mid;
+      }
+      const fb = obj?.dil?.fallbackMarkdown;
+      if (typeof fb === "string" && fb.length > 0) {
+        // dil.fallbackMarkdown 为当前消息的最新累积快照
+        curText = fb;
+        lastTs = ts;
+      } else if (!obj.dil && typeof obj.markdown === "string" && obj.markdown.length > 0) {
+        if (obj.mode === "append") curText += obj.markdown;
+        else curText = obj.markdown;
+        lastTs = ts;
+      }
+      if (typeof obj.thinking === "string") addThought(obj.thinking);
+      if (Array.isArray(obj.thoughts)) {
+        for (const th of obj.thoughts) {
+          if (typeof th === "string") addThought(th);
+          else if (th?.summary) addThought(th.summary);
+          else if (th?.content) addThought(th.content);
+        }
+      }
+      return;
+    }
+
+    if (obj.type === "end") {
+      finish(ts, "done");
+    }
+  }
+
+  function drainNdjson(ts) {
+    buf = buf.replace(/\r\n/g, "\n");
+    let idx;
+    while ((idx = buf.indexOf("\n")) !== -1) {
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      if (line.trim()) handleNdjsonLine(line, ts);
+      if (!round) break;
+    }
+  }
+
   return {
     onRequest(ev) {
-      if (ev.method !== "POST" || !isExactConvPath(ev.url)) return;
-      let body;
-      try { body = JSON.parse(ev.body || "{}"); } catch { return; }
+      if (ev.method !== "POST") return;
+      const mode = detectConvMode(ev.url);
+      if (!mode) return;
+
+      let prompts = [];
+      let model = "";
+      let sessionRef = "";
+      let parentResponseRef = "";
+
+      if (mode === "sse") {
+        let body;
+        try { body = JSON.parse(ev.body || "{}"); } catch { return; }
+        prompts = extractPrompts(body.messages);
+        model = typeof body.model === "string" ? body.model : "";
+        sessionRef = typeof body.conversation_id === "string" ? body.conversation_id : "";
+        parentResponseRef = typeof body.parent_message_id === "string" ? body.parent_message_id : "";
+      } else {
+        const parsed = parseNdjsonRequest(ev.body);
+        if (!parsed) return;
+        prompts = parsed.prompts;
+        model = parsed.model;
+        sessionRef = parsed.sessionRef;
+        parentResponseRef = parsed.parentResponseRef;
+      }
+
       finish(ev.ts, "superseded");
       resetStream();
-      const prompts = extractPrompts(body.messages);
-      const model = typeof body.model === "string" ? body.model : "";
-      const sessionRef = typeof body.conversation_id === "string" ? body.conversation_id : "";
-      const parentResponseRef = typeof body.parent_message_id === "string" ? body.parent_message_id : "";
-      round = { callId: `cg-${++seq}`, flowId: ev.flowId, tsStart: ev.ts };
+      ndSessionRef = sessionRef;
+      round = { callId: `cg-${++seq}`, flowId: ev.flowId, tsStart: ev.ts, mode };
       handlers.emit(JSON.stringify({
         type: "call_start",
         callId: round.callId,
@@ -247,11 +420,15 @@ export function createAccumulator(handlers) {
       if (!round || ev.flowId !== round.flowId) return;
       lastTs = ev.ts;
       buf += ev.chunk;
-      drainSse(ev.ts);
+      if (round.mode === "ndjson") drainNdjson(ev.ts);
+      else drainSse(ev.ts);
     },
     onFlowClose(ev) {
       if (!round || ev.flowId !== round.flowId) return;
-      if (buf.trim()) handleSseBlock(buf.replace(/\r\n/g, "\n"), ev.ts);
+      if (buf.trim()) {
+        if (round.mode === "ndjson") handleNdjsonLine(buf.replace(/\r\n/g, "\n"), ev.ts);
+        else handleSseBlock(buf.replace(/\r\n/g, "\n"), ev.ts);
+      }
       finish(ev.ts, "done");
     },
     onTick(ev) {
@@ -260,7 +437,10 @@ export function createAccumulator(handlers) {
     },
     onSessionEnd(ev) {
       if (!round) return;
-      if (buf.trim()) handleSseBlock(buf.replace(/\r\n/g, "\n"), ev.ts);
+      if (buf.trim()) {
+        if (round.mode === "ndjson") handleNdjsonLine(buf.replace(/\r\n/g, "\n"), ev.ts);
+        else handleSseBlock(buf.replace(/\r\n/g, "\n"), ev.ts);
+      }
       finish(ev.ts, "interrupted");
     },
   };

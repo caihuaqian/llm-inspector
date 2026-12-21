@@ -68,6 +68,10 @@ impl Device for VirtualDevice {
         caps.medium = Medium::Ip;
         // 对齐 TUN 场景 MTU（wintun/tun 常见 1400-1500）
         caps.max_transmission_unit = 1420;
+        // 入包来自本机内核（Linux TUN GSO/offload、Windows WinDivert 回环/网卡卸载常带 0 或伪首部校验和），
+        // 仅在出包（Tx）方向由 smoltcp 计算完整校验和，避免入包被误丢弃。
+        caps.checksum.ipv4 = smoltcp::phy::Checksum::Tx;
+        caps.checksum.tcp = smoltcp::phy::Checksum::Tx;
         caps
     }
 }

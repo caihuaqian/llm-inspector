@@ -226,3 +226,97 @@ fn does_not_close_during_30s_tool_pause() {
     assert_eq!(ended[0]["stopReason"], "done");
     assert_eq!(ended[0]["text"], "我会先检索。\n\n最终答复。");
 }
+
+#[test]
+fn decodes_unauth_mweb_ndjson_conversation_updates_and_threads_turns() {
+    let eng = V4Engine::start(SRC).unwrap();
+    // 首轮未登录访客：parentMessageId 为 client-created-root，backendConversationId 由响应流下发
+    let form_turn1 = "conversationState=%7B%22messages%22%3A%5B%5D%2C%22parentMessageId%22%3A%22client-created-root%22%2C%22userMessageCount%22%3A0%7D&prompt=%E5%9C%A8%E5%90%97%EF%BC%9F&timezone=Asia%2FShanghai";
+    eng.dispatch(
+        "f5",
+        JsEvent::Request {
+            ts: 5000,
+            flow: 5,
+            method: "POST".into(),
+            url: "https://chatgpt.com/unauth-mweb/conversation/updates?operationId=op-1".into(),
+            body: form_turn1.into(),
+        },
+    );
+    let ndjson = concat!(
+        "{\"type\":\"control\",\"detail\":{\"operationId\":\"op-1\",\"kind\":\"started\"},\"version\":2}\n",
+        "{\"type\":\"control\",\"detail\":{\"operationId\":\"op-1\",\"kind\":\"conversation-id\",\"conversationId\":\"conv-guest-1\"},\"version\":2}\n",
+        "{\"version\":2,\"type\":\"content\",\"messageId\":\"msg-asst-1\",\"revision\":1,\"mode\":\"replace\",\"markdown\":\"\",\"dil\":{\"fallbackMarkdown\":\"在\"},\"status\":\"streaming\"}\n",
+        "{\"version\":2,\"type\":\"content\",\"messageId\":\"msg-asst-1\",\"revision\":2,\"mode\":\"append\",\"baseRevision\":1,\"markdown\":\"\",\"dil\":{\"fallbackMarkdown\":\"在呢！有什么事？\"},\"status\":\"streaming\"}\n",
+        "{\"version\":2,\"type\":\"content\",\"messageId\":\"msg-asst-1\",\"revision\":3,\"mode\":\"append\",\"baseRevision\":2,\"markdown\":\"\",\"status\":\"complete\"}\n",
+        "{\"type\":\"end\",\"version\":2}\n"
+    );
+    let split = ndjson.len() / 2;
+    let split_char = (split..ndjson.len())
+        .find(|&i| ndjson.is_char_boundary(i))
+        .unwrap();
+    eng.dispatch(
+        "f5",
+        JsEvent::ResponseChunk {
+            ts: 5200,
+            flow: 5,
+            chunk: ndjson[..split_char].into(),
+        },
+    );
+    eng.dispatch(
+        "f5",
+        JsEvent::ResponseChunk {
+            ts: 5500,
+            flow: 5,
+            chunk: ndjson[split_char..].into(),
+        },
+    );
+
+    let emits1 = drain_emits(&eng, 2);
+    assert_eq!(emits1[0]["type"], "call_start");
+    assert_eq!(emits1[0]["prompts"][0], "在吗？");
+    assert!(emits1[0].get("parentResponseRef").is_none());
+    assert_eq!(emits1[1]["type"], "call_end");
+    assert_eq!(emits1[1]["responseRef"], "msg-asst-1");
+    assert_eq!(emits1[1]["sessionRef"], "conv-guest-1");
+    assert_eq!(emits1[1]["text"], "在呢！有什么事？");
+    assert_eq!(emits1[1]["stopReason"], "done");
+
+    // 第二轮追问：携带 backendConversationId 与上一轮 parentMessageId，同时忽略中间的 /prepare
+    eng.dispatch(
+        "f5",
+        JsEvent::Request {
+            ts: 5800,
+            flow: 5,
+            method: "POST".into(),
+            url: "https://chatgpt.com/unauth-mweb/conversation/prepare".into(),
+            body: "conversationState=%7B%7D".into(),
+        },
+    );
+    assert_no_emit(&eng, 80);
+
+    let form_turn2 = "conversationState=%7B%22backendConversationId%22%3A%22conv-guest-1%22%2C%22messages%22%3A%5B%5D%2C%22parentMessageId%22%3A%22msg-asst-1%22%2C%22userMessageCount%22%3A1%7D&prompt=%E4%BB%8B%E7%BB%8D%E4%B8%80%E4%B8%8B+WinDivert";
+    eng.dispatch(
+        "f5",
+        JsEvent::Request {
+            ts: 6000,
+            flow: 5,
+            method: "POST".into(),
+            url: "https://chatgpt.com/unauth-mweb/conversation/updates?operationId=op-2".into(),
+            body: form_turn2.into(),
+        },
+    );
+    eng.dispatch(
+        "f5",
+        JsEvent::ResponseChunk {
+            ts: 6300,
+            flow: 5,
+            chunk: "{\"version\":2,\"type\":\"content\",\"messageId\":\"msg-asst-2\",\"revision\":1,\"mode\":\"replace\",\"markdown\":\"\",\"dil\":{\"fallbackMarkdown\":\"WinDivert 是 Windows 内核包过滤驱动。\"},\"status\":\"streaming\"}\n{\"type\":\"end\",\"version\":2}\n".into(),
+        },
+    );
+    let emits2 = drain_emits(&eng, 2);
+    assert_eq!(emits2[0]["prompts"][0], "介绍一下 WinDivert");
+    assert_eq!(emits2[0]["sessionRef"], "conv-guest-1");
+    assert_eq!(emits2[0]["parentResponseRef"], "msg-asst-1");
+    assert_eq!(emits2[1]["responseRef"], "msg-asst-2");
+    assert_eq!(emits2[1]["text"], "WinDivert 是 Windows 内核包过滤驱动。");
+}

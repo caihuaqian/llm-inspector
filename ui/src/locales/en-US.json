@@ -362,6 +362,7 @@
     "removeConfirmTitle": "Remove local Root CA trust?",
     "removeConfirmDesc": "Browsers and desktop apps will no longer be decryptable for HTTPS observation.",
     "systemRowTitle": "System Root CA (Login Keychain)",
+    "systemRowTitleWin": "System Root CA (Current User Store)",
     "statusTrusted": "Trusted",
     "statusUntrusted": "Untrusted",
     "statusManual": "Manual trust",
