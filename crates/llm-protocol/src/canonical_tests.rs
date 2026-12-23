@@ -128,7 +128,12 @@ fn gemini_envelope() {
     assert!(req.content_ids[2].starts_with("th_"));
     assert!(req.content_ids[3].starts_with("tc_"));
     assert_eq!(req.head.model, "gemini-4-carbon-medium");
-    assert!(req.head.extra.get("envelope").is_some());
+    let env = req.head.extra.get("envelope").expect("信封外层字段应保留");
+    assert_eq!(env.get("project").and_then(|v| v.as_str()), Some("test"));
+    assert!(
+        env.get("request").is_none(),
+        "extra.envelope 不应重复保存内层 request 正文"
+    );
 }
 
 #[test]

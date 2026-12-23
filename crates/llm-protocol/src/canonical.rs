@@ -452,15 +452,14 @@ fn map_chat(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
 /// Gemini generateContent → contents（含 agy 信封解包）
 fn map_gemini(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
     // agy/cloudcode 信封：顶层有 request 字段
-    let (inner, envelope) = if v.get("request").is_some_and(|r| r.is_object()) {
-        (v.get("request").unwrap(), Some(v.clone()))
+    let (inner, envelope) = if let Some(req) = v.get("request").filter(|r| r.is_object()) {
+        (req, v.as_object())
     } else {
         (v, None)
     };
 
     let mut ids = Vec::new();
     let model = envelope
-        .as_ref()
         .and_then(|e| e.get("model"))
         .or_else(|| v.get("model"))
         .and_then(|m| m.as_str())
@@ -530,11 +529,16 @@ fn map_gemini(v: &Value, blobs: &BlobsDir) -> Option<MappedRequest> {
         head.params = gc.clone();
     }
 
-    // 信封外层字段 → extra
-    if let Some(env) = &envelope {
-        if let Some(obj) = env.as_object() {
+    // 信封外层字段 → extra（剔除已拆入 blobs/delta 的内层 request，避免每轮重复膨胀 sqlite）
+    if let Some(obj) = envelope {
+        let env_outer: serde_json::Map<String, Value> = obj
+            .iter()
+            .filter(|(k, _)| k.as_str() != "request")
+            .map(|(k, val)| (k.clone(), val.clone()))
+            .collect();
+        if !env_outer.is_empty() {
             let mut extra = serde_json::Map::new();
-            extra.insert("envelope".into(), Value::Object(obj.clone()));
+            extra.insert("envelope".into(), Value::Object(env_outer));
             head.extra = Value::Object(extra);
         }
     }

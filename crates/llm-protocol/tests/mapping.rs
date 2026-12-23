@@ -137,7 +137,9 @@ fn gemini_envelope() {
     assert!(req.content_ids[0].starts_with("sy_"));
     assert!(req.content_ids[1].starts_with("ur_"));
     assert_eq!(req.head.model, "gemini-4-carbon", "信封顶层 model");
-    assert!(req.head.extra.get("envelope").is_some(), "信封字段在 extra");
+    let env = req.head.extra.get("envelope").expect("信封字段在 extra");
+    assert_eq!(env.get("project").and_then(|v| v.as_str()), Some("test"));
+    assert!(env.get("request").is_none(), "extra.envelope 不应重复保存 request");
 }
 
 // ――― 链值计算 ―――
