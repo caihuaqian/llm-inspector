@@ -237,7 +237,15 @@ pub fn peek_response_protocol(resp: &[u8]) -> Option<Provider> {
     ];
     MARKS
         .iter()
-        .find(|(mark, _)| head.contains(mark))
+        .find(|(mark, p)| {
+            if *p == Provider::AnthropicMessages
+                && *mark == "\"type\":\"message\""
+                && head.contains("\"output\":[")
+            {
+                return false;
+            }
+            head.contains(mark)
+        })
         .map(|(_, p)| p.clone())
 }
 

@@ -419,7 +419,9 @@ impl FlowTracker {
                 self.acc = acc_for(p);
             }
         }
+        let mut sse_events = 0usize;
         for ev in self.sse.feed(&response_decoded.plain) {
+            sse_events += 1;
             match &mut self.acc {
                 AccKind::Anthropic(a) => a.feed(&ev),
                 AccKind::Responses(a) => a.feed(&ev),
@@ -428,15 +430,34 @@ impl FlowTracker {
                 AccKind::None => {}
             }
         }
+        for ev in self.sse.finish() {
+            sse_events += 1;
+            match &mut self.acc {
+                AccKind::Anthropic(a) => a.feed(&ev),
+                AccKind::Responses(a) => a.feed(&ev),
+                AccKind::Chat(a) => a.feed(&ev),
+                AccKind::Gemini(a) => a.feed(&ev),
+                AccKind::None => {}
+            }
+        }
+        // 非流式标准响应兜底：四个官方协议均支持一次性 JSON 对象回复
+        if sse_events == 0 && starts_json_object(&response_decoded.plain) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&response_decoded.plain) {
+                match &mut self.acc {
+                    AccKind::Anthropic(a) => a.feed_json(&val),
+                    AccKind::Responses(a) => a.feed_json(&val),
+                    AccKind::Chat(a) => a.feed_json(&val),
+                    AccKind::Gemini(a) => a.feed_json(&val),
+                    AccKind::None => {}
+                }
+            }
+        }
 
         // 换出：把 acc 拿出来跑完，self 保持完整可借用
         //（69 号：LlmGeneric 消化失败时还要调 self.snapshot_unknown 落采样）
         let acc = std::mem::replace(&mut self.acc, AccKind::None);
         let (usage, errors, stop, content, response_json) = match acc {
-            AccKind::Anthropic(mut a) => {
-                for ev in self.sse.finish() {
-                    a.feed(&ev);
-                }
+            AccKind::Anthropic(a) => {
                 let r = a.finish();
                 let stop = r
                     .snapshot
@@ -447,10 +468,7 @@ impl FlowTracker {
                 let resp = serde_json::to_string(&r.snapshot).ok();
                 (r.usage, r.parser_errors, stop, content, resp)
             }
-            AccKind::Responses(mut a) => {
-                for ev in self.sse.finish() {
-                    a.feed(&ev);
-                }
+            AccKind::Responses(a) => {
                 let r = a.finish();
                 let stop = r
                     .snapshot
@@ -461,20 +479,14 @@ impl FlowTracker {
                 let resp = serde_json::to_string(&r.snapshot).ok();
                 (r.usage, r.parser_errors, stop, content, resp)
             }
-            AccKind::Chat(mut a) => {
-                for ev in self.sse.finish() {
-                    a.feed(&ev);
-                }
+            AccKind::Chat(a) => {
                 let r = a.finish();
                 let stop = r.snapshot["choices"][0]["finish_reason"].clone();
                 let content = r.snapshot["choices"][0]["message"]["content"].clone();
                 let resp = serde_json::to_string(&r.snapshot).ok();
                 (r.usage, r.parser_errors, stop, content, resp)
             }
-            AccKind::Gemini(mut a) => {
-                for ev in self.sse.finish() {
-                    a.feed(&ev);
-                }
+            AccKind::Gemini(a) => {
                 let r = a.finish();
                 let stop = r
                     .snapshot
@@ -664,6 +676,88 @@ mod tests {
                 assert_eq!(model, "gemini-x");
             }
             other => panic!("应为 LlmCall，得到 {:?}", std::mem::discriminant(&other)),
+        }
+    }
+
+    #[test]
+    fn non_sse_json_responses_parsed_for_all_four_protocols() {
+        let cases: Vec<(
+            llm_inspector_runtime_config::StandardProtocol,
+            &str,
+            &[u8],
+            &[u8],
+            &str,
+            u64,
+            u64,
+        )> = vec![
+            (
+                llm_inspector_runtime_config::StandardProtocol::Gemini,
+                "/v1internal:generateContent",
+                br#"{"model":"gemini-3.5-flash-lite","request":{"contents":[{"role":"user","parts":[{"text":"q"}]}]}}"#,
+                br#"{"response":{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":7}}}"#,
+                "STOP",
+                11,
+                7,
+            ),
+            (
+                llm_inspector_runtime_config::StandardProtocol::AnthropicMessages,
+                "/v1/messages",
+                br#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"id":"m1","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":8}}"#,
+                "end_turn",
+                12,
+                8,
+            ),
+            (
+                llm_inspector_runtime_config::StandardProtocol::OpenAiResponses,
+                "/v1/responses",
+                br#"{"model":"gpt-6.1-sol","input":[{"role":"user","content":"hi"}]}"#,
+                br#"{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":13,"output_tokens":9}}"#,
+                "completed",
+                13,
+                9,
+            ),
+            (
+                llm_inspector_runtime_config::StandardProtocol::OpenAiChat,
+                "/v1/chat/completions",
+                br#"{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":14,"completion_tokens":10}}"#,
+                "stop",
+                14,
+                10,
+            ),
+        ];
+        let headers = vec![("content-type".to_string(), "application/json".to_string())];
+        for (proto, path, req, resp, expect_stop, expect_in, expect_out) in cases {
+            let mut t = FlowTracker::new("api.example.com", "https", path, "POST", &headers, 1000);
+            t.request_body.extend_from_slice(req);
+            t.response_raw.extend_from_slice(resp);
+            t.route = Some(llm_inspector_runtime_config::RouteTarget::Single(proto));
+            t.arbitrate_and_start(1, 1).expect("请求应被识别");
+            match t.finish_and_take(2000, 1) {
+                Finished::Llm(boxed) => {
+                    let (rec, _, resp_json) = *boxed;
+                    let crate::observe::events::JsonlEvent::LlmCall {
+                        input_tokens,
+                        output_tokens,
+                        stop_reason,
+                        parser_errors,
+                        ..
+                    } = &rec.ev
+                    else {
+                        panic!("应为 LlmCall");
+                    };
+                    assert_eq!(*parser_errors, 0, "{path}");
+                    assert_eq!(stop_reason, expect_stop, "{path}");
+                    assert_eq!(*input_tokens, expect_in, "{path}");
+                    assert_eq!(*output_tokens, expect_out, "{path}");
+                    assert!(resp_json.as_deref().unwrap_or("null") != "null", "{path}");
+                }
+                other => panic!(
+                    "{path}: 应为 LlmCall，得到 {:?}",
+                    std::mem::discriminant(&other)
+                ),
+            }
         }
     }
 }

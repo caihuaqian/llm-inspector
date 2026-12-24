@@ -51,6 +51,18 @@ impl ResponsesAccumulator {
         }
     }
 
+    /// 消化官方非流式（`stream: false`）完整 JSON `Response` 响应。
+    pub fn feed_json(&mut self, data: &Value) {
+        let Some(obj) = data.as_object() else {
+            return;
+        };
+        if !(obj.contains_key("output") || obj.contains_key("status") || obj.contains_key("usage")) {
+            return;
+        }
+        self.resp.snapshot = data.clone();
+        self.absorb(data);
+    }
+
     fn try_feed(&mut self, ev: &SseEvent) -> Result<(), String> {
         let data = ev.data.as_object().ok_or("非对象 data")?;
         match ev.event.as_str() {
@@ -318,6 +330,22 @@ impl ChatCompletionsAccumulator {
         if let Some(u) = obj.get("usage") {
             snap.insert("usage".to_string(), u.clone());
         }
+        self.absorb_usage(obj);
+    }
+
+    /// 消化官方非流式（`stream: false`）完整 JSON `ChatCompletion` 响应。
+    pub fn feed_json(&mut self, data: &Value) {
+        let Some(obj) = data.as_object() else {
+            return;
+        };
+        if !(obj.contains_key("choices") || obj.contains_key("usage")) {
+            return;
+        }
+        self.resp.snapshot = data.clone();
+        self.absorb_usage(obj);
+    }
+
+    fn absorb_usage(&mut self, obj: &serde_json::Map<String, Value>) {
         if let Some(u) = obj.get("usage") {
             let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
             self.resp.usage.input_tokens = g("prompt_tokens");
@@ -503,5 +531,55 @@ mod tests {
             "Chat 嵌套 cached_tokens"
         );
         assert!(resp.usage.cache_read_in_input);
+    }
+
+    #[test]
+    fn responses_non_sse_json() {
+        let mut acc = ResponsesAccumulator::new();
+        acc.feed_json(&json!({
+            "id": "resp_1",
+            "status": "completed",
+            "model": "gpt-6.1-sol",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {
+                "input_tokens": 200,
+                "output_tokens": 30,
+                "input_tokens_details": {"cached_tokens": 128}
+            }
+        }));
+        let r = acc.finish();
+        assert_eq!(r.parser_errors, 0);
+        assert_eq!(r.snapshot["status"], "completed");
+        assert_eq!(r.usage.input_tokens, 200);
+        assert_eq!(r.usage.output_tokens, 30);
+        assert_eq!(r.usage.cache_read_input_tokens, 128);
+        assert!(r.usage.cache_read_in_input);
+    }
+
+    #[test]
+    fn chat_non_sse_json() {
+        let mut acc = ChatCompletionsAccumulator::new();
+        acc.feed_json(&json!({
+            "id": "chatcmpl-1",
+            "model": "gpt-5",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "done"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 42,
+                "prompt_tokens_details": {"cached_tokens": 256}
+            }
+        }));
+        let r = acc.finish();
+        assert_eq!(r.parser_errors, 0);
+        assert_eq!(r.snapshot["choices"][0]["finish_reason"], "stop");
+        assert_eq!(r.snapshot["choices"][0]["message"]["content"], "done");
+        assert_eq!(r.usage.input_tokens, 500);
+        assert_eq!(r.usage.output_tokens, 42);
+        assert_eq!(r.usage.cache_read_input_tokens, 256);
+        assert!(r.usage.cache_read_in_input);
     }
 }

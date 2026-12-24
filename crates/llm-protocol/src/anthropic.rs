@@ -35,6 +35,21 @@ impl AnthropicAccumulator {
         }
     }
 
+    /// 消化官方非流式（`stream: false`）完整 JSON `Message` 响应。
+    pub fn feed_json(&mut self, data: &Value) {
+        let Some(obj) = data.as_object() else {
+            return;
+        };
+        if !(obj.contains_key("content")
+            || obj.contains_key("stop_reason")
+            || obj.contains_key("usage"))
+        {
+            return;
+        }
+        self.resp.snapshot = data.clone();
+        self.absorb_usage(data);
+    }
+
     fn try_feed(&mut self, ev: &SseEvent) -> Result<(), String> {
         let data = ev.data.as_object().ok_or("非对象 data")?;
         match ev.event.as_str() {
@@ -239,5 +254,33 @@ mod tests {
             resp.snapshot["content"][0]["input"],
             serde_json::json!("{不完整")
         );
+    }
+
+    #[test]
+    fn non_sse_json_message() {
+        let mut acc = AnthropicAccumulator::new();
+        acc.feed_json(&json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4",
+            "content": [{"type": "text", "text": "hello"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 120,
+                "output_tokens": 15,
+                "cache_read_input_tokens": 80,
+                "cache_creation_input_tokens": 20
+            }
+        }));
+        let r = acc.finish();
+        assert_eq!(r.parser_errors, 0);
+        assert_eq!(r.snapshot["stop_reason"], "end_turn");
+        assert_eq!(r.snapshot["content"][0]["text"], "hello");
+        assert_eq!(r.usage.input_tokens, 120);
+        assert_eq!(r.usage.output_tokens, 15);
+        assert_eq!(r.usage.cache_read_input_tokens, 80);
+        assert_eq!(r.usage.cache_creation_input_tokens, 20);
+        assert!(!r.usage.cache_read_in_input);
     }
 }

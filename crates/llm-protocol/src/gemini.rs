@@ -34,6 +34,18 @@ impl GeminiAccumulator {
         }
     }
 
+    /// 消化官方非流式（`:generateContent`）完整 JSON 响应（含 CloudCode `response` 信封）。
+    pub fn feed_json(&mut self, data: &Value) {
+        if Self::gemini_payload(data).is_none() {
+            return;
+        }
+        let ev = SseEvent {
+            event: "message".into(),
+            data: data.clone(),
+        };
+        self.feed(&ev);
+    }
+
     fn try_feed(&mut self, ev: &SseEvent) -> Result<(), String> {
         // Gemini 用裸 data: 帧（event="message"），payload 可能直接是 Gemini chunk
         // 或嵌套在 response 字段里
@@ -339,5 +351,52 @@ mod agy_cloudcode_tests {
         let stop = r.snapshot["candidates"][0]["finishReason"].as_str();
         assert_eq!(stop, Some("STOP"), "finishReason 不再被 content 分支丢弃");
         assert!(r.snapshot["_text"].as_str().unwrap_or("").contains("你好"));
+    }
+
+    #[test]
+    fn non_sse_generate_content_bare_and_envelope() {
+        let mut bare = GeminiAccumulator::new();
+        bare.feed_json(&json!({
+            "candidates": [{
+                "index": 0,
+                "content": {"role": "model", "parts": [{"text": "search result"}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 120,
+                "candidatesTokenCount": 35,
+                "thoughtsTokenCount": 10,
+                "cachedContentTokenCount": 40
+            }
+        }));
+        let rb = bare.finish();
+        assert_eq!(rb.parser_errors, 0);
+        assert_eq!(rb.snapshot["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(rb.snapshot["_text"], "search result");
+        assert_eq!(rb.usage.input_tokens, 120);
+        assert_eq!(rb.usage.output_tokens, 45);
+        assert_eq!(rb.usage.cache_read_input_tokens, 40);
+        assert!(rb.usage.cache_read_in_input);
+
+        let mut env = GeminiAccumulator::new();
+        env.feed_json(&json!({
+            "response": {
+                "candidates": [{
+                    "index": 0,
+                    "content": {"role": "model", "parts": [{"text": "grounded"}]},
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 88,
+                    "candidatesTokenCount": 22
+                }
+            }
+        }));
+        let re = env.finish();
+        assert_eq!(re.parser_errors, 0);
+        assert_eq!(re.snapshot["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(re.snapshot["_text"], "grounded");
+        assert_eq!(re.usage.input_tokens, 88);
+        assert_eq!(re.usage.output_tokens, 22);
     }
 }
