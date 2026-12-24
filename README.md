@@ -1,10 +1,10 @@
-# LLM Inspector
+# LLM Inspector (LIS)
 
 **English** · [简体中文](./README.zh-CN.md)　|　[Download (GitHub)](https://github.com/caihuaqian/llm-inspector/releases) · [Mirror (Gitee)](https://gitee.com/tlaic/llm-inspector/releases) · [Quick Start](#quick-start-macos) · [Gateways & Dialects](#custom-gateways--dialect-plugins) · [How It Works](#how-it-works) · [Privacy & Uninstall](#privacy--uninstall) · [Changelog](./CHANGELOG.en.md)
 
 ![LLM Inspector · OS-level transparent observability for LLM calls](./docs/images/readme-banner-en.png)
 
-**Capture LLM calls transparently at the OS level — inspect CLI coding agents, IDEs, and web AI chats in one local view.**
+**LLM Inspector (`LIS`, *织语 · LLM Inspector*) captures LLM calls transparently at the OS level — inspect CLI coding agents, IDEs, and web AI chats in one local view.**
 
 Select the process making requests (`claude`, `codex`, an IDE, or a browser) to inspect real system prompts, tool definitions, thinking traces, tool results, and cache hit rates — **without changing base URLs, configuring app proxies, integrating SDKs, or installing browser extensions**. All data stays locally under `~/.llm-inspector/`.
 

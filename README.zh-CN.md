@@ -1,10 +1,10 @@
-# LLM Inspector
+# 织语 · LLM Inspector (LIS)
 
 [English](./README.md) · **简体中文**　|　[下载（Gitee）](https://gitee.com/tlaic/llm-inspector/releases) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases) · [快速开始](#快速开始macos) · [自定义网关与方言插件](#自定义网关与方言插件) · [工作原理](#工作原理) · [隐私与卸载](#隐私与撤销授权) · [更新日志](./CHANGELOG.md)
 
 ![LLM Inspector · 操作系统级透明 LLM 观测器](./docs/images/readme-banner.png)
 
-**在操作系统层按进程透明捕获 LLM 调用——把 CLI 智能体、IDE 与网页 AI 对话收进同一份本地视图。**
+**织语 · LLM Inspector（简称 `LIS`）在操作系统层按进程透明捕获 LLM 调用——把 CLI 智能体、IDE 与网页 AI 对话收进同一份本地视图。**
 
 选中 `claude`、`codex`、IDE 或浏览器进程，即可查看实际发往模型的 System 指令、工具定义、思维链、工具回传与缓存命中率；**无需修改 Base URL、无需配置应用代理、无需接入 SDK 或安装浏览器扩展**。数据仅存于本机 `~/.llm-inspector/`。
 
