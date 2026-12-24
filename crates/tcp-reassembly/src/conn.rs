@@ -32,6 +32,7 @@ pub struct Incoming {
     pub process: Option<ProcessInfo>,
     gate: Gate,
     stream: ReassembledStream,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Incoming {
@@ -41,6 +42,7 @@ impl Incoming {
         process: Option<ProcessInfo>,
         gate: Gate,
         stream: ReassembledStream,
+        cancel_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Self {
         Incoming {
             src,
@@ -48,7 +50,29 @@ impl Incoming {
             process,
             gate,
             stream,
+            cancel_rx,
         }
+    }
+
+    /// 等待客户端在 SYN 门控完成前主动放弃连接（收到客户端 RST/FIN 或 SocketClose 通知）。
+    ///
+    /// 仅当客户端显式放弃时返回；若门控正常进入 `accept`/`refuse` 或栈退出但未置取消标志，
+    /// 本 future 保持挂起，确保消费者 `tokio::select!` 不会误触发取消分支。
+    pub async fn cancelled(&mut self) {
+        if *self.cancel_rx.borrow_and_update() {
+            return;
+        }
+        while self.cancel_rx.changed().await.is_ok() {
+            if *self.cancel_rx.borrow() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await
+    }
+
+    /// 非阻塞检查客户端是否已放弃该门控连接。
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancel_rx.borrow()
     }
 
     /// 上游建连成功：放行 SYN（栈立即回 SYN-ACK），返回可读写的应用侧流。

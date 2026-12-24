@@ -1166,6 +1166,7 @@ name = "llm-inspector-capture-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "tokio",
 ]
 
@@ -1229,6 +1230,7 @@ name = "llm-inspector-capture-windows"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "llm-inspector-capture-core",
  "llm-inspector-capture-ipc",
  "llm-inspector-runtime-config",
  "llm-inspector-tcp-reassembly",

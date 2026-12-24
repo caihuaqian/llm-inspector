@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+llm-inspector-capture-core.workspace = true
 llm-inspector-capture-ipc = { path = "../capture-ipc" }
 llm-inspector-runtime-config.workspace = true
 llm-inspector-tcp-reassembly.workspace = true

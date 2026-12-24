@@ -4,7 +4,7 @@
 
 mod diagnostics;
 pub mod runtime_config;
-use llm_inspector_capture_core::Destination;
+use llm_inspector_capture_core::{Destination, FdBudget};
 use llm_inspector_capture_ipc as ipc;
 pub use runtime_config::CliOverrides;
 use std::{
@@ -36,19 +36,38 @@ struct ReadyResponder {
     cb: ReadyCallback,
     ctx: usize,
     flow_id: u64,
+    fail_value: libc::c_int,
 }
 
 impl ReadyResponder {
     fn new(cb: ReadyCallback, ctx: *mut libc::c_void) -> Self {
+        Self::with_fail_value(cb, ctx, 0)
+    }
+
+    fn with_fail_value(
+        cb: ReadyCallback,
+        ctx: *mut libc::c_void,
+        fail_value: libc::c_int,
+    ) -> Self {
         Self {
             cb,
             ctx: ctx as usize,
             flow_id: 0,
+            fail_value,
         }
     }
 
     fn set_flow_id(&mut self, id: u64) {
         self.flow_id = id;
+    }
+
+    fn take_for_task(&mut self, id: u64) -> Self {
+        Self {
+            cb: self.cb.take(),
+            ctx: self.ctx,
+            flow_id: id,
+            fail_value: self.fail_value,
+        }
     }
 
     fn complete(&mut self, verdict: libc::c_int) {
@@ -62,8 +81,8 @@ impl ReadyResponder {
 impl Drop for ReadyResponder {
     fn drop(&mut self) {
         if let Some(f) = self.cb.take() {
-            // SAFETY: 未显式 complete 即析构（如参数错误、运行时停机 abort）时保底回 0 释放 Swift 引用。
-            unsafe { f(self.ctx as *mut libc::c_void, self.flow_id, 0) };
+            // SAFETY: 未显式 complete 即析构（如参数错误、运行时停机 abort）时保底回 fail_value 释放 Swift 引用。
+            unsafe { f(self.ctx as *mut libc::c_void, self.flow_id, self.fail_value) };
         }
     }
 }
@@ -74,10 +93,23 @@ impl LisRuntime {
     }
 
     pub fn start_with_overrides(dir: &Path, cli: CliOverrides) -> anyhow::Result<Self> {
+        let budget = FdBudget::bootstrap_capture();
+        runtime_config::apply_budget(budget);
         runtime_config::ensure_initial(dir, &cli)?;
         let stopped = Arc::new(AtomicBool::new(false));
         runtime_config::spawn_watcher(dir.to_path_buf(), Arc::clone(&stopped));
         diagnostics::start(dir, Arc::clone(&stopped));
+        diagnostics::record(
+            dir,
+            &format!(
+                "文件句柄上限 nofile={}/{} max_active_flows={} max_pending={} max_pending_per_family={}",
+                budget.nofile_soft,
+                budget.nofile_hard,
+                budget.max_active_flows,
+                budget.max_pending_flows,
+                budget.max_pending_per_family,
+            ),
+        );
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -139,11 +171,7 @@ impl LisRuntime {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         responder.set_flow_id(id);
         // 移交回调所有权进异步任务（外层 responder 置空，避免同步退出时提前触发 Drop 保底）
-        let mut task_responder = ReadyResponder {
-            cb: responder.cb.take(),
-            ctx: responder.ctx,
-            flow_id: id,
-        };
+        let mut task_responder = responder.take_for_task(id);
         let path = ipc::socket_path(&self.data_dir);
         self.rt.spawn(async move {
             let _slot = slot;
@@ -190,6 +218,95 @@ impl LisRuntime {
                             let _ = tokio::io::copy_bidirectional(&mut captured, &mut up).await;
                         }
                         Err(_) => task_responder.complete(0),
+                    }
+                }
+            }
+        });
+        id
+    }
+
+    /// 133 号延迟 `socketpair` 建连管线：
+    /// - 建连门控期（`open_flow` 等待上游 TCP SYN-ACK）**0 `socketpair` 分配**，仅占 1 个 UDS fd；
+    /// - 握手定论瞬间立即释放 `PendingSlot`；
+    /// - 仅当上游真实连通（`ACCEPTED` 或兜底直连成功）时才按需创建 `UnixStream::pair()`，
+    ///   通过 `ReadyCallback(ctx, flow_id, pump_fd)` 将 Swift 端 `pump_fd (>= 0)` 移交 `FlowPump`；
+    /// - 上游拒绝或失败时回调 `pump_fd = -1`，全程零废 `socketpair` 开销。
+    #[allow(clippy::too_many_arguments)]
+    fn connect_flow_with_slots(
+        &self,
+        pid: u32,
+        process_path: Option<String>,
+        source: SocketAddr,
+        destination: Destination,
+        active_slot: runtime_config::FlowSlot,
+        pending_slot: runtime_config::PendingSlot,
+        responder: &mut ReadyResponder,
+    ) -> u64 {
+        use std::os::fd::IntoRawFd;
+
+        let _guard = self.rt.enter();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        responder.set_flow_id(id);
+        let mut task_responder = responder.take_for_task(id);
+        let path = ipc::socket_path(&self.data_dir);
+
+        self.rt.spawn(async move {
+            let _active = active_slot;
+            let mut pending = Some(pending_slot);
+            let meta = ipc::FlowOpen {
+                flow: id,
+                pid,
+                process_path,
+                source,
+                host: destination.host(),
+                port: destination.port(),
+            };
+            let handshake = async {
+                let mut agent = tokio::net::UnixStream::connect(path).await?;
+                ipc::open_flow(&mut agent, &meta).await?;
+                Ok::<_, std::io::Error>(agent)
+            }
+            .await;
+
+            let open_lazy_pipe = || -> Option<(tokio::net::UnixStream, libc::c_int)> {
+                let (captured_std, pump_std) = std::os::unix::net::UnixStream::pair().ok()?;
+                captured_std.set_nonblocking(true).ok()?;
+                let captured = tokio::net::UnixStream::from_std(captured_std).ok()?;
+                Some((captured, pump_std.into_raw_fd()))
+            };
+
+            match handshake {
+                Ok(mut agent) => {
+                    drop(pending.take());
+                    let Some((mut captured, pump_fd)) = open_lazy_pipe() else {
+                        task_responder.complete(-1);
+                        return;
+                    };
+                    task_responder.complete(pump_fd);
+                    let _ = tokio::io::copy_bidirectional(&mut captured, &mut agent).await;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    drop(pending.take());
+                    task_responder.complete(-1);
+                }
+                Err(_) => {
+                    let upstream = match &destination {
+                        Destination::Resolved(addr) => tokio::net::TcpStream::connect(addr).await,
+                        Destination::Hostname(host, port) => {
+                            tokio::net::TcpStream::connect((host.as_str(), *port)).await
+                        }
+                    };
+                    drop(pending.take());
+                    match upstream {
+                        Ok(mut up) => {
+                            let Some((mut captured, pump_fd)) = open_lazy_pipe() else {
+                                task_responder.complete(-1);
+                                return;
+                            };
+                            task_responder.complete(pump_fd);
+                            let _ = tokio::io::copy_bidirectional(&mut captured, &mut up).await;
+                        }
+                        Err(_) => task_responder.complete(-1),
                     }
                 }
             }
@@ -342,6 +459,68 @@ pub unsafe extern "C" fn lis_attach_flow(
         source,
         destination,
         slot,
+        &mut responder,
+    )
+}
+
+/// 133 号：接管一条已在 `lis_should_claim_v2` 中预留双级配额的 TCP flow（延迟创建 `socketpair`）。
+///
+/// * 建连期无需调用方预建 `socketpair`；
+/// * `on_ready(ctx, flow_id, pump_fd)`：`pump_fd >= 0` 表示上游已连通并返回分配好的字节泵 fd（所有权移交 Swift 侧 close）；
+///   `pump_fd == -1` 表示上游拒绝/不可达（Swift 不 `open`，按 `peerReset` 关流）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lis_connect_flow(
+    rt: *mut LisRuntime,
+    pid: u32,
+    process_path: *const c_char,
+    src_port: u16,
+    dst_ip: *const c_char,
+    dst_port: u16,
+    dst_host: *const c_char,
+    is_ipv6: c_int,
+    on_ready: ReadyCallback,
+    ready_ctx: *mut libc::c_void,
+) -> u64 {
+    let active_slot = runtime_config::FlowSlot::from_reserved();
+    let pending_slot = runtime_config::PendingSlot::from_reserved(is_ipv6 != 0);
+    let mut responder = ReadyResponder::with_fail_value(on_ready, ready_ctx, -1);
+    let Some(rt) = (unsafe { rt.as_ref() }) else {
+        return 0;
+    };
+    // SAFETY: 指针由 Swift 传入，生命周期覆盖同步 FFI 调用期间。
+    let process_path = unsafe { process_path.as_ref() }
+        .and_then(|p| unsafe { CStr::from_ptr(p) }.to_str().ok())
+        .filter(|p| !p.is_empty())
+        .map(String::from);
+    let dst_host = unsafe { dst_host.as_ref() }
+        .and_then(|h| unsafe { CStr::from_ptr(h) }.to_str().ok())
+        .filter(|h| !h.is_empty());
+    let destination = match dst_host {
+        Some(host) => match host.parse::<IpAddr>() {
+            Ok(ip) => Destination::Resolved(SocketAddr::new(ip, dst_port)),
+            Err(_) => Destination::Hostname(host.to_string(), dst_port),
+        },
+        None => {
+            if dst_ip.is_null() {
+                return 0;
+            }
+            // SAFETY: 已判非空，Swift 保证 C 字符串有效。
+            let ip = unsafe { CStr::from_ptr(dst_ip) }
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse::<IpAddr>().ok());
+            let Some(ip) = ip else { return 0 };
+            Destination::Resolved(SocketAddr::new(ip, dst_port))
+        }
+    };
+    let source = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), src_port);
+    rt.connect_flow_with_slots(
+        pid,
+        process_path,
+        source,
+        destination,
+        active_slot,
+        pending_slot,
         &mut responder,
     )
 }
@@ -552,6 +731,161 @@ mod tests {
         assert_eq!(id3, 0);
         let (_cb_id3, verdict3) = rx3.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(verdict3, 0, "早退分支 Drop 守卫必须保底回调 verdict=0");
+
+        fake_agent.join().unwrap();
+        (*runtime).stop();
+    }
+
+    #[test]
+    fn lazy_connect_flow_allocates_pipe_only_after_accepted_and_returns_neg1_on_reject() {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+        use std::sync::mpsc;
+
+        unsafe extern "C" fn on_connect_cb(
+            ctx: *mut libc::c_void,
+            flow_id: u64,
+            pump_fd: libc::c_int,
+        ) {
+            // SAFETY: 测试传入的 Box<mpsc::Sender> 在单次回调时由本函数取回并释放。
+            let tx = unsafe { Box::from_raw(ctx as *mut mpsc::Sender<(u64, i32)>) };
+            let _ = tx.send((flow_id, pump_fd));
+        }
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let sock_path = ipc::socket_path(dir.path());
+        let uds_listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+
+        let fake_agent = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            // 1) ACCEPTED
+            let (s1, _) = uds_listener.accept().unwrap();
+            rt.block_on(async {
+                s1.set_nonblocking(true).unwrap();
+                let mut ts1 = tokio::net::UnixStream::from_std(s1).unwrap();
+                let meta = ipc::receive_flow(&mut ts1).await.unwrap();
+                assert_eq!(meta.port, 8443);
+                ipc::write_frame(&mut ts1, ipc::ACCEPTED, &[]).await.unwrap();
+                let mut buf = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut ts1, &mut buf)
+                    .await
+                    .unwrap();
+                assert_eq!(buf, b"lazy-hello");
+                tokio::io::AsyncWriteExt::write_all(&mut ts1, b"lazy-world")
+                    .await
+                    .unwrap();
+            });
+
+            // 2) REJECTED（死 IPv6 / 拒绝端口：不建任何 socketpair，回调 pump_fd = -1）
+            let (s2, _) = uds_listener.accept().unwrap();
+            rt.block_on(async {
+                s2.set_nonblocking(true).unwrap();
+                let mut ts2 = tokio::net::UnixStream::from_std(s2).unwrap();
+                let _meta = ipc::receive_flow(&mut ts2).await.unwrap();
+                ipc::write_frame(&mut ts2, ipc::REJECTED, b"timed out")
+                    .await
+                    .unwrap();
+            });
+        });
+
+        let mut runtime = Box::new(LisRuntime::start(dir.path()).unwrap());
+        let rt_ptr: *mut LisRuntime = &mut *runtime;
+        let ip_c = CString::new("127.0.0.1").unwrap();
+
+        // 1) ACCEPTED：回调拿到有效 pump_fd (>= 0)，pending 立即归零，双向半关闭收发完好
+        let (a1, p1) = runtime_config::try_flow_and_pending_slots(false).unwrap();
+        std::mem::forget(a1);
+        std::mem::forget(p1);
+        let (tx1, rx1) = mpsc::channel::<(u64, i32)>();
+        let ctx1 = Box::into_raw(Box::new(tx1)) as *mut libc::c_void;
+        let id1 = unsafe {
+            lis_connect_flow(
+                rt_ptr,
+                42,
+                std::ptr::null(),
+                0,
+                ip_c.as_ptr(),
+                8443,
+                std::ptr::null(),
+                0,
+                Some(on_connect_cb),
+                ctx1,
+            )
+        };
+        assert!(id1 > 0);
+        let (cb_id1, pump_fd1) = rx1.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(cb_id1, id1);
+        assert!(pump_fd1 >= 0, "ACCEPTED 应返回按需创建的有效 pump_fd");
+        assert_eq!(
+            runtime_config::pending_flows(),
+            0,
+            "握手完成后建连期 pending 槽位必须立即释放"
+        );
+        {
+            use std::io::{Read, Write};
+            // SAFETY: `pump_fd1` 由 `lis_connect_flow` 移交所有权给回调消费方（模拟 Swift FlowPump）。
+            let mut pump = unsafe { std::os::unix::net::UnixStream::from_raw_fd(pump_fd1) };
+            pump.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            pump.write_all(b"lazy-hello").unwrap();
+            pump.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut resp = Vec::new();
+            pump.read_to_end(&mut resp).unwrap();
+            assert_eq!(resp, b"lazy-world");
+        }
+
+        // 2) REJECTED：零 socketpair 分配，回调返回 -1，pending 与 active 均归零
+        let (a2, p2) = runtime_config::try_flow_and_pending_slots(true).unwrap();
+        std::mem::forget(a2);
+        std::mem::forget(p2);
+        let (tx2, rx2) = mpsc::channel::<(u64, i32)>();
+        let ctx2 = Box::into_raw(Box::new(tx2)) as *mut libc::c_void;
+        let id2 = unsafe {
+            lis_connect_flow(
+                rt_ptr,
+                42,
+                std::ptr::null(),
+                0,
+                ip_c.as_ptr(),
+                9999,
+                std::ptr::null(),
+                1,
+                Some(on_connect_cb),
+                ctx2,
+            )
+        };
+        assert!(id2 > 0);
+        let (cb_id2, pump_fd2) = rx2.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(cb_id2, id2);
+        assert_eq!(pump_fd2, -1, "REJECTED 应返回 -1 且不分配 socketpair");
+        assert_eq!(runtime_config::pending_v6_flows(), 0);
+
+        // 3) 异常早退（null runtime）：Drop 保底回调 -1
+        let (a3, p3) = runtime_config::try_flow_and_pending_slots(false).unwrap();
+        std::mem::forget(a3);
+        std::mem::forget(p3);
+        let (tx3, rx3) = mpsc::channel::<(u64, i32)>();
+        let ctx3 = Box::into_raw(Box::new(tx3)) as *mut libc::c_void;
+        let id3 = unsafe {
+            lis_connect_flow(
+                std::ptr::null_mut(),
+                42,
+                std::ptr::null(),
+                0,
+                ip_c.as_ptr(),
+                9999,
+                std::ptr::null(),
+                0,
+                Some(on_connect_cb),
+                ctx3,
+            )
+        };
+        assert_eq!(id3, 0);
+        let (_cb_id3, pump_fd3) = rx3.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(pump_fd3, -1);
 
         fake_agent.join().unwrap();
         (*runtime).stop();

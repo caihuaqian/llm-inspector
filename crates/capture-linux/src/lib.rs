@@ -129,11 +129,20 @@ impl CaptureBackend for LinuxBackend {
         let data_dir = self.data_dir();
         let store = self.store.clone();
         async move {
-            use std::sync::atomic::AtomicU64;
+            use llm_inspector_capture_core::FdBudget;
             use tokio::sync::mpsc;
             use tun::AbstractDevice as _;
 
             ensure_privilege()?;
+            let budget = FdBudget::bootstrap_capture();
+            tracing::info!(
+                nofile_soft = budget.nofile_soft,
+                nofile_hard = budget.nofile_hard,
+                max_active = budget.max_active_flows,
+                max_pending = budget.max_pending_flows,
+                max_pending_per_family = budget.max_pending_per_family,
+                "capture-linux FdBudget 已就绪"
+            );
 
             let (device, tun_name) = tunif::create().await.context("创建 TUN 设备失败")?;
             let device_index = device.tun_index().context("获取 TUN ifindex 失败")? as u32;
@@ -170,7 +179,7 @@ impl CaptureBackend for LinuxBackend {
 
             let (stack_handle, incoming_rx) = llm_inspector_tcp_reassembly::spawn();
             let (conn_tx, conn_rx) =
-                mpsc::channel::<llm_inspector_capture_core::CapturedConnection>(64);
+                mpsc::channel::<llm_inspector_capture_core::CapturedConnection>(512);
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
 
             // 资源持有：TUN fd 归 pump（拆读写半柄）；eBPF/v6 规则归 consumer——
@@ -181,8 +190,8 @@ impl CaptureBackend for LinuxBackend {
                 ipv6_cleanup,
             });
 
-            // 85/91 号：配置 watcher（热检 + 心跳 + 5s 对账）与流量计数
-            let counters = std::sync::Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+            // 85/91/133 号：配置 watcher（热检 + 心跳 + 5s 对账）与流量水位计数
+            let counters = config::CaptureCounters::new(budget);
             config::spawn(
                 data_dir,
                 std::sync::Arc::clone(&tgid_map),

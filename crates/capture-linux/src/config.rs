@@ -12,9 +12,10 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use llm_inspector_capture_core::FdBudget;
 use llm_inspector_runtime_config::{
     CompiledRule, FilterRule, FilterSpec, RuleMode, RuntimeConfig, applied_path, atomic_write,
     compile_rules, config_path, load,
@@ -22,8 +23,86 @@ use llm_inspector_runtime_config::{
 
 use crate::bpf::TgidMap;
 
-/// claimed/passed 流量计数（consumer 写，watcher 发布到 capture-status.json）。
-pub(crate) type Counters = (AtomicU64, AtomicU64);
+/// 捕获侧流量计数与两级并发槽预算（consumer 更新，watcher 发布到 capture-status.json）。
+pub(crate) struct CaptureCounters {
+    pub claimed: AtomicU64,
+    pub passed: AtomicU64,
+    pub saturated: AtomicU64,
+    pub active: AtomicUsize,
+    pub pending: AtomicUsize,
+    pub pending_v4: AtomicUsize,
+    pub pending_v6: AtomicUsize,
+    pub budget: FdBudget,
+}
+
+pub(crate) struct ActiveGuard(Arc<CaptureCounters>);
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct PendingGuard {
+    counters: Arc<CaptureCounters>,
+    is_ipv6: bool,
+}
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.counters.pending.fetch_sub(1, Ordering::Relaxed);
+        if self.is_ipv6 {
+            self.counters.pending_v6.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            self.counters.pending_v4.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn try_inc_under(counter: &AtomicUsize, limit: usize) -> bool {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < limit).then_some(n + 1)
+        })
+        .is_ok()
+}
+
+impl CaptureCounters {
+    pub fn new(budget: FdBudget) -> Arc<Self> {
+        Arc::new(Self {
+            claimed: AtomicU64::new(0),
+            passed: AtomicU64::new(0),
+            saturated: AtomicU64::new(0),
+            active: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
+            pending_v4: AtomicUsize::new(0),
+            pending_v6: AtomicUsize::new(0),
+            budget,
+        })
+    }
+
+    pub fn try_slots(self: &Arc<Self>, is_ipv6: bool) -> Option<(ActiveGuard, PendingGuard)> {
+        if !try_inc_under(&self.active, self.budget.max_active_flows) {
+            return None;
+        }
+        let active = ActiveGuard(Arc::clone(self));
+        if !try_inc_under(&self.pending, self.budget.max_pending_flows) {
+            return None;
+        }
+        let fam = if is_ipv6 {
+            &self.pending_v6
+        } else {
+            &self.pending_v4
+        };
+        if !try_inc_under(fam, self.budget.max_pending_per_family) {
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        let pending = PendingGuard {
+            counters: Arc::clone(self),
+            is_ipv6,
+        };
+        Some((active, pending))
+    }
+}
 
 /// 当前生效的规则集（watcher 写，事件消费任务读——eval_one_proc 的规则来源）。
 /// 89 号：直接持共享引擎的 CompiledRule（本地 ResolvedRule 枚举已删）。
@@ -54,7 +133,7 @@ fn usable_rules(cfg: &RuntimeConfig) -> Option<Vec<CompiledRule>> {
 pub(crate) fn spawn(
     data_dir: PathBuf,
     map: Arc<std::sync::Mutex<TgidMap>>,
-    counters: Arc<Counters>,
+    counters: Arc<CaptureCounters>,
     current: Arc<CurrentRules>,
     store: Option<llm_inspector_trace_store::remote::StoreEndpoint>,
     mut stop: tokio::sync::watch::Receiver<bool>,
@@ -216,8 +295,8 @@ fn write_receipt(data_dir: &std::path::Path, cfg: &RuntimeConfig) {
     );
 }
 
-/// capture-status.json 心跳（对齐 macOS：空闲也持续发布）。
-fn publish_status(data_dir: &std::path::Path, counters: &Counters) {
+/// capture-status.json 心跳（对齐 macOS / Windows：空闲也持续发布，含并发水位）。
+fn publish_status(data_dir: &std::path::Path, counters: &CaptureCounters) {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -227,8 +306,12 @@ fn publish_status(data_dir: &std::path::Path, counters: &Counters) {
         &serde_json::json!({
             "ts_ms": ts,
             "pid": std::process::id(),
-            "claimed": counters.0.load(Ordering::Relaxed),
-            "passed": counters.1.load(Ordering::Relaxed),
+            "claimed": counters.claimed.load(Ordering::Relaxed),
+            "passed": counters.passed.load(Ordering::Relaxed),
+            "active": counters.active.load(Ordering::Relaxed),
+            "pending": counters.pending.load(Ordering::Relaxed),
+            "max_active": counters.budget.max_active_flows,
+            "saturated": counters.saturated.load(Ordering::Relaxed),
         })
         .to_string(),
     );

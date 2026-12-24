@@ -15,6 +15,9 @@ use std::path::PathBuf;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
+pub mod budget;
+pub use budget::{FdBudget, raise_nofile_rlimit};
+
 /// 连接唯一标识（单个 CaptureSession 内单调递增）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnectionId(pub u64);

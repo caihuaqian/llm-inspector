@@ -571,3 +571,84 @@ async fn queued_writes_preserve_order_when_send_buffer_fills() {
         assert_eq!(tail, &b"ABCDEFGHI"[3 - extra..]);
     }
 }
+
+/// 133 号：当客户端在 SYN 门控期间主动放弃连接（无论是外部 SocketClose 调 `abort_flow`
+/// 还是线缆上发来客户端 `RST` 包），`Incoming::cancelled()` 必须立即唤醒消费者中止上游 `preconnect`。
+#[tokio::test]
+async fn gated_syn_abort_via_external_socket_close_and_client_rst_wakes_cancelled() {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{Ipv4Packet, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber};
+
+    let (handle, mut incoming) = spawn();
+    let aborter = handle.aborter();
+    let mut outbound = handle.outbound;
+    let mut client = TestClient::new();
+
+    // 1) 场景 A：模拟 Windows SocketClose（RFC 9293 §3.10.4：SYN-SENT 下 close 不发 RST 包，靠 SocketClose 通知）
+    let _sock_a = client.connect(dst(), 41001);
+    client.pump(&handle.packets, &mut outbound).await;
+    let mut inc_a = tokio::time::timeout(Duration::from_secs(1), incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!inc_a.is_cancelled());
+    let tuple_a = (inc_a.src, inc_a.dst);
+    aborter.abort_flow(tuple_a);
+    tokio::time::timeout(Duration::from_millis(500), inc_a.cancelled())
+        .await
+        .expect("abort_flow 应立即唤醒 Incoming::cancelled");
+    assert!(inc_a.is_cancelled());
+
+    // 2) 场景 B：模拟客户端在门控期直接发来裸 RST 包
+    let _sock_b = client.connect(dst(), 41002);
+    client.pump(&handle.packets, &mut outbound).await;
+    let mut inc_b = tokio::time::timeout(Duration::from_secs(1), incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!inc_b.is_cancelled());
+
+    // 构造客户端 (inc_b.src -> inc_b.dst) 的裸 IPv4 TCP RST 包喂入重组栈
+    let (std::net::IpAddr::V4(src_ip), std::net::IpAddr::V4(dst_ip)) =
+        (inc_b.src.ip(), inc_b.dst.ip())
+    else {
+        panic!("expected ipv4");
+    };
+    let repr = TcpRepr {
+        src_port: inc_b.src.port(),
+        dst_port: inc_b.dst.port(),
+        seq_number: TcpSeqNumber(1),
+        ack_number: None,
+        window_len: 0,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None; 3],
+        payload: &[],
+        control: TcpControl::Rst,
+        timestamp: None,
+    };
+    let mut tcp_buf = vec![0u8; 20];
+    repr.emit(
+        &mut TcpPacket::new_unchecked(&mut tcp_buf[..]),
+        &IpAddress::Ipv4(src_ip),
+        &IpAddress::Ipv4(dst_ip),
+        &ChecksumCapabilities::default(),
+    );
+    let mut ip_buf = vec![0u8; 40];
+    let mut ip = Ipv4Packet::new_unchecked(&mut ip_buf);
+    ip.set_version(4);
+    ip.set_header_len(20);
+    ip.set_total_len(40);
+    ip.set_next_header(smoltcp::wire::IpProtocol::Tcp);
+    ip.set_src_addr(src_ip);
+    ip.set_dst_addr(dst_ip);
+    ip.fill_checksum();
+    ip_buf[20..].copy_from_slice(&tcp_buf);
+
+    handle.packets.send(ip_buf).await.unwrap();
+    tokio::time::timeout(Duration::from_millis(500), inc_b.cancelled())
+        .await
+        .expect("门控期收到客户端 RST 应立即唤醒 Incoming::cancelled");
+    assert!(inc_b.is_cancelled());
+}

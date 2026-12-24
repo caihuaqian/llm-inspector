@@ -21,10 +21,12 @@ use tokio::sync::mpsc;
 use crate::conn::{ConnShared, Gate, Incoming, ProcessInfo, ReassembledStream};
 use crate::device::{InboundQueue, OutboundTx, VirtualDevice};
 
-/// 消费者命令（无界：裁决/控制绝不能因背压丢失）。
+/// 消费者与外部生命周期命令（无界：裁决/控制绝不能因背压丢失）。
 pub(crate) enum ConnCmd {
     /// 裁决：放行（true，回 SYN-ACK）/ 拒绝（false，回 RST）
     Accept((SocketAddr, SocketAddr), bool),
+    /// 外部通知（如 WinDivert SocketClose / eBPF 关流）：客户端已放弃门控中的连接
+    Abort((SocketAddr, SocketAddr)),
 }
 
 /// 每连接状态。
@@ -36,6 +38,22 @@ struct Conn {
     shared: Arc<ConnShared>,
     /// 门控期间扣住的原始 SYN 包（含可能的 TFO 数据）
     held_syn: Option<Vec<u8>>,
+    /// 门控期客户端主动放弃时向 `Incoming::cancelled()` 广播取消
+    cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+/// 轻量克隆句柄：供包源侧（如 WinDivert SOCKET 层 `SocketClose`）在拆走 `packets`/`outbound` 后通知栈中止门控连接。
+#[derive(Clone)]
+pub struct ReassemblerAborter {
+    cmd_tx: mpsc::UnboundedSender<ConnCmd>,
+}
+
+impl ReassemblerAborter {
+    /// 通知重组栈：客户端已主动关闭 `(src, dst)` 本地 socket（例如 Happy Eyeballs 250ms 放弃慢 IPv6 SYN）。
+    /// 若该连接仍处于 SYN 门控期，立即清理门控表项并唤醒 `Incoming::cancelled()` 中止上游 `preconnect`。
+    pub fn abort_flow(&self, tuple: (SocketAddr, SocketAddr)) {
+        let _ = self.cmd_tx.send(ConnCmd::Abort(tuple));
+    }
 }
 
 /// 重组器句柄（包源侧持有）。
@@ -44,14 +62,30 @@ pub struct ReassemblerHandle {
     pub packets: mpsc::Sender<Vec<u8>>,
     /// 栈 → 包源：出包（SYN-ACK/ACK/数据/FIN/RST，注入回应用网络）
     pub outbound: mpsc::Receiver<Vec<u8>>,
+    aborter: ReassemblerAborter,
+}
+
+impl ReassemblerHandle {
+    /// 获取可跨线程克隆的门控取消器（在移动 `packets` / `outbound` 前提取）。
+    pub fn aborter(&self) -> ReassemblerAborter {
+        self.aborter.clone()
+    }
+
+    /// 通知重组栈客户端已主动关闭 `(src, dst)` 本地 socket。
+    pub fn abort_flow(&self, tuple: (SocketAddr, SocketAddr)) {
+        self.aborter.abort_flow(tuple);
+    }
 }
 
 /// 启动重组栈。返回 (句柄, 新连接事件流)。
 pub fn spawn() -> (ReassemblerHandle, mpsc::Receiver<Incoming>) {
-    let (packet_tx, mut packet_rx) = mpsc::channel::<Vec<u8>>(1024);
-    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(1024);
-    let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>(256);
+    let (packet_tx, mut packet_rx) = mpsc::channel::<Vec<u8>>(2048);
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(2048);
+    let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>(2048);
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ConnCmd>();
+    let aborter = ReassemblerAborter {
+        cmd_tx: cmd_tx.clone(),
+    };
 
     let inbound: InboundQueue = Arc::new(std::sync::Mutex::new(VecDeque::new()));
     let mut stack = TcpStack::new(Arc::clone(&inbound), out_tx, cmd_tx.clone(), incoming_tx);
@@ -85,6 +119,7 @@ pub fn spawn() -> (ReassemblerHandle, mpsc::Receiver<Incoming>) {
         ReassemblerHandle {
             packets: packet_tx,
             outbound: out_rx,
+            aborter,
         },
         incoming_rx,
     )
@@ -158,6 +193,17 @@ impl TcpStack {
     fn handle_cmd(&mut self, cmd: ConnCmd) {
         match cmd {
             ConnCmd::Accept(tuple, ok) => self.gate_release(tuple, ok),
+            ConnCmd::Abort(tuple) => self.gate_abort(tuple),
+        }
+    }
+
+    fn gate_abort(&mut self, tuple: (SocketAddr, SocketAddr)) {
+        if self.conns.get(&tuple).is_some_and(|c| c.gated) {
+            if let Some(mut removed) = self.conns.remove(&tuple) {
+                if let Some(tx) = removed.cancel_tx.take() {
+                    let _ = tx.send(true);
+                }
+            }
         }
     }
 
@@ -181,13 +227,15 @@ impl TcpStack {
                     let shared = ConnShared::new();
                     let stream = ReassembledStream::new(Arc::clone(&shared));
                     let gate = Gate::new(self.cmd_tx.clone(), tuple);
-                    let incoming = Incoming::new(src, dst, None, gate, stream);
+                    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                    let incoming = Incoming::new(src, dst, None, gate, stream, cancel_rx);
                     let conn = Conn {
                         gated: true,
                         handle: None,
                         send_offset: 0,
                         shared,
                         held_syn: Some(raw.to_vec()),
+                        cancel_tx: Some(cancel_tx),
                     };
                     self.conns.insert(tuple, conn);
                     if self.incoming_tx.try_send(incoming).is_err() {
@@ -199,8 +247,17 @@ impl TcpStack {
                     false
                 }
             }
-        } else if self.conns.contains_key(&tuple) {
-            true
+        } else if let Some(conn) = self.conns.get(&tuple) {
+            if conn.gated {
+                if tcp.rst() || tcp.fin() {
+                    // 客户端在门控期发 RST/FIN 放弃连接：立即删表并通知消费者中止上游 preconnect
+                    self.gate_abort(tuple);
+                }
+                // 门控期 smoltcp 尚无 SocketHandle，非 SYN 包不入栈
+                false
+            } else {
+                true
+            }
         } else if tcp.rst() {
             false // 无主 RST：吞掉
         } else {
@@ -218,6 +275,7 @@ impl TcpStack {
         if !conn.gated {
             return;
         }
+        conn.cancel_tx = None;
         let held = conn.held_syn.take();
         if !ok {
             self.conns.remove(&tuple);

@@ -16,6 +16,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use llm_inspector_capture_core::FdBudget;
 use llm_inspector_capture_ipc as ipc;
 use llm_inspector_runtime_config::{
     RuntimeConfig, atomic_write, compile_rules, config_path, load, rules::CompiledRule, rules_claim,
@@ -23,8 +24,6 @@ use llm_inspector_runtime_config::{
 use llm_inspector_tcp_reassembly::Incoming;
 use windivert::address::WinDivertAddress;
 use windivert::prelude::*;
-
-pub const MAX_ACTIVE_FLOWS: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct CaptureOptions {
@@ -46,10 +45,15 @@ struct SharedState {
     data_dir: PathBuf,
     self_pid: u32,
     parent_pid: Option<u32>,
+    budget: FdBudget,
     snapshot: RwLock<RuleSnapshot>,
     active_flows: AtomicUsize,
+    pending_flows: AtomicUsize,
+    pending_v4: AtomicUsize,
+    pending_v6: AtomicUsize,
     claimed: AtomicU64,
     passed: AtomicU64,
+    saturated: AtomicU64,
     next_flow_id: AtomicU64,
     stopped: AtomicBool,
     flow_meta: Mutex<HashMap<(SocketAddr, SocketAddr), ClaimedMeta>>,
@@ -58,36 +62,71 @@ struct SharedState {
 struct ClaimedMeta {
     pid: u32,
     process_path: String,
-    _slot: FlowSlot,
+    _active: ActiveSlot,
+    pending: PendingSlot,
 }
 
-struct FlowSlot(Arc<SharedState>);
-impl Drop for FlowSlot {
+struct ActiveSlot(Arc<SharedState>);
+impl Drop for ActiveSlot {
     fn drop(&mut self) {
         self.0.active_flows.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-impl SharedState {
-    fn try_slot(self: &Arc<Self>) -> Option<FlowSlot> {
-        let mut cur = self.active_flows.load(Ordering::Relaxed);
-        loop {
-            if cur >= MAX_ACTIVE_FLOWS {
-                return None;
-            }
-            match self.active_flows.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(FlowSlot(Arc::clone(self))),
-                Err(actual) => cur = actual,
-            }
+struct PendingSlot {
+    state: Arc<SharedState>,
+    is_ipv6: bool,
+}
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        self.state.pending_flows.fetch_sub(1, Ordering::Relaxed);
+        if self.is_ipv6 {
+            self.state.pending_v6.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            self.state.pending_v4.fetch_sub(1, Ordering::Relaxed);
         }
     }
+}
 
-    fn decide_claim(self: &Arc<Self>, pid: u32, proc_cache: &mut ProcessPathCache) -> Option<ClaimedMeta> {
+fn try_inc_under(counter: &AtomicUsize, limit: usize) -> bool {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < limit).then_some(n + 1)
+        })
+        .is_ok()
+}
+
+impl SharedState {
+    fn try_slots(self: &Arc<Self>, is_ipv6: bool) -> Option<(ActiveSlot, PendingSlot)> {
+        if !try_inc_under(&self.active_flows, self.budget.max_active_flows) {
+            return None;
+        }
+        let active = ActiveSlot(Arc::clone(self));
+        if !try_inc_under(&self.pending_flows, self.budget.max_pending_flows) {
+            return None;
+        }
+        let fam_counter = if is_ipv6 {
+            &self.pending_v6
+        } else {
+            &self.pending_v4
+        };
+        if !try_inc_under(fam_counter, self.budget.max_pending_per_family) {
+            self.pending_flows.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        let pending = PendingSlot {
+            state: Arc::clone(self),
+            is_ipv6,
+        };
+        Some((active, pending))
+    }
+
+    fn decide_claim(
+        self: &Arc<Self>,
+        pid: u32,
+        is_ipv6: bool,
+        proc_cache: &mut ProcessPathCache,
+    ) -> Option<ClaimedMeta> {
         if pid == 0 || pid == 4 || pid == self.self_pid || self.parent_pid == Some(pid) {
             return None;
         }
@@ -115,15 +154,17 @@ impl SharedState {
             return None;
         }
         drop(guard);
-        let Some(slot) = self.try_slot() else {
+        let Some((active, pending)) = self.try_slots(is_ipv6) else {
             self.passed.fetch_add(1, Ordering::Relaxed);
+            self.saturated.fetch_add(1, Ordering::Relaxed);
             return None;
         };
         self.claimed.fetch_add(1, Ordering::Relaxed);
         Some(ClaimedMeta {
             pid,
             process_path: path_str.to_string(),
-            _slot: slot,
+            _active: active,
+            pending,
         })
     }
 }
@@ -193,6 +234,10 @@ fn refresh_state(state: &SharedState, last_stamp: &mut Option<FileStamp>) {
         "pid": state.self_pid,
         "claimed": state.claimed.load(Ordering::Relaxed),
         "passed": state.passed.load(Ordering::Relaxed),
+        "active": state.active_flows.load(Ordering::Relaxed),
+        "pending": state.pending_flows.load(Ordering::Relaxed),
+        "max_active": state.budget.max_active_flows,
+        "saturated": state.saturated.load(Ordering::Relaxed),
     });
     let _ = atomic_write(
         &state.data_dir.join("capture-status.json"),
@@ -398,14 +443,20 @@ pub async fn run(opts: CaptureOptions) -> Result<()> {
         plugins: vec![],
     }));
 
+    let budget = FdBudget::bootstrap_capture();
     let state = Arc::new(SharedState {
         data_dir: opts.data_dir.clone(),
         self_pid: std::process::id(),
         parent_pid: opts.parent_pid,
+        budget,
         snapshot: RwLock::new(RuleSnapshot::default()),
         active_flows: AtomicUsize::new(0),
+        pending_flows: AtomicUsize::new(0),
+        pending_v4: AtomicUsize::new(0),
+        pending_v6: AtomicUsize::new(0),
         claimed: AtomicU64::new(0),
         passed: AtomicU64::new(0),
+        saturated: AtomicU64::new(0),
         next_flow_id: AtomicU64::new(1),
         stopped: AtomicBool::new(false),
         flow_meta: Mutex::new(HashMap::new()),
@@ -531,8 +582,9 @@ pub async fn run(opts: CaptureOptions) -> Result<()> {
             }
         })?;
 
-    // 启动共享用户态 TCP 重组栈（带 SYN 门控）
+    // 启动共享用户态 TCP 重组栈（带 SYN 门控与 SocketClose 取消通道）
     let (stack_handle, mut incoming_rx) = llm_inspector_tcp_reassembly::spawn();
+    let stack_aborter = stack_handle.aborter();
     let to_stack = stack_handle.packets;
     let mut from_stack = stack_handle.outbound;
 
@@ -661,7 +713,7 @@ pub async fn run(opts: CaptureOptions) -> Result<()> {
                             flows.insert(reverse, FlowVerdict::PassThrough { last_seen: now });
                         }
 
-                        if let Some(meta) = state.decide_claim(pid, &mut proc_cache) {
+                        if let Some(meta) = state.decide_claim(pid, dst.is_ipv6(), &mut proc_cache) {
                             state.flow_meta.lock().unwrap().insert(tuple, meta);
                             flows.insert(tuple, FlowVerdict::Intercept { last_seen: now });
                             if let Some(p) = pending_syns.remove(&tuple) {
@@ -683,11 +735,16 @@ pub async fn run(opts: CaptureOptions) -> Result<()> {
                         }
                     }
                     DriverEvent::SocketClose { src, dst } => {
-                        if let Some(p) = pending_syns.remove(&(src, dst)) {
+                        let tuple = (src, dst);
+                        if let Some(p) = pending_syns.remove(&tuple) {
                             for (a, d) in p.packets {
                                 reinject(&inject_wd, a, d);
                             }
                         }
+                        // 133 号：若该流仍处于 SYN 门控（例如 Happy Eyeballs 250ms 取消死 IPv6），
+                        // 立即通知重组栈唤醒 `Incoming::cancelled()`，同步中止 IPC 与上游 `preconnect`。
+                        state.flow_meta.lock().unwrap().remove(&tuple);
+                        stack_aborter.abort_flow(tuple);
                     }
                     DriverEvent::NetPacket { addr, data, parsed } => {
                         let tuple = (parsed.src, parsed.dst);
@@ -745,14 +802,16 @@ pub async fn run(opts: CaptureOptions) -> Result<()> {
 }
 
 async fn handle_gated_incoming(
-    inc: Incoming,
+    mut inc: Incoming,
     state: Arc<SharedState>,
     client_if: Arc<Mutex<HashMap<SocketAddr, (u32, u32)>>>,
 ) {
     let tuple = (inc.src, inc.dst);
     let Some(claimed) = state.flow_meta.lock().unwrap().remove(&tuple) else {
-        // 极端竞态无元数据：Fail-Open 盲透传真实目标
-        fallback_direct(inc).await;
+        if !inc.is_cancelled() {
+            // 极端竞态无元数据且客户端尚未关闭：Fail-Open 盲透传真实目标
+            fallback_direct(inc).await;
+        }
         client_if.lock().unwrap().remove(&tuple.0);
         return;
     };
@@ -760,7 +819,8 @@ async fn handle_gated_incoming(
     let ClaimedMeta {
         pid,
         process_path,
-        _slot,
+        _active,
+        pending,
     } = claimed;
     let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed);
     let meta = ipc::FlowOpen {
@@ -772,12 +832,24 @@ async fn handle_gated_incoming(
         port: inc.dst.port(),
     };
 
-    let handshake = async {
-        let mut agent = ipc::connect_endpoint(&state.data_dir).await?;
-        ipc::open_flow(&mut agent, &meta).await?;
-        Ok::<_, std::io::Error>(agent)
-    }
-    .await;
+    let handshake = tokio::select! {
+        biased;
+        _ = inc.cancelled() => {
+            // 客户端已在门控期主动关闭本地 socket（如 250ms Happy Eyeballs 放弃慢连接）：
+            // 直接退出即可丢弃 Named Pipe 握手流，宿主 receive_connection 同步中止上游 preconnect。
+            drop(pending);
+            drop(_active);
+            client_if.lock().unwrap().remove(&tuple.0);
+            return;
+        }
+        res = async {
+            let mut agent = ipc::connect_endpoint(&state.data_dir).await?;
+            ipc::open_flow(&mut agent, &meta).await?;
+            Ok::<_, std::io::Error>(agent)
+        } => res,
+    };
+    // 门控期结束：立即释放建连配额（已建连流仅继续持有 _active 直至流关闭）
+    drop(pending);
 
     match handshake {
         Ok(mut agent) => {
@@ -794,12 +866,17 @@ async fn handle_gated_incoming(
             fallback_direct(inc).await;
         }
     }
-    drop(_slot); // 释放 FlowSlot
+    drop(_active);
     client_if.lock().unwrap().remove(&tuple.0);
 }
 
-async fn fallback_direct(inc: Incoming) {
-    match tokio::net::TcpStream::connect(inc.dst).await {
+async fn fallback_direct(mut inc: Incoming) {
+    let connected = tokio::select! {
+        biased;
+        _ = inc.cancelled() => return,
+        res = tokio::net::TcpStream::connect(inc.dst) => res,
+    };
+    match connected {
         Ok(mut up) => {
             let _ = up.set_nodelay(true);
             let mut captured = inc.accept();

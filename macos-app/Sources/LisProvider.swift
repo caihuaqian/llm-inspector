@@ -13,22 +13,18 @@ func c_lis_start_with_config(
     _ dataDir: UnsafePointer<CChar>, _ cliJson: UnsafePointer<CChar>?
 ) -> UnsafeMutableRawPointer?
 
-/// 53 号 + 111 号：接管判定并原子预留 256 并发槽（超额直接返回 0 透明直放，绝不发假 peerReset）
-@_silgen_name("lis_should_claim")
-func c_lis_should_claim(_ pid: UInt32, _ path: UnsafePointer<CChar>) -> Int32
+/// 133 号：按地址族隔离预留双级配额（总活跃上限 2048 + 单地址族建连期隔离上限，超额直接返回 0 透明直放）
+@_silgen_name("lis_should_claim_v2")
+func c_lis_should_claim_v2(_ pid: UInt32, _ path: UnsafePointer<CChar>, _ isIpv6: Int32) -> Int32
 
-/// `socketpair` 创建失败未能进入 `lis_attach_flow` 时归还已预留槽位
-@_silgen_name("lis_release_slot")
-func c_lis_release_slot()
-
-/// 111 号 §3.3：纯异步接管——Rust Tokio 任务在上游建连定论时通过 `onReady` 回调唤醒 Swift，
-/// 全程 0 条 GCD / Swift 线程阻塞，同时 100% 保持 81 号 TCP 延迟 open 与零人为短超时语义。
-@_silgen_name("lis_attach_flow")
-func c_lis_attach_flow(
-    _ rt: UnsafeMutableRawPointer?, _ fd: Int32, _ pid: UInt32,
+/// 133 号：延迟创建 `socketpair` 的纯异步建连——建连门控期 0 `socketpair` 开销，
+/// 仅在上游 `ACCEPTED` 时按需建对并通过 `onReady(ctx, flowId, pumpFd)` 返回 `pumpFd >= 0`（失败返回 `-1`）。
+@_silgen_name("lis_connect_flow")
+func c_lis_connect_flow(
+    _ rt: UnsafeMutableRawPointer?, _ pid: UInt32,
     _ processPath: UnsafePointer<CChar>?, _ srcPort: UInt16,
     _ dstIp: UnsafePointer<CChar>?, _ dstPort: UInt16,
-    _ dstHost: UnsafePointer<CChar>?,
+    _ dstHost: UnsafePointer<CChar>?, _ isIpv6: Int32,
     _ onReady: LisReadyCallback?, _ readyCtx: UnsafeMutableRawPointer?
 ) -> UInt64
 
@@ -156,38 +152,25 @@ class TransparentProxyProvider: NETransparentProxyProvider {
             return false // 归属未知 → 放行（R05：不伪造）
         }
         let path = processInfo.path ?? ""
+        let isIpv6: Int32 = remote.hostname.contains(":") ? 1 : 0
         let claimed = path.withCString { cPath in
-            c_lis_should_claim(processInfo.pid, cPath)
+            c_lis_should_claim_v2(processInfo.pid, cPath, isIpv6)
         } != 0
         guard claimed else {
-            return false // 非目标进程或 256 并发槽已满 → 系统原样直连
+            return false // 非目标进程或当前地址族建连/总并发槽已满 → 系统原样直连
         }
 
         flowCounter.add(1)
         log.info("[DEATH-DIAG] intercept flow#\(self.flowCounter.load(ordering: .relaxed)) pid=\(processInfo.pid) dst=\(remote.hostname, privacy: .public):\(remote.port, privacy: .public)")
 
         Task {
-            // 81 号 + 111 号：先建 socketpair 并通过纯异步回调等待上游真实建连完成（0 阻塞线程）；
-            // 收到 ready == 1 才调 tcpFlow.open，失败按 peerReset 关流（Happy Eyeballs 自愈照常）。
-            var fds: [Int32] = [0, 0]
-            let rc = fds.withUnsafeMutableBufferPointer {
-                socketpair(AF_UNIX, SOCK_STREAM, 0, $0.baseAddress)
-            }
-            guard rc == 0 else {
-                c_lis_release_slot()
-                log.error("socketpair 失败")
-                Self.closeRefused(tcpFlow)
-                return
-            }
-            let rustFd = fds[0]
-            let pumpFd = fds[1]
-
-            let (flowId, ready) = await self.attachRustAsync(
-                rustFd: rustFd, processInfo: processInfo, remote: remote
+            // 81 号 + 111 号 + 133 号：建连期零 socketpair 预分配，纯异步回调等待上游真实建连；
+            // 收到 pumpFd >= 0 才调 tcpFlow.open，失败（pumpFd < 0）按 peerReset 关流（Happy Eyeballs 自愈照常）。
+            let (flowId, pumpFd) = await self.connectRustAsync(
+                processInfo: processInfo, remote: remote, isIpv6: isIpv6
             )
-            guard ready == 1, flowId > 0 else {
+            guard pumpFd >= 0, flowId > 0 else {
                 log.info("[flow ready] \(remote.hostname, privacy: .public):\(remote.port, privacy: .public) 上游建连失败——不 open（诚实报连接失败）")
-                close(pumpFd)
                 Self.closeRefused(tcpFlow)
                 return
             }
@@ -210,9 +193,9 @@ class TransparentProxyProvider: NETransparentProxyProvider {
         return true
     }
 
-    /// 将 `rustFd` 移交 Rust Tokio 运行时，并异步挂起等待上游真实建连就绪回调（0 GCD 线程占用）。
-    private func attachRustAsync(
-        rustFd: Int32, processInfo: ProcessInfo, remote: NWHostEndpoint
+    /// 异步请求 Rust Tokio 运行时完成上游真实建连，连通后按需分配并返回 `pumpFd`（0 GCD 线程占用、失败流 0 socketpair 开销）。
+    private func connectRustAsync(
+        processInfo: ProcessInfo, remote: NWHostEndpoint, isIpv6: Int32
     ) async -> (UInt64, Int32) {
         let rt = self.runtime
         let port = UInt16(remote.port) ?? 0
@@ -224,10 +207,10 @@ class TransparentProxyProvider: NETransparentProxyProvider {
             _ = hostStr.withCString { hostIn in
                 pathStr.withCString { pathIn in
                     "0.0.0.0".withCString { ipIn in
-                        c_lis_attach_flow(
-                            rt, rustFd, processInfo.pid,
+                        c_lis_connect_flow(
+                            rt, processInfo.pid,
                             pathIn, 0,
-                            ipIn, port, hostIn,
+                            ipIn, port, hostIn, isIpv6,
                             lisReadyTrampoline, ctx
                         )
                     }

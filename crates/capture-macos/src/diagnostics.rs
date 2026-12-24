@@ -52,11 +52,16 @@ pub fn start(dir: &Path, stopped: Arc<AtomicBool>) {
                 ticks += 1;
                 if ticks % 30 == 0 && !stopped.load(Ordering::Relaxed) {
                     let (accepted, rejected) = crate::runtime_config::claim_counts();
+                    let active = crate::runtime_config::active_flows();
+                    let pending = crate::runtime_config::pending_flows();
+                    let pending_v6 = crate::runtime_config::pending_v6_flows();
+                    let saturated = crate::runtime_config::saturated_count();
                     record(
                         &dir,
                         &format!(
-                            "心跳 rss={}KB claimed={accepted} passed={rejected}",
-                            rss_kb()
+                            "心跳 rss={}KB active={active}/{} pending={pending}(v6:{pending_v6}) claimed={accepted} passed={rejected} saturated={saturated}",
+                            rss_kb(),
+                            crate::runtime_config::max_active_flows(),
                         ),
                     );
                 }

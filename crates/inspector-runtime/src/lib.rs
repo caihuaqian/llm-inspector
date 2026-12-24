@@ -101,6 +101,14 @@ impl RuntimeHandle {
             .with_ansi(false)
             .with_writer(std::sync::Mutex::new(log))
             .try_init();
+        let budget = llm_inspector_capture_core::FdBudget::bootstrap_runtime();
+        let max_runtime_flows = budget.max_active_flows;
+        tracing::info!(
+            nofile_soft = budget.nofile_soft,
+            nofile_hard = budget.nofile_hard,
+            max_runtime_flows,
+            "宿主进程 FdBudget 已就绪"
+        );
         let mut resources = AgentResources {
             lock: Some(lock),
             socket: ipc::socket_path(data_dir),
@@ -192,11 +200,15 @@ impl RuntimeHandle {
                     .unwrap_or_default();
                 let claimed = capture["claimed"].as_u64().unwrap_or(0);
                 let passed = capture["passed"].as_u64().unwrap_or(0);
+                let active = capture["active"].as_u64().unwrap_or(0);
+                let pending = capture["pending"].as_u64().unwrap_or(0);
+                let max_active = capture["max_active"].as_u64().unwrap_or(0);
+                let saturated = capture["saturated"].as_u64().unwrap_or(0);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|t| t.as_millis() as u64)
                     .unwrap_or(0);
-                let payload = serde_json::json!({"ts_ms":now,"verdict":{"seen":claimed+passed,"claimed":claimed,"passed":passed},
+                let payload = serde_json::json!({"ts_ms":now,"verdict":{"seen":claimed+passed,"claimed":claimed,"passed":passed,"active":active,"pending":pending,"max_active":max_active,"saturated":saturated},
                     "open_total":open,"open_flows":flows.iter().map(|f|serde_json::json!({"flow":f.flow,"req":f.req,"pid":f.pid,
                     "process":f.process,"dest":f.dest,"phase":f.phase,"req_bytes":f.req_bytes,"resp_bytes":f.resp_bytes,"start_ms":f.start_ms})).collect::<Vec<_>>()});
                 let _ = llm_inspector_runtime_config::atomic_write(
@@ -223,7 +235,11 @@ impl RuntimeHandle {
                     _ = stopped.changed() => break Ok(()),
                     accepted = listener.accept() => {
                         let stream = match accepted { Ok(v) => v, Err(e) => break Err(e.into()) };
-                        if flows.len() >= 1024 || !worker_control.ready.load(Ordering::Relaxed) { continue; }
+                        if !worker_control.ready.load(Ordering::Relaxed) { continue; }
+                        if flows.len() >= max_runtime_flows {
+                            tracing::warn!(in_flight = flows.len(), max = max_runtime_flows, "宿主在途连接已达上限，丢弃新入站 IPC 流");
+                            continue;
+                        }
                         let ctx = Arc::clone(&ctx);
                         let id = NEXT_FLOW_ID.fetch_add(1, Ordering::Relaxed);
                         let paused = worker_control.dir.join("agent.paused").exists();
@@ -417,20 +433,33 @@ where
         Ok(ip) => Destination::Resolved(std::net::SocketAddr::new(ip, meta.port)),
         Err(_) => Destination::Hostname(meta.host, meta.port),
     };
-    // 81 号 TCP 延迟 open：先对原应用选定的目标建**唯一一条**上游 TCP，
-    // 成功才回 ACCEPTED——扩展收到 ACCEPTED 才调 tcpFlow.open，应用看到的
-    // "已连接"背后是一条真实存在的上游连接；失败则如实回拒（应用得到与
-    // 直连一致的连接失败，Happy Eyeballs 自愈照常工作）。
-    // 直连腿无超时（OS ~75s 与直连同语义；79 号教训：超时是透明性的敌人）。
-    let preconnected = match preconnect(&destination).await {
-        Ok(tcp) => tcp,
-        Err(e) => {
-            tracing::info!(
-                "PRECONNECT_FAIL: {}:{} err={e:?}",
-                destination.host(),
-                destination.port()
+    // 81 号 TCP 延迟 open + 133 号对端取消联动：
+    // 先对原应用选定的目标建**唯一一条**上游 TCP，成功才回 ACCEPTED；
+    // 直连腿不设人为短超时（79 号），但同时监听 IPC 通道对端是否提前关闭——
+    // 一旦捕获端因客户端放弃（如 Happy Eyeballs 250ms 取消死 IPv6）关闭了握手流，
+    // 宿主立即丢弃 preconnect future 释放上游半开 socket 与句柄。
+    let mut abort_probe = [0u8; 1];
+    let preconnected = tokio::select! {
+        biased;
+        res = preconnect(&destination) => match res {
+            Ok(tcp) => tcp,
+            Err(e) => {
+                tracing::info!(
+                    "PRECONNECT_FAIL: {}:{} err={e:?}",
+                    destination.host(),
+                    destination.port()
+                );
+                let _ = ipc::write_frame(&mut stream, ipc::REJECTED, e.to_string().as_bytes()).await;
+                return Ok(());
+            }
+        },
+        probe = tokio::io::AsyncReadExt::read(&mut stream, &mut abort_probe) => {
+            tracing::debug!(
+                id,
+                dest = %format!("{}:{}", destination.host(), destination.port()),
+                ?probe,
+                "捕获端在 preconnect 完成前已关闭 IPC 流，立即中止上游建连"
             );
-            let _ = ipc::write_frame(&mut stream, ipc::REJECTED, e.to_string().as_bytes()).await;
             return Ok(());
         }
     };

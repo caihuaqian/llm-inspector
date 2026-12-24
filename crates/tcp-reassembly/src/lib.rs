@@ -16,4 +16,4 @@ mod device;
 mod stack;
 
 pub use conn::{Incoming, ProcessInfo, ReadOutcome, ReassembledStream};
-pub use stack::{ReassemblerHandle, spawn};
+pub use stack::{ReassemblerAborter, ReassemblerHandle, spawn};
