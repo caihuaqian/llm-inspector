@@ -2,6 +2,24 @@
 
 [Back to README](./README.md) · [中文](./CHANGELOG.md) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases) · [Gitee Releases](https://gitee.com/tlaic/llm-inspector/releases)
 
+## 0.32.0
+
+### Added
+
+- **Binary Connect / Protobuf bidirectional stream support for JS dialects**:
+  - Independently detects binary `Content-Type` (`connect+proto`, `connect+json`, `proto`/`protobuf`/`x-protobuf`, `grpc*`, `octet-stream`) on request and response headers and passes payloads to JS dialects with lossless Latin-1 byte fidelity;
+  - Adds HTTP upstream streaming via `RequestChunk` (with `fin` half-close signal) and optional JS callback `onRequestChunk({ ts, flowId, reqSeq, chunk, fin })`, pre-warming `dialect_req_dec` at `ResponseStart` for HTTP-level gzip bidirectional streams;
+  - Propagates `reqSeq` on `onRequest` / `onResponseChunk` and adds optional `onRequestComplete({ ts, flowId, reqSeq, flowEnd })` for HTTP/2-multiplexed RPCs without query session keys;
+  - Exposes `Lis.zstd()` in QuickJS (Latin-1 roundtrip, 32 MiB output cap) with `connect_binary_replay` integration tests.
+- **Adaptive `FdBudget`, family-isolated pending slots, lazy `socketpair`, and SYN abort**: Raises `RLIMIT_NOFILE` at startup and isolates IPv4/IPv6 pending connect quotas; defers macOS `socketpair` allocation until upstream `ACCEPTED`; switches Linux `preconnect` to concurrent tasks to eliminate HOL blocking; aborts gated upstream connects immediately when clients send `RST`/`FIN`/`SocketClose`.
+- **Non-SSE JSON responses across all 4 standard protocols**: Added non-streaming JSON parsing for Anthropic, OpenAI Chat, OpenAI Responses, and Gemini.
+- **Launch script `--detach` mode**: `scripts/lis-up.sh --detach` launches the local macOS app detached under `launchd`.
+
+### Fixed
+
+- **Emit final sample snapshots for dialect flows in `FULL` mode**: Fixed mutually skipping early returns in `full_mode_snapshot` and `finish`.
+- **Gemini envelope metadata**: Stripped inner request payload from Gemini envelope metadata.
+
 ## 0.31.0
 
 ### Added

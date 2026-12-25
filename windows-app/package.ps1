@@ -1,6 +1,6 @@
 ﻿# 构建并打包 LLM Inspector Windows x64 发行产物（图形安装包 .exe + 免安装绿色包 .zip）
 param(
-    [string]$Version = "0.31.0",
+    [string]$Version = "0.32.0",
     [string]$WinDivertDir = "C:\work\windivert",
     [string]$NsisDir = "C:\work\nsis",
     [string]$OutDir = "C:\work\dist-win",

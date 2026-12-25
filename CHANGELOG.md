@@ -2,6 +2,24 @@
 
 [返回首页](./README.zh-CN.md) · [English](./CHANGELOG.en.md) · [Gitee 发行说明](https://gitee.com/tlaic/llm-inspector/releases) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases)
 
+## 0.32.0
+
+### 新增
+
+- **二进制 Connect / Protobuf 双向流方言宿主支持**：
+  - 针对二进制 `Content-Type`（`connect+proto`、`connect+json`、`proto`/`protobuf`/`x-protobuf`、`grpc*`、`octet-stream`）独立判别请求与响应方向并走 Latin-1 字节保真透传给 JS 方言；
+  - 新增 HTTP 上行增量事件 `RequestChunk`（含 `fin` 半关信号）及可选 JS 回调 `onRequestChunk({ ts, flowId, reqSeq, chunk, fin })`，并在 `ResponseStart` 时预热请求增量解码器以兼容 HTTP 层 gzip 双向流；
+  - 全链路透传 `reqSeq`（`onRequest` / `onResponseChunk`）并新增可选回调 `onRequestComplete({ ts, flowId, reqSeq, flowEnd })`，支持无 query 会话参数的 HTTP/2 多路复用 RPC；
+  - QuickJS 宿主注入 `Lis.zstd()` 载荷层解压（Latin-1 往返 + 32 MiB 防炸弹上限），配套 `connect_binary_replay` 集成测试。
+- **跨平台捕获侧自适应 `FdBudget` 与 SYN 门控取消联动**：启动统一抬升 `RLIMIT_NOFILE`，按地址族（IPv4/IPv6）隔离建连期槽位；macOS 建连期延迟分配 `socketpair`；Linux 改为并发 `preconnect` 根治队头阻塞；Linux/Windows 在客户端门控期放弃（`RST`/`FIN`/`SocketClose`）时立即中止上游 `preconnect` 并释放配额。
+- **四大标准协议支持非 SSE JSON 响应**：Anthropic、OpenAI Chat、OpenAI Responses、Gemini 均补齐非流式 JSON 响应解析。
+- **开发脚本增强**：`scripts/lis-up.sh` 新增 `--detach` 模式，交由 macOS `launchd` 独立托管。
+
+### 修复
+
+- **`FULL` 模式下补落方言流最终快照**：修复 `full_mode_snapshot` 与 `finish` 提前返回互相跳过导致方言流缺少完整 `samples/` 最终快照的问题。
+- **Gemini 封装元数据清洗**：从 `request` 外壳元数据中剥离内层请求体，避免冗余落库。
+
 ## 0.31.0
 
 ### 新增
