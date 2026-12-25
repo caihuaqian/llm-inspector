@@ -871,10 +871,11 @@ async fn handle_gated_incoming(
 }
 
 async fn fallback_direct(mut inc: Incoming) {
+    let dst = inc.dst;
     let connected = tokio::select! {
         biased;
         _ = inc.cancelled() => return,
-        res = tokio::net::TcpStream::connect(inc.dst) => res,
+        res = tokio::net::TcpStream::connect(dst) => res,
     };
     match connected {
         Ok(mut up) => {
