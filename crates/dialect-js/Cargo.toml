@@ -12,6 +12,8 @@ rquickjs = { version = "0.15", features = ["parallel"] }
 tracing = { workspace = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
+# 137 号 H3：载荷层 zstd（RunInference 的 protobuf 字段内层压缩）
+zstd = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

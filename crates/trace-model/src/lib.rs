@@ -124,11 +124,14 @@ pub enum HttpObsEvent {
         /// 供观测侧还原真实目的地（环回腿的 TCP 目标是本机代理）。
         authority: String,
     },
+    /// 请求体增量（137 号 H2）：请求方向的字节 + 半关信号。
+    /// `fin`：请求体到此为止。chunk 可为空（纯 fin 事件）。
     RequestChunk {
         flow: FlowId,
         req: u64,
         seq: u64,
         bytes: Bytes,
+        fin: bool,
     },
     ResponseStart {
         flow: FlowId,

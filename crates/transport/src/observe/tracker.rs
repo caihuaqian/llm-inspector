@@ -66,6 +66,15 @@ pub(crate) struct FlowTracker {
     pub(crate) blobs_dir: Option<String>,
     /// 方言响应流的增量解码器（112 号：压缩在观测底座解开，JS 只看明文）
     pub(crate) dialect_dec: Option<StreamDecoder>,
+    /// 137 号 H2：请求方向的增量解码器（双向流响应开始后的上行帧；
+    /// 首个 ResponseStart 之后的 RequestChunk 才建）
+    pub(crate) dialect_req_dec: Option<StreamDecoder>,
+    /// 137 号 H1：请求 content-type 为二进制类（connect+proto / grpc /
+    /// octet-stream 等）——交给方言的字符串走 Latin-1 保真而非有损 UTF-8
+    pub(crate) binary_body: bool,
+    /// 139-B：响应 content-type 为二进制类（响应头在 ResponseStart 才到，
+    /// 无响应 Content-Type 时沿用请求侧判定）
+    pub(crate) resp_binary: bool,
     /// 请求或响应解码失败：结账时计入解析错误（原始字节仍留在样本里）
     pub(crate) decode_failed: bool,
     /// 突发累积（无 stopReason 时的 FlowEnd 兜底）
@@ -162,6 +171,10 @@ impl FlowTracker {
         let anthropic_headers =
             header("anthropic-version").is_some() || header("anthropic-beta").is_some();
         let content_type = header("content-type");
+        // 137 号 H1：二进制 content-type → 方言字符串走 Latin-1 保真
+        let binary_body = content_type
+            .as_deref()
+            .is_some_and(super::decode::is_binary_content_type);
         // 107 号：协议不看 URL。查表与按请求体裁决都在之后（RequestStart / ResponseStart）
         FlowTracker {
             route: None,
@@ -188,6 +201,9 @@ impl FlowTracker {
             phase1: None,
             blobs_dir: None,
             dialect_dec: None,
+            dialect_req_dec: None,
+            binary_body,
+            resp_binary: binary_body,
             decode_failed: false,
             last_activity_ms: start_ms,
             snapshot_bytes: 0,

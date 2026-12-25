@@ -207,6 +207,7 @@ async fn exchange(
             req: 1,
             seq: seq as u64,
             bytes: c,
+            fin: false,
         }))
         .await;
     }
@@ -447,6 +448,7 @@ async fn workbuddy_sample_becomes_a_call() {
             req: 1,
             seq: seq as u64,
             bytes: c,
+            fin: false,
         }))
         .await;
     }

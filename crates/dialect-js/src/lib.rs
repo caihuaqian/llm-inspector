@@ -139,6 +139,31 @@ fn inject_lis<'js>(c: &rquickjs::Ctx<'js>) -> Result<()> {
                 .collect()
         })?,
     )?;
+    // 完整 zstd 缓冲一次性解压（137 号 H3：载荷层——protobuf 字段内嵌的 zstd 块，
+    // 如 RunInference 的 .11.3.3；传输层 content-encoding: zstd 仍由宿主增量处理）
+    lis.set(
+        "zstd",
+        Function::new(c.clone(), |s: String| -> String {
+            let bytes: Vec<u8> = s.chars().map(|ch| ch as u32 as u8).collect();
+            // 32MB 上限（与观测底座 DECODED_LIMIT 对齐，防压缩炸弹——读的过程中就截）
+            use std::io::Read as _;
+            let Ok(mut d) = zstd::stream::read::Decoder::new(&bytes[..]) else {
+                return String::new();
+            };
+            let mut out = Vec::new();
+            if d.by_ref()
+                .take((32 * 1024 * 1024 + 1) as u64)
+                .read_to_end(&mut out)
+                .is_err()
+                || out.len() > 32 * 1024 * 1024
+            {
+                return String::new();
+            }
+            out.iter()
+                .map(|&b| char::from_u32(b as u32).unwrap())
+                .collect()
+        })?,
+    )?;
     // urlencoded 表单单字段提取（QuickJS 无 URLSearchParams；零 JS 对象构造，
     // 规避闭包返回值的生命周期绑定）
     lis.set(
@@ -214,6 +239,70 @@ mod tests {
         assert_eq!(found[1].default_route, None);
         assert_ne!(found[0].source_hash, found[1].source_hash);
         assert!(scan_dialects_dir(&dir.path().join("missing")).is_empty());
+    }
+
+    /// 137 号 H3 / 138 号 §3.4：Lis.zstd——载荷层 zstd 块解压。
+    /// 二进制字符串契约（Latin-1，charCode 0-255）往返无损；非法数据返回
+    /// 空串不抛异常；超 32MB 上限（压缩炸弹）返回空串。
+    #[test]
+    fn lis_zstd_roundtrip_invalid_and_bomb() {
+        use base64::Engine as _;
+        use std::io::Write as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let compress = |plain: &[u8]| {
+            let mut e = zstd::Encoder::new(Vec::new(), 3).unwrap();
+            e.write_all(plain).unwrap();
+            e.finish().unwrap()
+        };
+        // 全 256 字节值 ×16 轮：Latin-1 保真（>=0x80 与 0x00 都不能丢）
+        let plain: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        let comp = compress(&plain);
+        assert_eq!(&comp[..4], &[0x28, 0xb5, 0x2f, 0xfd], "夹具自检:zstd 魔数");
+
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|c| {
+            inject_lis(&c).unwrap();
+            // 往返：解压结果逐字节等于原文
+            let ok: bool = c
+                .eval(
+                    format!(
+                        r#"(function() {{
+                            const out = Lis.zstd(Lis.b64decode("{}"));
+                            if (out.length !== 4096) return false;
+                            for (let i = 0; i < out.length; i++)
+                                if (out.charCodeAt(i) !== i % 256) return false;
+                            return true;
+                        }})()"#,
+                        b64(&comp)
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            assert!(ok, "zstd 解压必须按 Latin-1 逐字节还原");
+            // 非法数据（非 zstd 魔数）→ 空串，不抛异常
+            let bad: String = c
+                .eval(format!(r#"Lis.zstd(Lis.b64decode("{}"))"#, b64(b"not zstd at all")).as_bytes())
+                .unwrap();
+            assert_eq!(bad, "", "非法数据返回空串");
+            // 截断的合法流（魔数对但内容截断）→ 空串
+            let truncated: String = c
+                .eval(format!(r#"Lis.zstd(Lis.b64decode("{}"))"#, b64(&comp[..comp.len() / 2])).as_bytes())
+                .unwrap();
+            assert_eq!(truncated, "", "截断流返回空串（不交半截内容）");
+            // 空输入 → 空串
+            let empty: String = c.eval(r#"Lis.zstd("")"#.as_bytes()).unwrap();
+            assert_eq!(empty, "");
+        });
+        // 压缩炸弹：33MB 明文（压缩后极小）→ 超限返回空串
+        let bomb = compress(&vec![0u8; 33 * 1024 * 1024]);
+        assert!(bomb.len() < 1024 * 1024, "夹具自检:炸弹压缩后足够小");
+        ctx.with(|c| {
+            let out: String = c
+                .eval(format!(r#"Lis.zstd(Lis.b64decode("{}"))"#, b64(&bomb)).as_bytes())
+                .unwrap();
+            assert_eq!(out, "", "超过 32MB 上限必须整体拒绝");
+        });
     }
 
     /// 仓库里的教学模板方言不带任何写死的 URL 声明：匹配规则只在 manifest.json / routes.json 里

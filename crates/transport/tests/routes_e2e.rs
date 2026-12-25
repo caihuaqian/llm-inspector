@@ -160,6 +160,7 @@ impl Rig {
                     req: 1,
                     seq: 0,
                     bytes: bytes::Bytes::copy_from_slice(body.as_bytes()),
+                    fin: false,
                 }))
                 .await;
         }

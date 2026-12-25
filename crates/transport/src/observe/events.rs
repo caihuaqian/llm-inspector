@@ -52,6 +52,9 @@ pub(crate) enum JsonlEvent<'a> {
         dir: &'static str,
         seq: u64,
         size: usize,
+        /// 137 号：请求半关（c2s 空 chunk 收尾）才落，普通 chunk 不带
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fin: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         preview: Option<String>,
     },
@@ -138,6 +141,7 @@ pub(crate) fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a
                 },
                 seq: *seq,
                 size: bytes.len(),
+                fin: false,
                 preview: preview(bytes),
             },
         ),
@@ -185,15 +189,17 @@ pub(crate) fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a
         }
         SinkEvent::Http(HttpObsEvent::RequestChunk {
             flow,
-            req,
+            req: _,
             seq,
             bytes,
+            fin,
         }) => (
             flow.0,
             JsonlEvent::Chunk {
                 dir: "c2s",
                 seq: *seq,
                 size: bytes.len(),
+                fin: *fin,
                 preview: preview(bytes),
             },
         ),
@@ -208,6 +214,7 @@ pub(crate) fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a
                 dir: "s2c",
                 seq: *seq,
                 size: bytes.len(),
+                fin: false,
                 preview: preview(bytes),
             },
         ),

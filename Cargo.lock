@@ -1255,6 +1255,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+ "zstd",
 ]
 
 [[package]]
@@ -1410,6 +1411,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
+ "tracing-subscriber",
  "zstd",
 ]
 

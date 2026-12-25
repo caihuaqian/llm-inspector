@@ -127,7 +127,8 @@ pub(crate) fn decoded_copy(data: &[u8], enc: Encoding) -> Option<Vec<u8>> {
     }
 }
 
-/// 增量解码器：喂压缩字节，吐出新增的明文。给 JS 方言的响应流用。
+/// 增量解码器：喂压缩字节，吐出新增的明文。给 JS 方言的请求/响应流用
+/// （137 号起请求方向也走这里——Connect 双向流响应开始后的上行帧）。
 pub(crate) struct StreamDecoder {
     kind: StreamKind,
     /// 已经交给上层的明文字节数
@@ -273,6 +274,38 @@ impl StreamDecoder {
 /// 整个读回来解压解析——112 号的做法，107 号沿用。
 pub(crate) fn starts_json_object(head: &[u8]) -> bool {
     head.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+}
+
+/// 137 号 H1：二进制类 content-type——交给 JS 方言的字符串必须 Latin-1 保真
+/// （每字节一字符），有损 UTF-8 会把 protobuf/Connect 帧改成不可逆的替换符。
+/// 文本类（json / text/* / SSE / 表单…）维持 UTF-8 现状，三个文本方言行为不变。
+pub(crate) fn is_binary_content_type(ct: &str) -> bool {
+    let ct = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    ct == "application/connect+proto"
+        || ct == "application/connect+json" // Connect 帧同样是二进制封帧
+        || ct == "application/proto"
+        || ct == "application/protobuf"
+        || ct == "application/x-protobuf"
+        || ct.starts_with("application/grpc")
+        || ct == "application/octet-stream"
+}
+
+/// 137 号 H1：字节 → JS 字符串。二进制类走 Latin-1（charCode 0-255，与
+/// `Lis.b64decode/gunzip/utf8encode` 的二进制字符串契约一致）；文本类有损 UTF-8。
+pub(crate) fn bytes_to_js_string(bytes: &[u8], binary: bool) -> String {
+    if binary {
+        bytes
+            .iter()
+            .map(|&b| char::from_u32(b as u32).unwrap())
+            .collect()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
 }
 
 #[cfg(test)]

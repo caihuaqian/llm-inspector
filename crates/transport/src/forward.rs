@@ -367,20 +367,30 @@ where
         dropped: std::sync::atomic::AtomicBool,
     }
     impl<B> Tee<B> {
-        /// s2c 流结束：发 RequestComplete（请求-响应交换的结账信号——早于后续
-        /// RequestStart 也照结不误）。只发一次；请求方向的 tee 不发。
+        /// 流结束信号：s2c 发 RequestComplete（请求-响应交换的结账信号——早于后续
+        /// RequestStart 也照结不误）；c2s 发空 RequestChunk{fin:true}（137 号 H2：
+        /// 双向流的请求半关，方言据此知道上行到此为止）。各只发一次。
         fn emit_complete_once(&mut self) {
-            if !self.emit_complete || self.complete_sent.swap(true, Ordering::Relaxed) {
+            if self.complete_sent.swap(true, Ordering::Relaxed) {
                 return;
             }
-            if self
-                .obs
-                .emit_try(SinkEvent::Http(HttpObsEvent::RequestComplete {
+            let ev = if self.emit_complete {
+                HttpObsEvent::RequestComplete {
                     flow: self.flow,
                     req: self.req,
-                }))
-                .is_err()
-            {
+                }
+            } else if self.dir == Direction::ClientToServer {
+                HttpObsEvent::RequestChunk {
+                    flow: self.flow,
+                    req: self.req,
+                    seq: self.seq.fetch_add(1, Ordering::Relaxed),
+                    bytes: Bytes::new(),
+                    fin: true,
+                }
+            } else {
+                return;
+            };
+            if self.obs.emit_try(SinkEvent::Http(ev)).is_err() {
                 self.dropped.store(true, Ordering::Relaxed);
             }
         }
@@ -408,6 +418,7 @@ where
                                 req: this.req,
                                 seq,
                                 bytes: data.clone(),
+                                fin: false,
                             },
                             Direction::ServerToClient => HttpObsEvent::ResponseChunk {
                                 flow: this.flow,

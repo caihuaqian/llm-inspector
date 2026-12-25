@@ -179,10 +179,12 @@ impl V4Dispatcher {
     }
 
     /// ResponseStart：请求体已齐，派 onRequest。
+    #[allow(clippy::too_many_arguments)]
     pub fn on_request(
         &mut self,
         idx: usize,
         flow: u64,
+        req_seq: u64,
         url: &str,
         method: &str,
         body: &str,
@@ -201,9 +203,34 @@ impl V4Dispatcher {
             JsEvent::Request {
                 ts: now,
                 flow,
+                req_seq,
                 method: method.to_string(),
                 url: url.to_string(),
                 body: body.to_string(),
+            },
+        );
+    }
+
+    /// 139-A：单条 HTTP 请求/响应交换结束（供无尾帧的 RPC 在 H2 复用连接上及时收尾）。
+    pub fn request_complete(
+        &mut self,
+        idx: usize,
+        conv: &str,
+        flow: u64,
+        req_seq: u64,
+        flow_end: bool,
+        now: u64,
+    ) {
+        let key = (idx, conv.to_string());
+        self.touch(&key, now);
+        let engine = self.bind_engine(idx, &key, false);
+        engine.dispatch(
+            conv,
+            JsEvent::RequestComplete {
+                ts: now,
+                flow,
+                req_seq,
+                flow_end,
             },
         );
     }
@@ -591,8 +618,8 @@ mod reload_tests {
         assert_eq!(disp.index_of_route("r1"), Some(1));
         assert_eq!(disp.index_of_route("missing"), None);
         // 同一个会话键值出现在两条路由上，互不串
-        disp.on_request(0, 1, "http://x/?sid=1", "POST", "{}", 100);
-        disp.on_request(1, 2, "http://x/?sid=1", "POST", "{}", 100);
+        disp.on_request(0, 1, 1, "http://x/?sid=1", "POST", "{}", 100);
+        disp.on_request(1, 2, 1, "http://x/?sid=1", "POST", "{}", 100);
         assert_eq!(
             disp.conv_binding
                 .get(&(0, "1".into()))
@@ -612,7 +639,7 @@ mod reload_tests {
     fn reload_reuses_unchanged_and_retires_changed() {
         let mut d = V4Dispatcher::new(vec![V4Dialect::start(&rule("a"), V1).unwrap()]);
         // 会话 c1 打到路由 a（gen0）
-        d.on_request(0, 1, "http://x/", "POST", "{}", 100);
+        d.on_request(0, 1, 1, "http://x/", "POST", "{}", 100);
         let bound = |d: &V4Dispatcher| d.conv_binding.get(&(0, "1".into())).map(|b| b.1);
         assert_eq!(bound(&d), Some(0), "flow 降级键 = flow id");
 
@@ -644,7 +671,7 @@ mod reload_tests {
     #[test]
     fn forced_reload_replaces_same_source() {
         let mut d = V4Dispatcher::new(vec![V4Dialect::start(&rule("a"), V1).unwrap()]);
-        d.on_request(0, 7, "http://x/", "POST", "{}", 100);
+        d.on_request(0, 7, 1, "http://x/", "POST", "{}", 100);
         let (alive, retired) = d.reload_with_force(
             vec![V4Dialect::start(&rule("a"), V1).unwrap()],
             &["d".into()],
@@ -662,7 +689,7 @@ mod reload_tests {
     #[test]
     fn retired_released_after_sessions_expire() {
         let mut d = V4Dispatcher::new(vec![V4Dialect::start(&rule("b"), V1).unwrap()]);
-        d.on_request(0, 7, "http://x/", "POST", "{}", 100);
+        d.on_request(0, 7, 1, "http://x/", "POST", "{}", 100);
         d.reload(vec![V4Dialect::start(&rule("b"), V2).unwrap()]);
         assert_eq!(d.retired.len(), 1);
         // 会话超时回收（10 分钟空闲）
@@ -679,11 +706,11 @@ mod reload_tests {
     #[test]
     fn idle_flow_rebinds_to_new_engine_on_next_request() {
         let mut d = V4Dispatcher::new(vec![V4Dialect::start(&rule("a"), V1).unwrap()]);
-        d.on_request(0, 7, "http://x/", "POST", "{}", 100);
+        d.on_request(0, 7, 1, "http://x/", "POST", "{}", 100);
         d.reload(vec![V4Dialect::start(&rule("a"), V2).unwrap()]);
         assert_eq!(d.dialects[0].engine_gen, 1);
         // active_calls 为空（上一轮已结案），新 Request 到来 → 自动升级到 gen1
-        d.on_request(0, 7, "http://x/", "POST", "{}", 200);
+        d.on_request(0, 7, 2, "http://x/", "POST", "{}", 200);
         let bound = d.conv_binding.get(&(0, "7".into())).map(|b| b.1);
         assert_eq!(bound, Some(1), "空闲长连接新轮次应切到新版引擎 gen1");
     }

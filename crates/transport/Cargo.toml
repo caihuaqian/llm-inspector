@@ -35,6 +35,7 @@ brotli.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+tracing-subscriber.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 # 109 号起帧桥只搬字节，不再用 tungstenite 编解码；只剩 WS 用例拿它当对端
 tokio-tungstenite.workspace = true

@@ -121,7 +121,7 @@ fn ur_id(text: &str) -> String {
 impl Rig {
     fn post(&mut self, payload: &[u8]) {
         let ts = self.ts;
-        self.d.on_request(0, 7, URL, "POST", &form(payload), ts);
+        self.d.on_request(0, 7, 1, URL, "POST", &form(payload), ts);
     }
     /// 回答流：带正文的快照帧，前后夹 noop 心跳；整段切成两个 chunk（跨 chunk 缓冲）
     fn answer(&mut self, text: &str) {
@@ -159,6 +159,7 @@ impl Rig {
                 JsEvent::ResponseChunk {
                     ts,
                     flow: 7,
+                    req_seq: 1,
                     chunk: part.into(),
                 },
             );
@@ -175,7 +176,7 @@ impl Rig {
     fn terminate(&mut self) {
         let ts = self.ts;
         self.d
-            .on_request(0, 7, &format!("{URL}&TYPE=terminate"), "POST", "", ts);
+            .on_request(0, 7, 1, &format!("{URL}&TYPE=terminate"), "POST", "", ts);
     }
 
     /// 一轮：头部包（会话 id；`in_header` 时提问和自动标题也在这里）+ 可选新输入包 + 回答 + 收尾
@@ -488,6 +489,7 @@ fn idle_after_answer_despite_heartbeat() {
             JsEvent::ResponseChunk {
                 ts,
                 flow: 7,
+                req_seq: 1,
                 chunk: "14\n[[1,[\"noop\"]]]".into(),
             },
         );
@@ -593,7 +595,7 @@ fn replay_recorded_samples() {
                     terminates.push((url, body));
                     continue;
                 }
-                r.d.on_request(0, 7, &url, "POST", &body, r.ts);
+                r.d.on_request(0, 7, 1, &url, "POST", &body, r.ts);
             } else {
                 let chars: Vec<char> = body.chars().collect();
                 for chunk in chars.chunks(8192) {
@@ -604,6 +606,7 @@ fn replay_recorded_samples() {
                         JsEvent::ResponseChunk {
                             ts: r.ts,
                             flow: 7,
+                            req_seq: 1,
                             chunk: chunk.iter().collect(),
                         },
                     );
@@ -612,7 +615,7 @@ fn replay_recorded_samples() {
         }
         for (url, body) in terminates {
             r.ts += 50;
-            r.d.on_request(0, 7, &url, "POST", &body, r.ts);
+            r.d.on_request(0, 7, 1, &url, "POST", &body, r.ts);
         }
         for _ in 0..12 {
             r.tick(1_000)
@@ -690,6 +693,7 @@ fn first_turn_backfills_session_ref_from_response_and_links_second_turn() {
         JsEvent::ResponseChunk {
             ts: r.ts,
             flow: 7,
+            req_seq: 1,
             chunk: stream,
         },
     );
@@ -702,6 +706,7 @@ fn first_turn_backfills_session_ref_from_response_and_links_second_turn() {
     r.d.on_request(
         0,
         8,
+        1,
         url2,
         "POST",
         &form(&msg(&[1, 8, 5, 1, 72, 1], SESSION.as_bytes())),
@@ -711,6 +716,7 @@ fn first_turn_backfills_session_ref_from_response_and_links_second_turn() {
     r.d.on_request(
         0,
         8,
+        2,
         url2,
         "POST",
         &form(&msg(&[2, 9, 1], "第2轮".as_bytes())),
@@ -730,11 +736,12 @@ fn first_turn_backfills_session_ref_from_response_and_links_second_turn() {
         JsEvent::ResponseChunk {
             ts: r.ts,
             flow: 8,
+            req_seq: 2,
             chunk: format!("{}\n{json2}", json2.len()),
         },
     );
     r.ts += 50;
-    r.d.on_request(0, 8, &format!("{url2}&TYPE=terminate"), "POST", "", r.ts);
+    r.d.on_request(0, 8, 3, &format!("{url2}&TYPE=terminate"), "POST", "", r.ts);
     r.tick(1_000);
 
     let (_dir, conn) = r.conn();

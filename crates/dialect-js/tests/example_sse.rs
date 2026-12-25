@@ -34,6 +34,7 @@ fn example_sse_template_streams_thinking_and_text_across_chunks() {
         JsEvent::Request {
             ts: 1000,
             flow: 1,
+            req_seq: 1,
             method: "POST".into(),
             url: "https://chat.example.internal/api/chat/stream".into(),
             body: req_body,
@@ -53,6 +54,7 @@ fn example_sse_template_streams_thinking_and_text_across_chunks() {
         JsEvent::ResponseChunk {
             ts: 1200,
             flow: 1,
+            req_seq: 1,
             chunk: sse[..mid_char].into(),
         },
     );
@@ -61,6 +63,7 @@ fn example_sse_template_streams_thinking_and_text_across_chunks() {
         JsEvent::ResponseChunk {
             ts: 1500,
             flow: 1,
+            req_seq: 1,
             chunk: sse[mid_char..].into(),
         },
     );

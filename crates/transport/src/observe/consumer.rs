@@ -162,13 +162,57 @@ impl Observer {
                 self.request_start(flow.0, req, method, path, headers, scheme, authority, now);
             }
             SinkEvent::Http(HttpObsEvent::RequestChunk {
-                flow, req, bytes, ..
+                flow,
+                req,
+                bytes,
+                fin,
+                ..
             }) => {
                 // 107 号：请求体到达时不再试探识别（响应开始时裁决一次）。
                 // SpoolBody 自管溢写（无 4MB 截断）
+                // 137 号 H2：方言流在响应开始后继续收上行增量（Connect 双向流）
+                let mut deliver: Option<(usize, String, String, bool)> = None;
                 if let Some(t) = self.trackers.get_mut(&(flow.0, req)) {
                     t.last_activity_ms = now;
                     t.request_body.extend_from_slice(&bytes);
+                    if t.response_started && t.v4.is_some() && (!bytes.is_empty() || fin) {
+                        let plain = if bytes.is_empty() {
+                            Vec::new()
+                        } else {
+                            match t.dialect_req_dec.as_mut() {
+                                None => bytes.to_vec(),
+                                Some(d) => d.push(&bytes).unwrap_or_else(|e| {
+                                    if !t.decode_failed {
+                                        tracing::warn!(flow = flow.0, error = ?e, "方言请求流解码失败：后续上行不再交给方言，原始字节已保留");
+                                    }
+                                    t.decode_failed = true;
+                                    Vec::new()
+                                }),
+                            }
+                        };
+                        if !plain.is_empty() || fin {
+                            let chunk = super::decode::bytes_to_js_string(&plain, t.binary_body);
+                            if let Some((idx, conv)) = t.v4.clone() {
+                                deliver = Some((idx, conv, chunk, fin));
+                            }
+                        }
+                    }
+                }
+                if let Some((idx, conv, chunk, fin)) = deliver {
+                    if let Some(mut g) = self.v4.as_ref().and_then(|s| s.write().ok()) {
+                        use llm_inspector_dialect_js::v4::JsEvent;
+                        g.dispatch(
+                            idx,
+                            &conv,
+                            JsEvent::RequestChunk {
+                                ts: now,
+                                flow: flow.0,
+                                req_seq: req,
+                                chunk,
+                                fin,
+                            },
+                        );
+                    }
                 }
             }
             SinkEvent::Http(HttpObsEvent::ResponseStart {
@@ -320,6 +364,15 @@ impl Observer {
             t.response_status = Some(status);
             t.response_headers = headers.clone();
             t.response_encoding_kind = Encoding::from_headers(&headers);
+            // 139-B：响应侧独立判别二进制 content-type；响应未带 Content-Type 时沿用请求侧
+            if let Some((_, ct)) = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                t.resp_binary = super::decode::is_binary_content_type(ct);
+            } else {
+                t.resp_binary = t.binary_body;
+            }
             if status == 101 {
                 // 100 号 C：升级握手不是一次请求-响应交换——不写第一段，连接结束时也不结账
                 ws_upgrade = allows_responses_ws(t.route.as_ref());
@@ -327,10 +380,23 @@ impl Observer {
                 // 方言独占：解压后的请求体交给它的引擎，不走标准轨道
                 t.pending_body_check = false;
                 t.dialect_dec = StreamDecoder::new(t.response_encoding_kind);
-                let body = String::from_utf8_lossy(
-                    &decode(&t.request_body.read_all(), t.request_encoding_kind).plain,
-                )
-                .into_owned();
+                let raw_req = t.request_body.read_all();
+                // 137 号 H2 + 139-C：响应开始后的上行增量也要能解（Connect 双向流），
+                // 先把响应开始前已收到的压缩字节 replay 进增量解码器（丢弃返回明文——由 onRequest 交全）
+                t.dialect_req_dec = StreamDecoder::new(t.request_encoding_kind);
+                if let Some(d) = t.dialect_req_dec.as_mut() {
+                    if !raw_req.is_empty() {
+                        if let Err(e) = d.push(&raw_req) {
+                            if !t.decode_failed {
+                                tracing::warn!(flow, error = ?e, "方言请求流解码器预热失败：后续上行不再交给方言，原始字节已保留");
+                            }
+                            t.decode_failed = true;
+                        }
+                    }
+                }
+                let plain = decode(&raw_req, t.request_encoding_kind).plain;
+                // 137 号 H1：二进制 content-type（connect+proto 等）Latin-1 保真
+                let body = super::decode::bytes_to_js_string(&plain, t.binary_body);
                 let url = format!("{}://{}{}", t.scheme, t.host, t.path);
                 let method = t.method.clone();
                 dialect = Some((idx, conv, body, url, method));
@@ -343,7 +409,7 @@ impl Observer {
         }
         if let Some((idx, conv, body, url, method)) = dialect {
             if let Some(mut g) = self.v4.as_ref().and_then(|s| s.write().ok()) {
-                g.on_request(idx, flow, &url, &method, &body, now);
+                g.on_request(idx, flow, req, &url, &method, &body, now);
             }
         }
         if arbitrate {
@@ -412,7 +478,7 @@ impl Observer {
         if plain.is_empty() {
             return;
         }
-        let chunk = String::from_utf8_lossy(&plain).into_owned();
+        let chunk = super::decode::bytes_to_js_string(&plain, t.resp_binary);
         let Some((idx, conv)) = t.v4.clone() else {
             return;
         };
@@ -425,6 +491,7 @@ impl Observer {
                     JsEvent::ResponseChunk {
                         ts: now,
                         flow,
+                        req_seq: req,
                         chunk,
                     },
                 );
@@ -440,12 +507,21 @@ impl Observer {
         flow_end: bool,
         now: u64,
     ) -> Option<JsonlRecord<'static>> {
+        let mut complete_ev: Option<(usize, String)> = None;
         let mut closes: Option<String> = None;
         if let Some(t) = self.trackers.get_mut(&key) {
             // 112 号：响应流结束——把增量解码器里剩下的明文交给方言，并确认压缩流是完整的
-            dialect_tail(t, &self.v4, key.0, now);
-            if t.v4.is_some() && flow_end {
-                closes = t.v4.as_ref().map(|(_, conv)| conv.clone());
+            dialect_tail(t, &self.v4, key.0, key.1, now);
+            if let Some((idx, conv)) = t.v4.clone() {
+                complete_ev = Some((idx, conv.clone()));
+                if flow_end {
+                    closes = Some(conv);
+                }
+            }
+        }
+        if let Some((idx, conv)) = complete_ev {
+            if let Some(mut g) = self.v4.as_ref().and_then(|s| s.write().ok()) {
+                g.request_complete(idx, &conv, key.0, key.1, flow_end, now);
             }
         }
         if let Some(conv) = closes {
@@ -494,7 +570,7 @@ impl Observer {
 /// 112 号：响应流结束——把增量解码器里剩下的明文交给方言，并确认压缩流是完整的。
 /// 截断的流多半到这里才暴露；出错之后如实告警，原始字节仍留在样本里。
 /// 不写成方法：调用方手里正可变借用着 tracker，这里只再借 `v4`
-fn dialect_tail(t: &mut FlowTracker, v4: &Option<SharedV4>, flow: u64, now: u64) {
+fn dialect_tail(t: &mut FlowTracker, v4: &Option<SharedV4>, flow: u64, req: u64, now: u64) {
     let Some(dec) = t.dialect_dec.as_mut() else {
         return;
     };
@@ -519,15 +595,15 @@ fn dialect_tail(t: &mut FlowTracker, v4: &Option<SharedV4>, flow: u64, now: u64)
             JsEvent::ResponseChunk {
                 ts: now,
                 flow,
-                chunk: String::from_utf8_lossy(&plain).into_owned(),
+                req_seq: req,
+                chunk: super::decode::bytes_to_js_string(&plain, t.resp_binary),
             },
         );
     }
 }
 
-/// full 模式全留档（用户裁定 2026-12-05 调试增强）：detect 命中的 LLM 流量
+/// full 模式全留档（用户裁定 2026-12-05 调试增强）：detect 命中的 LLM 流量与方言流量
 /// 也落完整成对样本——samples/ 成为全流量快照层，判读不再跨 jsonl/calls/blobs。
-/// （Unknown 流量本来就走样本路径；方言流量 provider=Unknown 同样已覆盖。）
 fn full_mode_snapshot(
     t: &FlowTracker,
     flow: u64,
@@ -539,8 +615,8 @@ fn full_mode_snapshot(
     if store.unknown_policy() != llm_inspector_trace_store::UnknownPolicy::Full {
         return;
     }
-    if matches!(t.provider, Provider::Unknown) {
-        return; // Unknown 走 finish 内的样本路径，勿重复
+    if matches!(t.provider, Provider::Unknown) && t.v4.is_none() {
+        return; // 非方言 Unknown 走 finish 内的样本路径，勿重复；方言流会在 finish 提前 return，必须在这里落盘
     }
     if let Some(ev) = emit::to_unknown_sample(t.snapshot_unknown(now), flow, now, flow_metas) {
         store.send(ev);
@@ -681,6 +757,71 @@ mod tests {
             .map(|rd| rd.filter_map(|e| e.ok()).count())
             .unwrap_or(0);
         assert_eq!(n2, 0, "sample 档不落（仅 full 模式全留档）");
+    }
+
+    /// 回归：full 模式下，方言流（provider=Unknown 且 v4=Some）必须落最终样本快照；
+    /// 非方言 Unknown 仍交给 emit_llm_call（勿双写）；sample 档不落。
+    #[test]
+    fn full_mode_snapshots_dialect_traffic() {
+        let count_samples = |dir: &std::path::Path| {
+            std::fs::read_dir(dir.join("samples"))
+                .map(|rd| rd.filter_map(|e| e.ok()).count())
+                .unwrap_or(0)
+        };
+        let make_store = |dir: &std::path::Path, full: bool| {
+            llm_inspector_trace_store::remote::StoreEndpoint::Local(
+                llm_inspector_trace_store::Store::open_with(
+                    dir,
+                    llm_inspector_trace_store::StoreConfig {
+                        unknown_policy: full
+                            .then_some(llm_inspector_trace_store::UnknownPolicy::Full),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let metas: HashMap<u64, Meta> = HashMap::new();
+
+        // 1) full 模式 + 方言流 → 落盘
+        let dir1 = tempfile::tempdir().unwrap();
+        let store1 = make_store(dir1.path(), true);
+        let mut t1 = FlowTracker::new(
+            "agentn.global.api5.cursor.sh",
+            "https",
+            "/aiserver.v1.InferenceService/RunInference",
+            "POST",
+            &[("content-type".into(), "application/connect+proto".into())],
+            1000,
+        );
+        t1.v4 = Some((0, "grok-connect:1".into()));
+        full_mode_snapshot(&t1, 1, 2000, &metas, &store1);
+        drop(store1);
+        assert_eq!(count_samples(dir1.path()), 1, "full 模式方言流必须落最终样本");
+
+        // 2) full 模式 + 非方言 Unknown → 不在此处落（交给 emit_llm_call，避免双写）
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = make_store(dir2.path(), true);
+        let t2 = FlowTracker::new("unknown.example", "https", "/foo", "POST", &[], 1000);
+        full_mode_snapshot(&t2, 2, 2000, &metas, &store2);
+        drop(store2);
+        assert_eq!(count_samples(dir2.path()), 0, "非方言 Unknown 不应在此双写");
+
+        // 3) sample 模式 + 方言流 → 不落
+        let dir3 = tempfile::tempdir().unwrap();
+        let store3 = make_store(dir3.path(), false);
+        let mut t3 = FlowTracker::new(
+            "agentn.global.api5.cursor.sh",
+            "https",
+            "/aiserver.v1.InferenceService/RunInference",
+            "POST",
+            &[],
+            1000,
+        );
+        t3.v4 = Some((0, "grok-connect:2".into()));
+        full_mode_snapshot(&t3, 3, 2000, &metas, &store3);
+        drop(store3);
+        assert_eq!(count_samples(dir3.path()), 0, "sample 档方言流不落");
     }
 
     #[tokio::test]

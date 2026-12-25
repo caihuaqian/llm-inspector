@@ -21,16 +21,42 @@ use rquickjs::{Context, Function, Module, Persistent, Runtime, Value};
 /// 通用 HTTP 生命周期事件（宿主 → JS）。零协议语义。
 #[derive(Debug, Clone)]
 pub enum JsEvent {
-    /// 请求可见（宿主在请求体已齐时派发；body 为累积全文）
+    /// 请求可见（宿主在响应开始时派发；body 为当时累积的请求全文）。
+    /// 双向流（Connect/gRPC）响应开始后的上行增量走 `RequestChunk`（137 号 H2）
     Request {
         ts: u64,
         flow: u64,
+        req_seq: u64,
         method: String,
         url: String,
         body: String,
     },
-    /// 响应体增量（宿主已做传输层 gunzip；chunk 为明文文本）
-    ResponseChunk { ts: u64, flow: u64, chunk: String },
+    /// 请求体增量（137 号 H2）：ResponseStart 之后到达的上行字节 + 请求半关信号。
+    /// `req_seq`：连接内请求序号（keep-alive / H2 复用下区分同 flow 的不同请求）；
+    /// `fin`：请求体到此为止（宿主侧请求方向流结束）。chunk 可为空（纯 fin 事件）。
+    RequestChunk {
+        ts: u64,
+        flow: u64,
+        req_seq: u64,
+        chunk: String,
+        fin: bool,
+    },
+    /// 响应体增量（宿主已做传输层 gunzip；chunk 为明文文本；
+    /// 二进制 content-type 时为 Latin-1 保真字节串——137 号 H1）
+    ResponseChunk {
+        ts: u64,
+        flow: u64,
+        req_seq: u64,
+        chunk: String,
+    },
+    /// 单条 HTTP 请求/响应交换结束（139-A）：`req_seq` 标识连接内请求，
+    /// `flow_end` 为真表示由整条 TCP/H2 连接关闭触发。可选回调，供无尾帧的 RPC 收尾。
+    RequestComplete {
+        ts: u64,
+        flow: u64,
+        req_seq: u64,
+        flow_end: bool,
+    },
     /// 一条 HTTP 连接（flow）关闭——JS 据此感知 GET 轮换
     FlowClose { ts: u64, flow: u64 },
     /// 心跳（观察者 flush tick 节流派发）——JS 判时间边界
@@ -172,7 +198,9 @@ fn engine_main(
         match cmd {
             Cmd::Dispatch { conv, ev } => {
                 if !sessions.contains_key(&conv) {
-                    if let JsEvent::Request { .. } = ev {
+                    // 137 号：Request 与 RequestChunk 都能懒建会话（双向流可能
+                    // 请求增量先于其他事件到达；无 Request 的会话由后续事件补建）
+                    if matches!(ev, JsEvent::Request { .. } | JsEvent::RequestChunk { .. }) {
                         match create_accumulator(&ctx, &create, &conv, &emit_tx, &emit_dropped) {
                             Some(s) => {
                                 sessions.insert(conv.clone(), s);
@@ -235,6 +263,7 @@ fn dispatch_event(ctx: &Context, sess: &Persistent<Value<'static>>, ev: JsEvent)
             JsEvent::Request {
                 ts,
                 flow,
+                req_seq,
                 method,
                 url,
                 body,
@@ -242,17 +271,52 @@ fn dispatch_event(ctx: &Context, sess: &Persistent<Value<'static>>, ev: JsEvent)
                 let o = rquickjs::Object::new(c.clone()).ok()?;
                 o.set("ts", *ts as f64).ok()?;
                 o.set("flowId", *flow).ok()?;
+                o.set("reqSeq", *req_seq).ok()?;
                 o.set("method", method.as_str()).ok()?;
                 o.set("url", url.as_str()).ok()?;
                 o.set("body", body.as_str()).ok()?;
                 ("onRequest", o)
             }
-            JsEvent::ResponseChunk { ts, flow, chunk } => {
+            JsEvent::RequestChunk {
+                ts,
+                flow,
+                req_seq,
+                chunk,
+                fin,
+            } => {
                 let o = rquickjs::Object::new(c.clone()).ok()?;
                 o.set("ts", *ts as f64).ok()?;
                 o.set("flowId", *flow).ok()?;
+                o.set("reqSeq", *req_seq).ok()?;
+                o.set("chunk", chunk.as_str()).ok()?;
+                o.set("fin", *fin).ok()?;
+                ("onRequestChunk", o)
+            }
+            JsEvent::ResponseChunk {
+                ts,
+                flow,
+                req_seq,
+                chunk,
+            } => {
+                let o = rquickjs::Object::new(c.clone()).ok()?;
+                o.set("ts", *ts as f64).ok()?;
+                o.set("flowId", *flow).ok()?;
+                o.set("reqSeq", *req_seq).ok()?;
                 o.set("chunk", chunk.as_str()).ok()?;
                 ("onResponseChunk", o)
+            }
+            JsEvent::RequestComplete {
+                ts,
+                flow,
+                req_seq,
+                flow_end,
+            } => {
+                let o = rquickjs::Object::new(c.clone()).ok()?;
+                o.set("ts", *ts as f64).ok()?;
+                o.set("flowId", *flow).ok()?;
+                o.set("reqSeq", *req_seq).ok()?;
+                o.set("flowEnd", *flow_end).ok()?;
+                ("onRequestComplete", o)
             }
             JsEvent::FlowClose { ts, flow } => {
                 let o = rquickjs::Object::new(c.clone()).ok()?;
@@ -273,13 +337,21 @@ fn dispatch_event(ctx: &Context, sess: &Persistent<Value<'static>>, ev: JsEvent)
                 )
             }
         };
-        let f: Function = obj
-            .get(name)
-            .map_err(|e| {
+        let f: Function = match obj.get::<_, Function>(name) {
+            Ok(f) => f,
+            Err(e) => {
+                // 137 / 139-A：onRequestChunk / onRequestComplete 是可选回调——旧方言不实现，静默跳过；
+                // 方法存在但调用抛异常仍要告警（get 对异常也返回 Err，用类型区分）
+                let missing = obj
+                    .get::<_, Value>(name)
+                    .is_ok_and(|v| !v.is_function());
+                if matches!(name, "onRequestChunk" | "onRequestComplete") && missing {
+                    return None;
+                }
                 tracing::warn!("[v4] 取方法 {name} 失败: {e}");
-                e
-            })
-            .ok()?;
+                return None;
+            }
+        };
         let r = f.call((ev_obj,));
         if let Err(ref e) = r {
             tracing::warn!("[v4] 调 {name} 异常: {e}");
@@ -343,6 +415,7 @@ export function createAccumulator(handlers) {
             JsEvent::Request {
                 ts: 1000,
                 flow: 1,
+                req_seq: 1,
                 method: "GET".into(),
                 url: "https://x/v1/s?sid=c1".into(),
                 body: String::new(),
@@ -354,6 +427,7 @@ export function createAccumulator(handlers) {
             JsEvent::Request {
                 ts: 2000,
                 flow: 2,
+                req_seq: 1,
                 method: "POST".into(),
                 url: "https://x/v1/s?sid=c1".into(),
                 body: "什么是记忆引擎?".into(),
@@ -365,6 +439,7 @@ export function createAccumulator(handlers) {
             JsEvent::ResponseChunk {
                 ts: 3000,
                 flow: 1,
+                req_seq: 1,
                 chunk: "记忆是状态机".into(),
             },
         );
@@ -373,6 +448,7 @@ export function createAccumulator(handlers) {
             JsEvent::ResponseChunk {
                 ts: 3500,
                 flow: 1,
+                req_seq: 1,
                 chunk: "，知识库是函数".into(),
             },
         );
@@ -448,6 +524,7 @@ export function createAccumulator(handlers) {
             JsEvent::ResponseChunk {
                 ts: 1,
                 flow: 9,
+                req_seq: 1,
                 chunk: "x".into(),
             },
         );
@@ -467,6 +544,7 @@ export function createAccumulator(h) { return null; }
             JsEvent::Request {
                 ts: 1,
                 flow: 1,
+                req_seq: 1,
                 method: "POST".into(),
                 url: "https://x/?sid=c1".into(),
                 body: "ping".into(),
