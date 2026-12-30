@@ -254,6 +254,7 @@ fn incremental_turn_without_instructions_mounts_as_before() {
         parser_errors: 0,
         input_tokens: 1,
         output_tokens: 1,
+        metrics: Default::default(),
     };
     let user = json!({"type":"message","role":"user","content":[{"type":"input_text","text":"查"}]});
     let tool_out = json!({"type":"function_call_output","call_id":"c1","output":"ok"});

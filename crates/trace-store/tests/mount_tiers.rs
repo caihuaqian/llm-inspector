@@ -72,6 +72,7 @@ fn end(key: &str) -> StoreEvent {
         parser_errors: 0,
         input_tokens: 0,
         output_tokens: 0,
+        metrics: Default::default(),
     }
 }
 
@@ -158,6 +159,7 @@ fn call_end_backfills_session_ref_for_turn_one() {
         parser_errors: 0,
         input_tokens: 0,
         output_tokens: 0,
+        metrics: Default::default(),
     });
     db.send(start(
         "t2",
@@ -176,6 +178,7 @@ fn call_end_backfills_session_ref_for_turn_one() {
         parser_errors: 0,
         input_tokens: 0,
         output_tokens: 0,
+        metrics: Default::default(),
     });
     let (_dir, conn) = db.conn();
     let (p1, _, c1, _, _, _) = row(&conn, "t1");
@@ -242,6 +245,7 @@ fn std_end(key: &str, resp: &str) -> StoreEvent {
         parser_errors: 0,
         input_tokens: 1,
         output_tokens: 1,
+        metrics: Default::default(),
     }
 }
 
@@ -441,6 +445,7 @@ fn llm_call_without_pending_row_falls_back_to_insert() {
         parent_response_ref: None,
         response_ref: Some("r_one".into()),
         session_ref: Some("c_one".into()),
+        metrics: Default::default(),
     });
     let (dir, conn) = db.conn();
     assert_eq!(count(&conn), 1, "回退 INSERT 应写入一行");

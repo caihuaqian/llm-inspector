@@ -32,6 +32,9 @@ use crate::routing::SharedRoutes;
 pub(crate) struct Observer {
     trackers: HashMap<(u64, u64), FlowTracker>,
     flow_metas: HashMap<u64, Meta>,
+    /// 146 号 L3：每条流建连+握手耗时（毫秒）与已见请求计数（判定连接复用）
+    flow_connect_ms: HashMap<u64, u64>,
+    flow_req_seen: HashMap<u64, u64>,
     /// 方言流在 FlowEnd 后短留元数据（供异步 `onFlowClose` → `call_start` 读取），
     /// 到期在 `on_tick` 回收，防止 `flow_metas` 随历史连接线性泄漏。
     closing_metas: Vec<(u64, u64)>,
@@ -80,6 +83,8 @@ impl Observer {
         Observer {
             trackers: HashMap::new(),
             flow_metas: HashMap::new(),
+            flow_connect_ms: HashMap::new(),
+            flow_req_seen: HashMap::new(),
             closing_metas: Vec::new(),
             ws: ws_responses::Sessions::default(),
             v4,
@@ -119,6 +124,8 @@ impl Observer {
                 keep.push((flow, due));
             } else if !self.trackers.keys().any(|(f, _)| *f == flow) {
                 self.flow_metas.remove(&flow);
+                self.flow_connect_ms.remove(&flow);
+                self.flow_req_seen.remove(&flow);
             }
         }
         self.closing_metas = keep;
@@ -149,6 +156,9 @@ impl Observer {
                         flow.destination.clone(),
                     ),
                 );
+            }
+            SinkEvent::Flow(ObsEvent::UpstreamConnected { flow, connect_ms }) => {
+                self.flow_connect_ms.insert(flow.0, connect_ms);
             }
             SinkEvent::Http(HttpObsEvent::RequestStart {
                 flow,
@@ -234,8 +244,35 @@ impl Observer {
                     llm_recs.push(rec);
                 }
             }
-            SinkEvent::Flow(ObsEvent::FlowEnd { flow, .. }) => {
+            SinkEvent::Http(HttpObsEvent::RequestAbort {
+                flow,
+                req,
+                abort_source,
+            }) => {
+                if let Some(t) = self.trackers.get_mut(&(flow.0, req)) {
+                    t.abort_source = Some(abort_source);
+                }
+                if let Some(rec) = self.finish((flow.0, req), true, now).await {
+                    llm_recs.push(rec);
+                }
+            }
+            SinkEvent::Flow(ObsEvent::FlowEnd { flow, record }) => {
                 // 连接关闭：清该 flow 全部在途请求（各结各账）+ 方言的通道关闭事件
+                let end_abort = match &record.end_reason {
+                    llm_inspector_trace_model::EndReason::Error(msg)
+                        if msg.contains("超时")
+                            || msg.to_ascii_lowercase().contains("timeout") =>
+                    {
+                        "timeout"
+                    }
+                    llm_inspector_trace_model::EndReason::Error(msg)
+                        if msg.starts_with("上游")
+                            || msg.to_ascii_lowercase().contains("upstream") =>
+                    {
+                        "upstream_error"
+                    }
+                    _ => "client_abort",
+                };
                 let keys: Vec<(u64, u64)> = self
                     .trackers
                     .keys()
@@ -246,6 +283,9 @@ impl Observer {
                     .iter()
                     .any(|k| self.trackers.get(k).is_some_and(|t| t.v4.is_some()));
                 for k in keys {
+                    if let Some(t) = self.trackers.get_mut(&k) {
+                        t.abort_source.get_or_insert_with(|| end_abort.to_string());
+                    }
                     if let Some(rec) = self.finish(k, true, now).await {
                         llm_recs.push(rec);
                     }
@@ -253,13 +293,15 @@ impl Observer {
                 // 100 号 C：WS 上还没等到终态的轮次按打断结案
                 if self.ws.handles(flow.0) {
                     let ctx = Self::ws_ctx(&self.flow_metas, &self.store, flow.0, now);
-                    llm_recs.extend(self.ws.close(flow.0, &ctx));
+                    llm_recs.extend(self.ws.close(flow.0, end_abort, &ctx));
                 }
                 // 回收 flow_metas（非方言流立即删；方言流短留 5s 给异步 onFlowClose emit 后在 on_tick 回收）
                 if has_v4 {
                     self.closing_metas.push((flow.0, now.saturating_add(5_000)));
                 } else {
                     self.flow_metas.remove(&flow.0);
+                    self.flow_connect_ms.remove(&flow.0);
+                    self.flow_req_seen.remove(&flow.0);
                 }
             }
             SinkEvent::Http(HttpObsEvent::WsFrame {
@@ -311,6 +353,12 @@ impl Observer {
                 .entry(flow)
                 .and_modify(|e| e.2 = host.clone());
         }
+        let seen = self
+            .flow_req_seen
+            .entry(flow)
+            .and_modify(|c| *c += 1)
+            .or_insert(1);
+        let reused = req > 1 || *seen > 1;
         // 107 号：先查路由表。命中 ignore 的请求不建 tracker——零缓存、零落库、零采样
         let hit = self.routes.read().ok().and_then(|r| {
             r.resolve(&method, &host, &path)
@@ -323,6 +371,12 @@ impl Observer {
             return;
         }
         let mut trk = FlowTracker::new(&host, &scheme, &path, &method, &headers, now);
+        trk.conn_reused = Some(reused);
+        trk.connect_ms = if reused {
+            Some(0)
+        } else {
+            self.flow_connect_ms.get(&flow).copied()
+        };
         trk.blobs_dir = Some(self.store.blobs_dir().display().to_string());
         trk.route = hit.as_ref().map(|(_, r)| r.target.clone());
         // 方言路由：找到这条路由的引擎，把 (下标, 会话键) 记在 tracker 上
@@ -408,7 +462,22 @@ impl Observer {
             self.ws.upgrade(flow);
         }
         if let Some((idx, conv, body, url, method)) = dialect {
+            let raw_req_len = self
+                .trackers
+                .get(&(flow, req))
+                .map(|t| t.request_body.len() as u64)
+                .unwrap_or(body.len() as u64);
+            let reused = self
+                .trackers
+                .get(&(flow, req))
+                .and_then(|t| t.conn_reused)
+                .unwrap_or(req > 1);
+            let connect_ms = self
+                .trackers
+                .get(&(flow, req))
+                .and_then(|t| t.connect_ms);
             if let Some(mut g) = self.v4.as_ref().and_then(|s| s.write().ok()) {
+                g.note_req_meta(idx, &conv, reused, connect_ms, raw_req_len);
                 g.on_request(idx, flow, req, &url, &method, &body, now);
             }
         }
@@ -458,8 +527,19 @@ impl Observer {
             return;
         }
         t.last_activity_ms = now;
+        if !bytes.is_empty() {
+            t.first_resp_chunk_ms.get_or_insert(now);
+        }
         // 照抄 claude-tap：只累积原始字节（O(1)/chunk），结案时一次性解压
         t.response_raw.extend_from_slice(bytes);
+        if !bytes.is_empty() {
+            let end = t.response_raw.len();
+            if let Some(last) = t.resp_chunk_marks.last_mut().filter(|m| m.1 == now) {
+                last.0 = end;
+            } else if t.resp_chunk_marks.len() < 8192 {
+                t.resp_chunk_marks.push((end, now));
+            }
+        }
         if t.v4.is_none() {
             return;
         }

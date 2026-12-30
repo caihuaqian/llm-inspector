@@ -3,6 +3,32 @@
 
 use super::SamplesCfg;
 
+/// 146 号 L3：用户态流式延迟拆解、连接复用、线上原始字节与中断归因（全可空，兼容旧事件与存量行）。
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallMetrics {
+    /// 请求发出到首帧有效响应 delta（思考或输出）或首块响应字节的毫秒数
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    /// 请求发出到首帧非思考（正文 / 工具调用）delta 的毫秒数
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_output_ms: Option<u64>,
+    /// 非正常结束时的归因："client_abort" | "upstream_error" | "timeout"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_source: Option<String>,
+    /// 是否复用了既有上游连接（keep-alive / H2 多路复用 / WS 后续轮次）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conn_reused: Option<bool>,
+    /// 上游建连 + TLS/代理握手耗时（毫秒；复用连接时为 Some(0)）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_ms: Option<u64>,
+    /// 线上请求体原始字节数（解压前）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_req_bytes: Option<u64>,
+    /// 线上响应体原始字节数（解压前）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_resp_bytes: Option<u64>,
+}
+
 /// 写入侧事件（Observer → Store 的接口）。
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub enum StoreEvent {
@@ -46,6 +72,9 @@ pub enum StoreEvent {
         parser_errors: u32,
         input_tokens: u64,
         output_tokens: u64,
+        /// 146 号 L3：流式观测附加指标
+        #[serde(default)]
+        metrics: CallMetrics,
     },
     /// 100 号：会话回收——这些 runtime_key 仍未结案 → 标 interrupted
     SessionEnd {
@@ -80,6 +109,9 @@ pub enum StoreEvent {
         parent_response_ref: Option<String>,
         response_ref: Option<String>,
         session_ref: Option<String>,
+        /// 146 号 L3：流式观测附加指标
+        #[serde(default)]
+        metrics: CallMetrics,
     },
     /// 69 号：不认识的 LLM 请求——薄行进 generic_calls（不进 calls、
     /// 不参与用量统计）+ 双向原始体落内容寻址 blob

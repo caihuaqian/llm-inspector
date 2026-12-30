@@ -147,6 +147,7 @@ where
                 req_n,
                 false,
                 Direction::ClientToServer,
+                None,
             );
 
             let uri = http::Uri::builder()
@@ -217,9 +218,16 @@ where
                     // connection/keep-alive/transfer-encoding 不得进客户端腿
                     // （H2 客户端腿直接报协议错；H1 腿传播的是上游连接的意图）
                     strip_response_hop_by_hop(&mut parts.headers);
-                    // s2c 的 Tee 在流结束时发 RequestComplete（结账信号）
-                    let resp_body =
-                        tee_body(body, obs, flow, req_n, true, Direction::ServerToClient);
+                    // s2c 的 Tee 在流结束时发 RequestComplete（结账信号）；中途被取消/断流则发 RequestAbort
+                    let resp_body = tee_body(
+                        body,
+                        obs,
+                        flow,
+                        req_n,
+                        true,
+                        Direction::ServerToClient,
+                        Some(upstream.closed_rx()),
+                    );
                     Ok(Response::from_parts(parts, resp_body))
                 }
                 Err(e) => {
@@ -350,6 +358,7 @@ fn tee_body<B>(
     req: u64,
     emit_complete: bool,
     dir: Direction,
+    upstream_closed: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> BoxedBody
 where
     B: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + Sync + 'static,
@@ -361,6 +370,7 @@ where
         req: u64,
         emit_complete: bool,
         dir: Direction,
+        upstream_closed: Option<tokio::sync::watch::Receiver<bool>>,
         seq: AtomicU64,
         complete_sent: std::sync::atomic::AtomicBool,
         // 46 号丢帧 marker：try_send 失败置脏——结账时标 Truncated（不静默残缺）
@@ -392,6 +402,36 @@ where
             };
             if self.obs.emit_try(SinkEvent::Http(ev)).is_err() {
                 self.dropped.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn emit_abort_once(&mut self, abort_source: &str) {
+            if !self.emit_complete || self.complete_sent.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let ev = HttpObsEvent::RequestAbort {
+                flow: self.flow,
+                req: self.req,
+                abort_source: abort_source.to_string(),
+            };
+            if self.obs.emit_try(SinkEvent::Http(ev)).is_err() {
+                self.dropped.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    impl<B> Drop for Tee<B> {
+        fn drop(&mut self) {
+            if self.emit_complete && !self.complete_sent.load(Ordering::Relaxed) {
+                let source = if self
+                    .upstream_closed
+                    .as_ref()
+                    .is_some_and(|rx| *rx.borrow())
+                {
+                    "upstream_error"
+                } else {
+                    "client_abort"
+                };
+                self.emit_abort_once(source);
             }
         }
     }
@@ -439,6 +479,10 @@ where
                     }
                     std::task::Poll::Ready(Some(Ok(frame)))
                 }
+                std::task::Poll::Ready(Some(Err(e))) => {
+                    this.emit_abort_once("upstream_error");
+                    std::task::Poll::Ready(Some(Err(e)))
+                }
                 std::task::Poll::Ready(None) => {
                     this.emit_complete_once();
                     std::task::Poll::Ready(None)
@@ -454,6 +498,7 @@ where
         req,
         emit_complete,
         dir,
+        upstream_closed,
         seq: AtomicU64::new(0),
         complete_sent: std::sync::atomic::AtomicBool::new(false),
         dropped: std::sync::atomic::AtomicBool::new(false),

@@ -122,6 +122,7 @@ fn answer(key: &str, resp: &str, output: Vec<Value>) -> StoreEvent {
         parser_errors: 0,
         input_tokens: 1,
         output_tokens: 1,
+        metrics: Default::default(),
     }
 }
 

@@ -1,4 +1,5 @@
-import { Table, Tooltip } from 'antd'
+import { useRef } from 'react'
+import { Checkbox, Table, Tooltip } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { CodeOutlined, RightOutlined, ToolOutlined } from '@ant-design/icons'
 import { useTranslation } from 'react-i18next'
@@ -23,12 +24,76 @@ function CallStatus({ call }: { call: CallRow }) {
   return tip ? <Tooltip title={tip}>{inner}</Tooltip> : inner
 }
 
-export function CallTable({ calls, loading, onOpen, page, pageSize = 20, total, onPageChange }: {
+export function CallTable({
+  calls, loading, onOpen, page, pageSize = 20, total, onPageChange,
+  allLoadedCalls, selectedIds, onSelectIds,
+}: {
   calls: CallRow[]; loading: boolean; onOpen: (id: number) => void
   page: number; pageSize?: number; total: number; onPageChange: (p: number) => void
+  allLoadedCalls?: CallRow[]
+  selectedIds?: number[]
+  onSelectIds?: (ids: number[]) => void
 }) {
   const { t } = useTranslation()
+  const lastClickedId = useRef<number | null>(null)
+  const selectedSet = new Set(selectedIds ?? [])
+
+  const toggleRow = (rowId: number, shiftKey: boolean) => {
+    if (!onSelectIds) return
+    const pool = allLoadedCalls && allLoadedCalls.length > 0 ? allLoadedCalls : calls
+    if (shiftKey && lastClickedId.current !== null && lastClickedId.current !== rowId) {
+      const a = pool.findIndex((r) => r.id === lastClickedId.current)
+      const b = pool.findIndex((r) => r.id === rowId)
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a]
+        const next = new Set(selectedSet)
+        for (let i = lo; i <= hi; i++) next.add(pool[i].id)
+        onSelectIds([...next])
+        lastClickedId.current = rowId
+        return
+      }
+    }
+    const next = new Set(selectedSet)
+    if (next.has(rowId)) next.delete(rowId)
+    else next.add(rowId)
+    lastClickedId.current = rowId
+    onSelectIds([...next])
+  }
+
+  const pageAllChecked = calls.length > 0 && calls.every((r) => selectedSet.has(r.id))
+  const pageIndeterminate = !pageAllChecked && calls.some((r) => selectedSet.has(r.id))
+
   const columns: ColumnsType<CallRow> = [
+    ...(onSelectIds
+      ? [{
+          title: (
+            <Tooltip title={t('calls.shiftSelectTip')}>
+              <Checkbox
+                checked={pageAllChecked}
+                indeterminate={pageIndeterminate}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => {
+                  const next = new Set(selectedSet)
+                  if (e.target.checked) for (const r of calls) next.add(r.id)
+                  else for (const r of calls) next.delete(r.id)
+                  onSelectIds([...next])
+                }}
+              />
+            </Tooltip>
+          ),
+          key: 'select',
+          width: 40,
+          render: (_: unknown, row: CallRow) => (
+            <Checkbox
+              checked={selectedSet.has(row.id)}
+              onClick={(e) => {
+                e.stopPropagation()
+                toggleRow(row.id, e.shiftKey)
+              }}
+            />
+          ),
+        }]
+      : []),
     { title: '#', dataIndex: 'id', width: 64, render: (v: number) => <span className="mono secondary" title={t('calls.colIdTitle', { id: v })}>#{v}</span> },
     { title: t('calls.colModelProtocol'), key: 'model', width: 255,
       render: (_, row) => <div className="model-cell"><strong title={row.model}>{row.model || t('common.unidentifiedModel')}</strong>

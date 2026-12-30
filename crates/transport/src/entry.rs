@@ -337,9 +337,14 @@ where
         roots: None,
         pre,
     };
+    let connect_t0 = std::time::Instant::now();
     let (upstream, _chosen) = connect_upstream(spec)
         .await
         .map_err(|e| format!("上游: {e}"))?;
+    let _ = ctx.obs.emit_try(SinkEvent::Flow(ObsEvent::UpstreamConnected {
+        flow,
+        connect_ms: connect_t0.elapsed().as_millis() as u64,
+    }));
     serve_observed(
         peek,
         "http",
@@ -488,8 +493,15 @@ where
         alpn_offers: hello.alpn_offers.clone(),
         roots: ctx.upstream_roots.clone(),
     };
+    let connect_t0 = std::time::Instant::now();
     let (upstream, chosen) = match connect_upstream(spec).await {
-        Ok(pair) => pair,
+        Ok(pair) => {
+            let _ = ctx.obs.emit_try(SinkEvent::Flow(ObsEvent::UpstreamConnected {
+                flow,
+                connect_ms: connect_t0.elapsed().as_millis() as u64,
+            }));
+            pair
+        }
         Err(e) => {
             let msg = e.to_string();
             attempt_guard.record_upstream_err(&msg);

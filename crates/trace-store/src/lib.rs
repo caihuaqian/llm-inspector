@@ -39,5 +39,9 @@ pub fn source_from_process(path: &str) -> String {
         .to_string()
 }
 pub use schema::init_db;
-pub use store::{CallDetail, CallFilter, CallRow, ModelSummary, Query, Store, StoreEvent};
+pub use store::{
+    AnalyticsFacets, CacheDiff, CallDetail, CallFilter, CallMetrics, CallRow, DeltaCounts,
+    HeavyBlob, ModelSummary, ProcessFacet, Query, SliceAnatomy, SliceAnatomyReq, Store, StoreEvent,
+    TopologyNode, TypeByteStat,
+};
 pub use store::{SamplesCfg, StoreConfig, UnknownPolicy};

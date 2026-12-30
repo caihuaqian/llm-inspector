@@ -13,7 +13,7 @@ pub struct Query {
 
 impl Query {
     /// 条目 blob 的目录（和库文件并排）
-    fn blobs_dir(&self) -> std::path::PathBuf {
+    pub(crate) fn blobs_dir(&self) -> std::path::PathBuf {
         self.db_path
             .parent()
             .map(|d| d.join("blobs"))
@@ -81,7 +81,9 @@ impl Query {
         let sql = format!(
             "SELECT id, flow_id, source, ts_ms, pid, process_name, provider, model,
                     input_tokens, output_tokens, cache_read, cache_write,
-                    stop_reason, parser_errors, completeness, duration_ms
+                    stop_reason, parser_errors, completeness, duration_ms,
+                    ttft_ms, first_output_ms, abort_source, conn_reused,
+                    connect_ms, wire_req_bytes, wire_resp_bytes
              FROM calls WHERE {} ORDER BY id DESC LIMIT ?",
             conds.join(" AND ")
         );
@@ -91,26 +93,7 @@ impl Query {
         }
         bind.push(Box::new(limit));
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |r| {
-            Ok(CallRow {
-                id: r.get(0)?,
-                flow_id: r.get(1)?,
-                source: r.get(2)?,
-                ts_ms: r.get(3)?,
-                pid: r.get(4)?,
-                process_name: r.get(5)?,
-                provider: r.get(6)?,
-                model: r.get(7)?,
-                input_tokens: r.get(8)?,
-                output_tokens: r.get(9)?,
-                cache_read: r.get(10)?,
-                cache_write: r.get(11)?,
-                stop_reason: r.get(12)?,
-                parser_errors: r.get(13)?,
-                completeness: r.get(14)?,
-                duration_ms: r.get(15)?,
-            })
-        })?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), map_call_row)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -361,29 +344,12 @@ impl Query {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id, flow_id, source, ts_ms, pid, process_name, provider, model,
                     input_tokens, output_tokens, cache_read, cache_write,
-                    stop_reason, parser_errors, completeness, duration_ms
+                    stop_reason, parser_errors, completeness, duration_ms,
+                    ttft_ms, first_output_ms, abort_source, conn_reused,
+                    connect_ms, wire_req_bytes, wire_resp_bytes
              FROM calls WHERE id IN ({placeholders}) AND completeness != 'Pending'"
         ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
-            Ok(CallRow {
-                id: r.get(0)?,
-                flow_id: r.get(1)?,
-                source: r.get(2)?,
-                ts_ms: r.get(3)?,
-                pid: r.get(4)?,
-                process_name: r.get(5)?,
-                provider: r.get(6)?,
-                model: r.get(7)?,
-                input_tokens: r.get(8)?,
-                output_tokens: r.get(9)?,
-                cache_read: r.get(10)?,
-                cache_write: r.get(11)?,
-                stop_reason: r.get(12)?,
-                parser_errors: r.get(13)?,
-                completeness: r.get(14)?,
-                duration_ms: r.get(15)?,
-            })
-        })?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), map_call_row)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -428,7 +394,9 @@ impl Query {
             "SELECT id, flow_id, ts_ms, pid, process_name, destination, provider, model,
                     input_tokens, output_tokens, cache_read, cache_write, cache_read_in_input,
                     stop_reason, parser_errors, completeness, duration_ms, response_blob_ref,
-                    delta, chain_id, request_head_json, session_ref, response_ref
+                    delta, chain_id, request_head_json, session_ref, response_ref,
+                    ttft_ms, first_output_ms, abort_source, conn_reused,
+                    connect_ms, wire_req_bytes, wire_resp_bytes
              FROM calls WHERE id=?1",
         )?;
         let mut rows = stmt.query_map([id], |r| {
@@ -456,6 +424,13 @@ impl Query {
                 request_head_json: r.get(20)?,
                 session_ref: r.get(21)?,
                 response_ref: r.get(22)?,
+                ttft_ms: r.get(23)?,
+                first_output_ms: r.get(24)?,
+                abort_source: r.get(25)?,
+                conn_reused: r.get::<_, Option<i64>>(26)?.map(|v| v != 0),
+                connect_ms: r.get(27)?,
+                wire_req_bytes: r.get(28)?,
+                wire_resp_bytes: r.get(29)?,
             })
         })?;
         match rows.next() {
@@ -574,21 +549,38 @@ pub struct ChainPrev {
 /// model 为精确匹配；"未记录模型" 约定映射到空字符串。
 /// q 为模糊搜索（model/process/provider/destination LIKE + pid 精确）——
 /// 前端搜索框直连服务端（客户端只能过滤已加载页，搜不到未加载的）。
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Deserialize)]
 pub struct CallFilter {
     pub from_ms: Option<i64>,
     pub to_ms: Option<i64>,
+    /// 145 号 L2：按调用主键区间点查（`id >= from_id` / `id <= to_id`）
+    pub from_id: Option<i64>,
+    pub to_id: Option<i64>,
+    /// 145 号 L2：按 PID 实例或进程名多选下推过滤
+    pub pid: Option<i64>,
+    #[serde(default)]
+    pub processes: Vec<String>,
     pub model: Option<String>,
     pub q: Option<String>,
     /// 多选模型过滤（空 = 不限；"未记录模型" 匹配空串）
+    #[serde(default)]
     pub models: Vec<String>,
     /// 多选协议过滤（空 = 不限）
+    #[serde(default)]
     pub providers: Vec<String>,
 }
 
-fn filter_parts(filter: &CallFilter) -> (Vec<String>, Vec<Box<dyn rusqlite::ToSql>>) {
+pub(crate) fn filter_parts(filter: &CallFilter) -> (Vec<String>, Vec<Box<dyn rusqlite::ToSql>>) {
     let mut conds = Vec::new();
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    if let Some(from_id) = filter.from_id {
+        conds.push("c.id >= ?".replace("c.", ""));
+        params.push(Box::new(from_id));
+    }
+    if let Some(to_id) = filter.to_id {
+        conds.push("id <= ?".into());
+        params.push(Box::new(to_id));
+    }
     if let Some(from) = filter.from_ms {
         conds.push("ts_ms >= ?".into());
         params.push(Box::new(from));
@@ -596,6 +588,17 @@ fn filter_parts(filter: &CallFilter) -> (Vec<String>, Vec<Box<dyn rusqlite::ToSq
     if let Some(to) = filter.to_ms {
         conds.push("ts_ms < ?".into());
         params.push(Box::new(to));
+    }
+    if let Some(pid) = filter.pid {
+        conds.push("pid = ?".into());
+        params.push(Box::new(pid));
+    }
+    if !filter.processes.is_empty() {
+        let placeholders = vec!["?"; filter.processes.len()].join(",");
+        conds.push(format!("COALESCE(process_name, '') IN ({placeholders})"));
+        for p in &filter.processes {
+            params.push(Box::new(p.clone()));
+        }
     }
     if let Some(model) = filter.model.as_deref() {
         conds.push("model = ?".into());
@@ -705,6 +708,34 @@ pub struct ProviderSummary {
     pub hit_denom: i64,
 }
 
+fn map_call_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CallRow> {
+    Ok(CallRow {
+        id: r.get(0)?,
+        flow_id: r.get(1)?,
+        source: r.get(2)?,
+        ts_ms: r.get(3)?,
+        pid: r.get(4)?,
+        process_name: r.get(5)?,
+        provider: r.get(6)?,
+        model: r.get(7)?,
+        input_tokens: r.get(8)?,
+        output_tokens: r.get(9)?,
+        cache_read: r.get(10)?,
+        cache_write: r.get(11)?,
+        stop_reason: r.get(12)?,
+        parser_errors: r.get(13)?,
+        completeness: r.get(14)?,
+        duration_ms: r.get(15)?,
+        ttft_ms: r.get(16)?,
+        first_output_ms: r.get(17)?,
+        abort_source: r.get(18)?,
+        conn_reused: r.get::<_, Option<i64>>(19)?.map(|v| v != 0),
+        connect_ms: r.get(20)?,
+        wire_req_bytes: r.get(21)?,
+        wire_resp_bytes: r.get(22)?,
+    })
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct CallRow {
     pub id: i64,
@@ -723,6 +754,20 @@ pub struct CallRow {
     pub parser_errors: i64,
     pub completeness: String,
     pub duration_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_output_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abort_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conn_reused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wire_req_bytes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wire_resp_bytes: Option<i64>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -755,6 +800,20 @@ pub struct CallDetail {
     pub session_ref: Option<String>,
     /// 100 号：本次响应的标识（resp_xxx / r_xxx）——下一轮带 previous_response_id 时按它找父行
     pub response_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_output_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abort_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conn_reused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wire_req_bytes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wire_resp_bytes: Option<i64>,
 }
 
 // ――― 44 号：桶 key 序列生成（与 SQL 同一公式，北京时间）―――

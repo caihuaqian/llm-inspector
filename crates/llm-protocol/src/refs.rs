@@ -57,7 +57,8 @@ pub fn extract_request_refs_value(provider: &str, v: &Value) -> RequestRefs {
             let mut session_ref = None;
             for scope in scopes.into_iter().flatten() {
                 session_ref = non_empty_str(scope.get("trajectory_id"))
-                    .or_else(|| non_empty_str(scope.get("conversation_id")));
+                    .or_else(|| non_empty_str(scope.get("conversation_id")))
+                    .or_else(|| non_empty_str(scope.get("session_id")));
                 if session_ref.is_some() {
                     break;
                 }

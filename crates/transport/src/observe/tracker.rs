@@ -83,6 +83,12 @@ pub(crate) struct FlowTracker {
     /// 上次 append 快照时的 response_raw 长度（35 号修订：快照式 append——
     /// 新增 ≥2KB 才再写一份，永不覆盖，演进史保留在 samples/ 序列里）
     pub(crate) snapshot_bytes: usize,
+    /// 146 号 L3：首块非空响应字节时刻与按毫秒合并的 (raw_end_offset, ts_ms) 边界表
+    pub(crate) first_resp_chunk_ms: Option<u64>,
+    pub(crate) resp_chunk_marks: Vec<(usize, u64)>,
+    pub(crate) conn_reused: Option<bool>,
+    pub(crate) connect_ms: Option<u64>,
+    pub(crate) abort_source: Option<String>,
 }
 
 /// tracker 的 finish 结果：LLM 调用 → 记录；非 LLM → A11 月度采样素材。
@@ -207,6 +213,11 @@ impl FlowTracker {
             decode_failed: false,
             last_activity_ms: start_ms,
             snapshot_bytes: 0,
+            first_resp_chunk_ms: None,
+            resp_chunk_marks: Vec::new(),
+            conn_reused: None,
+            connect_ms: None,
+            abort_source: None,
         }
     }
 
@@ -422,8 +433,13 @@ impl FlowTracker {
             }
         };
 
-        // 响应体：一次性解压 + 一次性喂给 SSE parser（不再逐 chunk 解压）
-        let response_decoded = decode(&self.response_raw.read_all(), self.response_encoding_kind);
+        let wire_req_bytes = Some(self.request_body.len() as u64);
+        let wire_resp_bytes = Some(self.response_raw.len() as u64);
+
+        // 响应体：一次性解压（若记录了分块时间戳，则按分块切片喂入 SSE 以取得毫秒级首字/思考/正文时刻，仍保持零转发开销）
+        let raw_resp = self.response_raw.read_all();
+        let (response_decoded, plain_marks) =
+            decode_with_marks(raw_resp, self.response_encoding_kind, &self.resp_chunk_marks);
         self.note_decode_failure(&response_decoded);
         // 107 号：响应的头几个字节能认出别的协议 → 以响应为准（路由协议配错时的兜底，
         // 不然整段回答喂给了错的解析器）。落库的提供方随之一并改正
@@ -436,24 +452,57 @@ impl FlowTracker {
             }
         }
         let mut sse_events = 0usize;
-        for ev in self.sse.feed(&response_decoded.plain) {
+        let mut first_token_ts: Option<u64> = None;
+        let mut first_output_ts: Option<u64> = None;
+        let mut feed_ev = |ev: llm_inspector_llm_protocol::SseEvent,
+                           ts: Option<u64>,
+                           provider: &llm_inspector_llm_protocol::Provider,
+                           acc: &mut AccKind| {
             sse_events += 1;
-            match &mut self.acc {
+            if let Some(t) = ts {
+                let (any_tok, out_tok) = classify_sse_delta(provider, &ev);
+                if any_tok && first_token_ts.is_none() {
+                    first_token_ts = Some(t);
+                }
+                if out_tok && first_output_ts.is_none() {
+                    first_output_ts = Some(t);
+                }
+            }
+            match acc {
                 AccKind::Anthropic(a) => a.feed(&ev),
                 AccKind::Responses(a) => a.feed(&ev),
                 AccKind::Chat(a) => a.feed(&ev),
                 AccKind::Gemini(a) => a.feed(&ev),
                 AccKind::None => {}
             }
-        }
-        for ev in self.sse.finish() {
-            sse_events += 1;
-            match &mut self.acc {
-                AccKind::Anthropic(a) => a.feed(&ev),
-                AccKind::Responses(a) => a.feed(&ev),
-                AccKind::Chat(a) => a.feed(&ev),
-                AccKind::Gemini(a) => a.feed(&ev),
-                AccKind::None => {}
+        };
+
+        if plain_marks.is_empty() {
+            for ev in self.sse.feed(&response_decoded.plain) {
+                feed_ev(ev, None, &self.provider, &mut self.acc);
+            }
+            for ev in self.sse.finish() {
+                feed_ev(ev, None, &self.provider, &mut self.acc);
+            }
+        } else {
+            let mut prev = 0usize;
+            for (end, ts) in plain_marks {
+                let end = end.min(response_decoded.plain.len());
+                if end > prev {
+                    for ev in self.sse.feed(&response_decoded.plain[prev..end]) {
+                        feed_ev(ev, Some(ts), &self.provider, &mut self.acc);
+                    }
+                    prev = end;
+                }
+            }
+            let tail_ts = self.last_activity_ms.max(self.start_ms);
+            if prev < response_decoded.plain.len() {
+                for ev in self.sse.feed(&response_decoded.plain[prev..]) {
+                    feed_ev(ev, Some(tail_ts), &self.provider, &mut self.acc);
+                }
+            }
+            for ev in self.sse.finish() {
+                feed_ev(ev, Some(tail_ts), &self.provider, &mut self.acc);
             }
         }
         // 非流式标准响应兜底：四个官方协议均支持一次性 JSON 对象回复
@@ -544,6 +593,62 @@ impl FlowTracker {
             })
             .unwrap_or_default();
         let stop_str = stop.as_str().unwrap_or("").to_string();
+        let ttft_ms = first_token_ts
+            .or(self.first_resp_chunk_ms)
+            .map(|t| t.saturating_sub(self.start_ms));
+        let first_output_ms = first_output_ts
+            .or_else(|| {
+                if sse_events == 0
+                    && (usage.output_tokens > 0
+                        || content.as_str().is_some_and(|s| !s.is_empty()))
+                {
+                    self.first_resp_chunk_ms
+                } else {
+                    None
+                }
+            })
+            .map(|t| t.saturating_sub(self.start_ms));
+        let has_normal_stop = matches!(
+            stop_str.as_str(),
+            "end_turn"
+                | "tool_use"
+                | "max_tokens"
+                | "stop_sequence"
+                | "pause_turn"
+                | "stop"
+                | "tool_calls"
+                | "length"
+                | "content_filter"
+                | "function_call"
+                | "completed"
+                | "incomplete"
+                | "STOP"
+                | "MAX_TOKENS"
+                | "SAFETY"
+                | "RECITATION"
+        );
+        let abort_source = if self
+            .response_status
+            .is_some_and(|s| s >= 500 || s == 429)
+            || matches!(stop_str.as_str(), "error" | "failed")
+        {
+            Some("upstream_error".to_string())
+        } else if stop_str == "cancelled" {
+            Some("client_abort".to_string())
+        } else if !has_normal_stop {
+            self.abort_source.clone()
+        } else {
+            None
+        };
+        let metrics = llm_inspector_trace_store::CallMetrics {
+            ttft_ms,
+            first_output_ms,
+            abort_source,
+            conn_reused: self.conn_reused,
+            connect_ms: self.connect_ms,
+            wire_req_bytes,
+            wire_resp_bytes,
+        };
         Finished::Llm(Box::new((
             JsonlRecord {
                 ts_ms: now_ms,
@@ -571,11 +676,215 @@ impl FlowTracker {
                         .as_ref()
                         .map(|p| p.call_id.clone())
                         .unwrap_or_default(),
+                    metrics,
                 },
             },
             request_json,
             response_json,
         )))
+    }
+}
+
+/// 按分块边界一次性解码响应体，保留明文偏移与分块到达时刻的对应关系（供 `ttft_ms` / `first_output_ms` 定位）。
+fn decode_with_marks(
+    raw: Vec<u8>,
+    encoding: Encoding,
+    raw_marks: &[(usize, u64)],
+) -> (Decoded, Vec<(usize, u64)>) {
+    if raw_marks.is_empty() {
+        return (decode(&raw, encoding), Vec::new());
+    }
+    if encoding == Encoding::Identity {
+        return (
+            Decoded {
+                plain: raw,
+                error: None,
+            },
+            raw_marks.to_vec(),
+        );
+    }
+    let Some(mut dec) = StreamDecoder::new(encoding) else {
+        return (
+            Decoded {
+                plain: raw,
+                error: None,
+            },
+            raw_marks.to_vec(),
+        );
+    };
+    let mut plain = Vec::with_capacity(raw.len());
+    let mut plain_marks = Vec::with_capacity(raw_marks.len());
+    let mut prev = 0usize;
+    for &(end, ts) in raw_marks {
+        let end = end.min(raw.len());
+        if end <= prev {
+            continue;
+        }
+        match dec.push(&raw[prev..end]) {
+            Ok(chunk) => {
+                if !chunk.is_empty() {
+                    plain.extend_from_slice(&chunk);
+                    plain_marks.push((plain.len(), ts));
+                }
+                prev = end;
+            }
+            Err(_) => return (decode(&raw, encoding), Vec::new()),
+        }
+    }
+    if prev < raw.len() {
+        match dec.push(&raw[prev..]) {
+            Ok(chunk) => {
+                if !chunk.is_empty() {
+                    let ts = raw_marks.last().map(|m| m.1).unwrap_or(0);
+                    plain.extend_from_slice(&chunk);
+                    plain_marks.push((plain.len(), ts));
+                }
+            }
+            Err(_) => return (decode(&raw, encoding), Vec::new()),
+        }
+    }
+    match dec.finish() {
+        Ok(tail) => {
+            if !tail.is_empty() {
+                let ts = raw_marks.last().map(|m| m.1).unwrap_or(0);
+                plain.extend_from_slice(&tail);
+                plain_marks.push((plain.len(), ts));
+            }
+            (Decoded { plain, error: None }, plain_marks)
+        }
+        Err(_) => (decode(&raw, encoding), Vec::new()),
+    }
+}
+
+/// 146 号 L3：判断一条 SSE/WS 事件是否包含首字有效 delta（返回 `(是否含任意思考/正文/工具 delta, 是否含非思考输出 delta)`）。
+pub(crate) fn classify_sse_delta(
+    provider: &llm_inspector_llm_protocol::Provider,
+    ev: &llm_inspector_llm_protocol::SseEvent,
+) -> (bool, bool) {
+    use llm_inspector_llm_protocol::Provider;
+    match provider {
+        Provider::AnthropicMessages => match ev.event.as_str() {
+            "content_block_start" => {
+                let btype = ev
+                    .data
+                    .pointer("/content_block/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match btype {
+                    "thinking" | "redacted_thinking" => (true, false),
+                    "tool_use" | "server_tool_use" => (true, true),
+                    "text" => {
+                        let has_text = ev
+                            .data
+                            .pointer("/content_block/text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty());
+                        (has_text, has_text)
+                    }
+                    _ => (false, false),
+                }
+            }
+            "content_block_delta" => {
+                let dtype = ev
+                    .data
+                    .pointer("/delta/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match dtype {
+                    "thinking_delta" => (true, false),
+                    "text_delta" => {
+                        let has_text = ev
+                            .data
+                            .pointer("/delta/text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty());
+                        (has_text, has_text)
+                    }
+                    "input_json_delta" => (true, true),
+                    _ => (false, false),
+                }
+            }
+            _ => (false, false),
+        },
+        Provider::OpenAiResponses => {
+            let e = ev.event.as_str();
+            if e.starts_with("response.reasoning") {
+                return (true, false);
+            }
+            match e {
+                "response.output_item.added" => {
+                    let itype = ev
+                        .data
+                        .pointer("/item/type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    match itype {
+                        "reasoning" => (true, false),
+                        "function_call" | "custom_tool_call" | "mcp_call" => (true, true),
+                        _ => (false, false),
+                    }
+                }
+                "response.output_text.delta"
+                | "response.function_call_arguments.delta"
+                | "response.custom_tool_call_input.delta"
+                | "response.refusal.delta" => (true, true),
+                _ => (false, false),
+            }
+        }
+        Provider::OpenAiChatCompletions => {
+            if ev.data.as_str() == Some("[DONE]") {
+                return (false, false);
+            }
+            let Some(delta) = ev.data.pointer("/choices/0/delta") else {
+                return (false, false);
+            };
+            let has_reason = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let has_out = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || delta
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                || delta.get("function_call").is_some_and(Value::is_object);
+            (has_reason || has_out, has_out)
+        }
+        Provider::Gemini => {
+            let payload = ev.data.get("response").unwrap_or(&ev.data);
+            let Some(parts) = payload
+                .pointer("/candidates/0/content/parts")
+                .and_then(Value::as_array)
+            else {
+                return (false, false);
+            };
+            let mut saw_think = false;
+            let mut saw_out = false;
+            for part in parts {
+                let is_thought = part
+                    .get("thought")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let has_text = part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                let has_extra = part.get("functionCall").is_some()
+                    || part.get("inlineData").is_some()
+                    || part.get("executableCode").is_some();
+                if is_thought && has_text {
+                    saw_think = true;
+                } else if !is_thought && (has_text || has_extra) {
+                    saw_out = true;
+                }
+            }
+            (saw_think || saw_out, saw_out)
+        }
+        Provider::LlmGeneric | Provider::Unknown => (false, false),
     }
 }
 
@@ -774,6 +1083,103 @@ mod tests {
                     std::mem::discriminant(&other)
                 ),
             }
+        }
+    }
+
+    /// 146 号 L3：验证流式首字延迟 `ttft_ms`、思考后正文首字 `first_output_ms`、连接复用、线上字节与中断归因。
+    #[test]
+    fn l3_streaming_ttft_thinking_split_and_abort_attribution() {
+        let headers = vec![("content-type".to_string(), "application/json".to_string())];
+        let mut t = FlowTracker::new(
+            "api.anthropic.com",
+            "https",
+            "/v1/messages",
+            "POST",
+            &headers,
+            1_000,
+        );
+        t.conn_reused = Some(true);
+        t.connect_ms = Some(0);
+        let req = br#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"solve"}]}"#;
+        t.request_body.extend_from_slice(req);
+        t.route = Some(llm_inspector_runtime_config::RouteTarget::Single(
+            llm_inspector_runtime_config::StandardProtocol::AnthropicMessages,
+        ));
+        t.arbitrate_and_start(1, 2).expect("Anthropic 识别");
+
+        // chunk 1 @ 1120ms：仅 message_start（尚无思考或正文 token）
+        let c1 = b"event: message_start\ndata: {\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4\",\"content\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":0}}}\n\n";
+        t.first_resp_chunk_ms = Some(1_120);
+        t.response_raw.extend_from_slice(c1);
+        t.resp_chunk_marks.push((t.response_raw.len(), 1_120));
+
+        // chunk 2 @ 1350ms：开始吐 thinking_delta → ttft_ms = 350ms
+        let c2 = b"event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"let me think\"}}\n\n";
+        t.response_raw.extend_from_slice(c2);
+        t.resp_chunk_marks.push((t.response_raw.len(), 1_350));
+
+        // chunk 3 @ 2100ms：开始吐 text_delta → first_output_ms = 1100ms（思考阶段 = 750ms）
+        let c3 = b"event: content_block_start\ndata: {\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"42\"}}\n\nevent: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":30}}\n\n";
+        t.response_raw.extend_from_slice(c3);
+        t.resp_chunk_marks.push((t.response_raw.len(), 2_100));
+        t.last_activity_ms = 2_600;
+
+        let expected_resp_len = t.response_raw.len() as u64;
+        match t.finish_and_take(2_600, 1) {
+            Finished::Llm(boxed) => {
+                let (rec, ..) = *boxed;
+                let JsonlEvent::LlmCall { metrics, .. } = &rec.ev else {
+                    panic!("应为 LlmCall");
+                };
+                assert_eq!(metrics.ttft_ms, Some(350), "首帧思考 delta 决定 ttft_ms");
+                assert_eq!(
+                    metrics.first_output_ms,
+                    Some(1_100),
+                    "首帧非思考正文 delta 决定 first_output_ms"
+                );
+                assert_eq!(metrics.abort_source, None, "正常 end_turn 不应标 abort");
+                assert_eq!(metrics.conn_reused, Some(true));
+                assert_eq!(metrics.connect_ms, Some(0));
+                assert_eq!(metrics.wire_req_bytes, Some(req.len() as u64));
+                assert_eq!(metrics.wire_resp_bytes, Some(expected_resp_len));
+            }
+            _ => panic!("应为 LlmCall"),
+        }
+
+        // 半途被客户端掐流（无终态 stop_reason + abort_source="client_abort"）
+        let mut aborted = FlowTracker::new(
+            "api.openai.com",
+            "https",
+            "/v1/chat/completions",
+            "POST",
+            &headers,
+            5_000,
+        );
+        aborted
+            .request_body
+            .extend_from_slice(br#"{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}"#);
+        aborted.route = Some(llm_inspector_runtime_config::RouteTarget::Single(
+            llm_inspector_runtime_config::StandardProtocol::OpenAiChat,
+        ));
+        aborted.arbitrate_and_start(3, 1).unwrap();
+        let partial = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"}}]}\n\n";
+        aborted.first_resp_chunk_ms = Some(5_220);
+        aborted.response_raw.extend_from_slice(partial);
+        aborted
+            .resp_chunk_marks
+            .push((aborted.response_raw.len(), 5_220));
+        aborted.abort_source = Some("client_abort".into());
+        match aborted.finish_and_take(5_500, 3) {
+            Finished::Llm(boxed) => {
+                let (rec, ..) = *boxed;
+                let JsonlEvent::LlmCall { metrics, .. } = &rec.ev else {
+                    panic!("应为 LlmCall");
+                };
+                assert_eq!(metrics.ttft_ms, Some(220));
+                assert_eq!(metrics.first_output_ms, Some(220));
+                assert_eq!(metrics.abort_source.as_deref(), Some("client_abort"));
+            }
+            _ => panic!("应为 LlmCall"),
         }
     }
 }

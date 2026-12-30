@@ -48,6 +48,9 @@ pub(crate) enum JsonlEvent<'a> {
         process: Option<&'a str>,
         destination: &'a str,
     },
+    UpstreamConnected {
+        connect_ms: u64,
+    },
     Chunk {
         dir: &'static str,
         seq: u64,
@@ -72,6 +75,10 @@ pub(crate) enum JsonlEvent<'a> {
     },
     RequestComplete {
         req: u64,
+    },
+    RequestAbort {
+        req: u64,
+        abort_source: &'a str,
     },
     ResponseStart {
         status: u16,
@@ -104,6 +111,9 @@ pub(crate) enum JsonlEvent<'a> {
         /// 54 号：两段写匹配键（"{flow}:{req}"；一段路径为空）
         #[serde(skip_serializing_if = "String::is_empty")]
         call_id: String,
+        /// 146 号 L3：流式延迟拆解、连接复用、线上字节与中断归因（空值不写 JSONL）
+        #[serde(flatten)]
+        metrics: llm_inspector_trace_store::CallMetrics,
     },
 }
 
@@ -125,6 +135,12 @@ pub(crate) fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a
                 pid: flow.pid,
                 process: flow.process_name.as_deref(),
                 destination: &flow.destination,
+            },
+        ),
+        SinkEvent::Flow(ObsEvent::UpstreamConnected { flow, connect_ms }) => (
+            flow.0,
+            JsonlEvent::UpstreamConnected {
+                connect_ms: *connect_ms,
             },
         ),
         SinkEvent::Flow(ObsEvent::Chunk {
@@ -187,6 +203,17 @@ pub(crate) fn to_record<'a>(ts: u64, ev: &'a SinkEvent) -> Option<JsonlRecord<'a
         SinkEvent::Http(HttpObsEvent::RequestComplete { flow, req }) => {
             (flow.0, JsonlEvent::RequestComplete { req: *req })
         }
+        SinkEvent::Http(HttpObsEvent::RequestAbort {
+            flow,
+            req,
+            abort_source,
+        }) => (
+            flow.0,
+            JsonlEvent::RequestAbort {
+                req: *req,
+                abort_source,
+            },
+        ),
         SinkEvent::Http(HttpObsEvent::RequestChunk {
             flow,
             req: _,

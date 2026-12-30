@@ -56,6 +56,12 @@ struct Turn {
     acc: ResponsesAccumulator,
     /// 没有任何内容条目的帧：把事件消费完，但不落库
     skip_store: bool,
+    /// 146 号 L3：WS 轮次首字/非思考输出时刻与帧字节统计
+    first_token_ms: Option<u64>,
+    first_output_ms: Option<u64>,
+    conn_reused: bool,
+    wire_req_bytes: u64,
+    wire_resp_bytes: u64,
 }
 
 /// 一次落库要的东西
@@ -98,21 +104,26 @@ impl Sessions {
         match dir {
             // 其它客户端帧（response.append / response.cancel）不产生调用
             Direction::ClientToServer if kind == "response.create" => {
-                session.start_turn(&v, text, flow, ctx)
+                session.start_turn(&v, text, payload.len() as u64, flow, ctx)
             }
             Direction::ClientToServer => Vec::new(),
-            Direction::ServerToClient => session.on_event(&v, kind, flow, ctx),
+            Direction::ServerToClient => session.on_event(&v, kind, payload.len() as u64, flow, ctx),
         }
     }
 
     /// 连接结束：在途的轮次一律按打断结案
-    pub(crate) fn close(&mut self, flow: u64, ctx: &Ctx) -> Vec<JsonlRecord<'static>> {
+    pub(crate) fn close(
+        &mut self,
+        flow: u64,
+        abort_source: &str,
+        ctx: &Ctx,
+    ) -> Vec<JsonlRecord<'static>> {
         let Some(mut session) = self.flows.remove(&flow) else {
             return Vec::new();
         };
         std::mem::take(&mut session.in_flight)
             .into_iter()
-            .map(|turn| finish(turn, Some("interrupted"), flow, ctx))
+            .map(|turn| finish(turn, Some("interrupted"), Some(abort_source), flow, ctx))
             .collect()
     }
 }
@@ -122,6 +133,7 @@ impl Session {
         &mut self,
         v: &Value,
         text: &str,
+        payload_len: u64,
         flow: u64,
         ctx: &Ctx,
     ) -> Vec<JsonlRecord<'static>> {
@@ -142,7 +154,7 @@ impl Session {
             let turn = self.in_flight.remove(i);
             tracing::warn!(flow, call_id = %turn.runtime_key,
                 "WS 上一轮没有终态就开始了新一轮：旧轮按 interrupted 结案");
-            stale.push(finish(turn, Some("interrupted"), flow, ctx));
+            stale.push(finish(turn, Some("interrupted"), Some("client_abort"), flow, ctx));
         }
         if !skip_store {
             ctx.store.send(emit::call_start_event(
@@ -167,6 +179,11 @@ impl Session {
             response_id: None,
             acc: ResponsesAccumulator::new(),
             skip_store,
+            first_token_ms: None,
+            first_output_ms: None,
+            conn_reused: self.turns > 1,
+            wire_req_bytes: payload_len,
+            wire_resp_bytes: 0,
         });
         stale
     }
@@ -175,6 +192,7 @@ impl Session {
         &mut self,
         v: &Value,
         kind: &str,
+        payload_len: u64,
         flow: u64,
         ctx: &Ctx,
     ) -> Vec<JsonlRecord<'static>> {
@@ -187,22 +205,39 @@ impl Session {
             return Vec::new();
         };
         let turn = &mut self.in_flight[i];
+        turn.wire_resp_bytes += payload_len;
         if kind == "response.created" {
             turn.response_id = v
                 .pointer("/response/id")
                 .and_then(Value::as_str)
                 .map(String::from);
         }
-        turn.acc.feed(&SseEvent {
+        let sse_ev = SseEvent {
             event: kind.to_string(),
             data: v.clone(),
-        });
+        };
+        let (any_tok, out_tok) = super::tracker::classify_sse_delta(
+            &llm_inspector_llm_protocol::Provider::OpenAiResponses,
+            &sse_ev,
+        );
+        if any_tok && turn.first_token_ms.is_none() {
+            turn.first_token_ms = Some(ctx.now);
+        }
+        if out_tok && turn.first_output_ms.is_none() {
+            turn.first_output_ms = Some(ctx.now);
+        }
+        turn.acc.feed(&sse_ev);
         if !is_responses_terminal_event(kind) {
             return Vec::new();
         }
         // 连接级 error 事件里没有响应状态：原因直接记 error
         let reason = (kind == "error").then_some("error");
-        vec![finish(self.in_flight.remove(i), reason, flow, ctx)]
+        let abort = match kind {
+            "error" | "response.failed" => Some("upstream_error"),
+            "response.cancelled" => Some("client_abort"),
+            _ => None,
+        };
+        vec![finish(self.in_flight.remove(i), reason, abort, flow, ctx)]
     }
 
     /// 这条事件属于哪条在途轮次。只有一条在途（常态）时不用认；
@@ -226,7 +261,13 @@ impl Session {
 
 /// 一轮结束：累积器收尾 → `LlmCall` 结案 + JSONL 记录。
 /// `reason` 为空时用响应自己的 `status`；一条事件都没收到的轮次不落空快照。
-fn finish(turn: Turn, reason: Option<&str>, flow: u64, ctx: &Ctx) -> JsonlRecord<'static> {
+fn finish(
+    turn: Turn,
+    reason: Option<&str>,
+    abort_hint: Option<&str>,
+    flow: u64,
+    ctx: &Ctx,
+) -> JsonlRecord<'static> {
     let r = turn.acc.finish();
     let response_json = r.snapshot.is_object().then(|| r.snapshot.to_string());
     let stop_reason = reason
@@ -239,6 +280,26 @@ fn finish(turn: Turn, reason: Option<&str>, flow: u64, ctx: &Ctx) -> JsonlRecord
                 .map(String::from)
         })
         .unwrap_or_default();
+    let abort_source = abort_hint
+        .map(str::to_string)
+        .or_else(|| match stop_reason.as_str() {
+            "error" | "failed" => Some("upstream_error".into()),
+            "cancelled" | "interrupted" => Some("client_abort".into()),
+            _ => None,
+        });
+    let metrics = llm_inspector_trace_store::CallMetrics {
+        ttft_ms: turn
+            .first_token_ms
+            .map(|t| t.saturating_sub(turn.ts_start)),
+        first_output_ms: turn
+            .first_output_ms
+            .map(|t| t.saturating_sub(turn.ts_start)),
+        abort_source,
+        conn_reused: Some(turn.conn_reused),
+        connect_ms: turn.conn_reused.then_some(0),
+        wire_req_bytes: Some(turn.wire_req_bytes),
+        wire_resp_bytes: Some(turn.wire_resp_bytes),
+    };
     let model = Some(turn.model)
         .filter(|m| !m.is_empty())
         .or_else(|| {
@@ -270,6 +331,7 @@ fn finish(turn: Turn, reason: Option<&str>, flow: u64, ctx: &Ctx) -> JsonlRecord
             duration_ms: ctx.now.saturating_sub(turn.ts_start),
             conversation_key: None,
             call_id: turn.runtime_key,
+            metrics,
         },
     };
     if !turn.skip_store {
@@ -427,6 +489,7 @@ mod tests {
             } = self;
             s.close(
                 flow,
+                "client_abort",
                 &Ctx {
                     now: *now,
                     meta: meta.clone(),

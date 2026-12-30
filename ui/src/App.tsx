@@ -1,18 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, Input, Segmented } from 'antd'
-import { AppstoreOutlined, BarChartOutlined, ReloadOutlined, SafetyCertificateOutlined, SearchOutlined } from '@ant-design/icons'
+import { AppstoreOutlined, BarChartOutlined, NodeIndexOutlined, ReloadOutlined, SafetyCertificateOutlined, SearchOutlined } from '@ant-design/icons'
 import { useTranslation } from 'react-i18next'
 import { fetchCalls, fetchCallsCount, fetchDetail, fetchModelSummary, fetchStats, fetchSummary, fetchBlob, fetchCallContent, subscribeCalls } from './api'
 
 /** 每批拉取条数（20/页 × 5 页） */
 const PAGE_BATCH = 100
 
-/** 47 号：hash → 视图（#stats/#settings 归一化） */
-function hashView(hash: string): 'calls' | 'dash' | 'settings' | 'flows' {
+/** 47 号 / 144 号：hash → 视图（#analytics/#stats/#settings/#flows 归一化） */
+function hashView(hash: string): 'calls' | 'analytics' | 'dash' | 'settings' | 'flows' {
+  if (hash.startsWith('#analytics')) return 'analytics'
   if (hash.startsWith('#stats')) return 'dash'
   if (hash.startsWith('#settings')) return 'settings'
   if (hash.startsWith('#flows')) return 'flows'
   return 'calls'
+}
+
+/** 144 号：#analytics?from_id=&to_id=&process= → 选段直达参数 */
+function hashAnalyticsSeed(hash: string): AnalyticsJumpSeed | null {
+  if (!hash.startsWith('#analytics?')) return null
+  const q = new URLSearchParams(hash.slice('#analytics?'.length))
+  const f = q.get('from_id')
+  const t = q.get('to_id')
+  const proc = q.get('process')
+  const fromId = f && Number.isFinite(Number(f)) ? Number(f) : undefined
+  const toId = t && Number.isFinite(Number(t)) ? Number(t) : undefined
+  const processes = proc ? proc.split(',').filter(Boolean) : undefined
+  if (fromId === undefined && toId === undefined && (!processes || processes.length === 0)) return null
+  return { fromId, toId, processes, nonce: Date.now() }
 }
 
 /** 47 号：#calls?model=&from_ms=&to_ms= → 模型下钻筛选（来自统计页「查看调用」） */
@@ -42,6 +57,7 @@ import { Dashboard } from './Dashboard'
 import { SettingsView } from './SettingsView'
 import { GenericCallsTable, UnknownSamplesTable } from './GenericUnknownTables'
 import { FlowsView } from './FlowsView'
+import { AnalyticsView, type AnalyticsJumpSeed } from './AnalyticsView'
 import './App.css'
 
 export default function App() {
@@ -79,10 +95,14 @@ export default function App() {
   const [view, setView] = useState<WorkspaceView>(viewFromHash)
   // 47 号：模型下钻（服务端筛选；hash 可直达）
   const [drill, setDrill] = useState<{ model: string; from: number; to: number } | null>(() => hashDrill(window.location.hash))
+  const [analyticsSeed, setAnalyticsSeed] = useState<AnalyticsJumpSeed | null>(() => hashAnalyticsSeed(window.location.hash))
+  const [selectedCallIds, setSelectedCallIds] = useState<number[]>([])
   useEffect(() => {
     const onHash = () => {
       setView(viewFromHash())
       setDrill(hashDrill(window.location.hash))
+      const seed = hashAnalyticsSeed(window.location.hash)
+      if (seed) setAnalyticsSeed(seed)
     }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
@@ -90,7 +110,22 @@ export default function App() {
   }, [])
   const changeView = (v: WorkspaceView) => {
     setView(v)
-    window.location.hash = v === 'dash' ? '#stats' : v === 'settings' ? '#settings' : v === 'flows' ? '#flows' : '#calls'
+    window.location.hash =
+      v === 'analytics' ? '#analytics' : v === 'dash' ? '#stats' : v === 'settings' ? '#settings' : v === 'flows' ? '#flows' : '#calls'
+  }
+  const jumpSelectionToAnalytics = () => {
+    if (selectedCallIds.length === 0) return
+    const minId = Math.min(...selectedCallIds)
+    const maxId = Math.max(...selectedCallIds)
+    const pickedRows = calls.filter((r) => selectedCallIds.includes(r.id))
+    const uniqProcs = [...new Set(pickedRows.map((r) => r.process_name).filter((p): p is string => Boolean(p)))]
+    const processes = uniqProcs.length === 1 ? uniqProcs : undefined
+    const seed: AnalyticsJumpSeed = { fromId: minId, toId: maxId, processes, nonce: Date.now() }
+    setAnalyticsSeed(seed)
+    setView('analytics')
+    const qs = new URLSearchParams({ from_id: String(minId), to_id: String(maxId) })
+    if (processes && processes[0]) qs.set('process', processes[0])
+    window.location.hash = `#analytics?${qs}`
   }
   /** 统计页「查看调用」下钻：共享同一套顶部筛选器，直接切到「按模型 + 选中该模型」并跳到 #calls */
   const drillDown = (model: string) => {
@@ -423,11 +458,11 @@ export default function App() {
       <Sidebar view={view} onChange={changeView} />
       <div className="workspace">
         <header className="workspace-topbar">
-          <div className="breadcrumb"><span>{t('nav.workspace')}</span><span className="breadcrumb-divider">/</span><strong>{view === 'calls' ? t('nav.calls') : view === 'dash' ? t('nav.stats') : view === 'flows' ? t('nav.flows') : t('nav.settings')}</strong></div>
+          <div className="breadcrumb"><span>{t('nav.workspace')}</span><span className="breadcrumb-divider">/</span><strong>{view === 'calls' ? t('nav.calls') : view === 'analytics' ? t('nav.analytics') : view === 'dash' ? t('nav.stats') : view === 'flows' ? t('nav.flows') : t('nav.settings')}</strong></div>
           <div className="topbar-status">
             <span className="local-only"><SafetyCertificateOutlined />{t('nav.localOnly')}</span>
             <ConnectionStatus live={live} />
-            {(view === 'calls' || view === 'dash') && (
+            {(view === 'calls' || view === 'analytics' || view === 'dash') && (
               <Button
                 className="refresh-button"
                 type="text"
@@ -444,7 +479,18 @@ export default function App() {
         </header>
         <main className="workspace-content">
           {error && <Alert className="service-alert" type="warning" showIcon title={error} />}
-          {view === 'settings' ? <SettingsView /> : view === 'flows' ? <FlowsView /> : <div className="page-stack">
+          {view === 'settings' ? <SettingsView /> : view === 'flows' ? <FlowsView /> : view === 'analytics' ? (
+            <AnalyticsView
+              gran={gran}
+              onGranChange={switchGran}
+              anchor={anchor}
+              onGotoDay={gotoDay}
+              range={range}
+              refreshKey={refreshKey}
+              jumpSeed={analyticsSeed}
+              onOpenCall={(id) => void openDetail(id)}
+            />
+          ) : <div className="page-stack">
             <RangeFilterBar
               gran={gran}
               onGranChange={switchGran}
@@ -513,7 +559,28 @@ export default function App() {
               <Alert className="drill-banner" type="info" showIcon
                 title={t('calls.fallbackBanner', { shown: visibleCalls.length, total: totals.calls })} />
             )}
-            <CallTable calls={pageSlice(visibleCalls, page)} loading={loading} onOpen={(id) => void openDetail(id)}
+            {selectedCallIds.length > 0 && (
+              <div className="calls-selection-bar">
+                <span className="mono">
+                  {t('calls.selectedBanner', {
+                    count: selectedCallIds.length,
+                    min: Math.min(...selectedCallIds),
+                    max: Math.max(...selectedCallIds),
+                  })}
+                </span>
+                <div className="calls-selection-actions">
+                  <Button size="small" type="primary" icon={<NodeIndexOutlined />} onClick={jumpSelectionToAnalytics}>
+                    {t('calls.jumpToAnalytics')} ➔
+                  </Button>
+                  <Button size="small" onClick={() => setSelectedCallIds([])}>
+                    {t('calls.clearSelection')}
+                  </Button>
+                </div>
+              </div>
+            )}
+            <CallTable calls={pageSlice(visibleCalls, page)} allLoadedCalls={visibleCalls}
+                selectedIds={selectedCallIds} onSelectIds={setSelectedCallIds}
+                loading={loading} onOpen={(id) => void openDetail(id)}
                 page={page} total={filterFallback ? visibleCalls.length : (drill || debouncedQ || activeModels.length > 0 || activeProviders.length > 0) ? drillTotal : totals.calls} onPageChange={changePageSync} />
             {!loading && visibleCalls.length === 0 && !error && listMode === 'llm' && !filterFallback && (
               <p className="capture-hint">{filtered ? t('calls.emptyFiltered') : t('calls.emptyIdle')}</p>

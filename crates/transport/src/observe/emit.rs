@@ -86,6 +86,7 @@ pub(crate) fn llm_call_event(
         duration_ms,
         conversation_key: _,
         call_id,
+        metrics,
     } = &rec.ev
     else {
         // 调用方只会在 LlmCall 记录上调用；其它记录没有对应的存储事件
@@ -125,6 +126,7 @@ pub(crate) fn llm_call_event(
         parent_response_ref,
         response_ref,
         session_ref,
+        metrics: metrics.clone(),
     }
 }
 

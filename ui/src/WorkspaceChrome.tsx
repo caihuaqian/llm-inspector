@@ -1,12 +1,13 @@
 import { Segmented } from 'antd'
 import {
-  AppstoreOutlined, BarChartOutlined, DatabaseOutlined, DesktopOutlined, GlobalOutlined, SettingOutlined,
+  AppstoreOutlined, BarChartOutlined, DatabaseOutlined, DesktopOutlined, GlobalOutlined,
+  NodeIndexOutlined, SettingOutlined,
 } from '@ant-design/icons'
 import { useTranslation } from 'react-i18next'
 import { normalizeLocale, type AppLocale } from './i18n'
 import { fmtTokens } from './display'
 
-export type WorkspaceView = 'calls' | 'dash' | 'settings' | 'flows'
+export type WorkspaceView = 'calls' | 'analytics' | 'dash' | 'settings' | 'flows'
 
 export function Sidebar({ view, onChange }: {
   view: WorkspaceView; onChange: (view: WorkspaceView) => void
@@ -25,6 +26,11 @@ export function Sidebar({ view, onChange }: {
           aria-label={t('nav.calls')}
           aria-current={view === 'calls' ? 'page' : undefined} onClick={() => onChange('calls')}>
           <AppstoreOutlined /><span>{t('nav.calls')}</span>
+        </button>
+        <button className={view === 'analytics' ? 'nav-item active' : 'nav-item'}
+          aria-label={t('nav.analytics')}
+          aria-current={view === 'analytics' ? 'page' : undefined} onClick={() => onChange('analytics')}>
+          <NodeIndexOutlined /><span>{t('nav.analytics')}</span>
         </button>
         <button className={view === 'dash' ? 'nav-item active' : 'nav-item'}
           aria-label={t('nav.stats')}

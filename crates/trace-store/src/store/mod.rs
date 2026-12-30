@@ -6,12 +6,17 @@
 //! 37 号重构拆分：samples（full 样本落盘 + 工具）/ migrate（A11 键迁移）/
 //! query（只读查询接口），对外路径 `trace_store::store::*` 不变。
 
+pub mod analytics;
 pub mod chain;
 mod migrate;
 mod mount;
 mod query;
 mod samples;
 
+pub use analytics::{
+    AnalyticsFacets, CacheDiff, DeltaCounts, HeavyBlob, ProcessFacet, SliceAnatomy,
+    SliceAnatomyReq, TopologyNode, TypeByteStat,
+};
 pub(crate) use migrate::migrate_unknown_sample_keys;
 pub use query::{CallDetail, CallFilter, CallRow, ModelSummary, ProviderSummary, Query, StatsRow};
 
@@ -25,7 +30,7 @@ use rusqlite::Connection;
 use crate::schema::init_db;
 
 mod events;
-pub use events::StoreEvent;
+pub use events::{CallMetrics, StoreEvent};
 /// Unknown 流量存储策略（33 号：一个机制两档预设 + 关闭位）
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownPolicy {
@@ -320,7 +325,8 @@ impl Writer {
                 for key in &runtime_keys {
                     self.conn.execute(
                         "UPDATE calls SET stop_reason='interrupted', completeness='Complete',
-                            duration_ms=?1 - ts_ms
+                            duration_ms=?1 - ts_ms,
+                            abort_source=COALESCE(abort_source, 'timeout')
                          WHERE runtime_key=?2 AND completeness='Pending'",
                         rusqlite::params![ts_end as i64, key],
                     )?;
@@ -379,6 +385,7 @@ impl Writer {
                 parser_errors,
                 input_tokens,
                 output_tokens,
+                metrics,
             } => {
                 let blob_ref = (!response.is_empty()).then(|| self.write_blob(response.as_bytes()));
                 let updated = self.conn.execute(
@@ -386,6 +393,13 @@ impl Writer {
                         duration_ms=?2 - ts_ms, stop_reason=?3, parser_errors=?4,
                         input_tokens=?5, output_tokens=?6, response_ref=COALESCE(?7, response_ref),
                         session_ref=COALESCE(NULLIF(session_ref, ''), NULLIF(?8, '')),
+                        ttft_ms=COALESCE(?10, ttft_ms),
+                        first_output_ms=COALESCE(?11, first_output_ms),
+                        abort_source=COALESCE(?12, abort_source),
+                        conn_reused=COALESCE(?13, conn_reused),
+                        connect_ms=COALESCE(?14, connect_ms),
+                        wire_req_bytes=COALESCE(?15, wire_req_bytes),
+                        wire_resp_bytes=COALESCE(?16, wire_resp_bytes),
                         completeness='Complete'
                      WHERE runtime_key=?9 AND completeness='Pending'",
                     rusqlite::params![
@@ -397,7 +411,14 @@ impl Writer {
                         output_tokens as i64,
                         response_ref,
                         session_ref,
-                        call_id
+                        call_id,
+                        metrics.ttft_ms.map(|v| v as i64),
+                        metrics.first_output_ms.map(|v| v as i64),
+                        metrics.abort_source,
+                        metrics.conn_reused.map(i64::from),
+                        metrics.connect_ms.map(|v| v as i64),
+                        metrics.wire_req_bytes.map(|v| v as i64),
+                        metrics.wire_resp_bytes.map(|v| v as i64),
                     ],
                 )?;
                 if updated == 0 {
@@ -428,6 +449,7 @@ impl Writer {
                 parent_response_ref,
                 response_ref,
                 session_ref,
+                metrics,
             } => {
                 // 54 号两段写·第二段：优先 UPDATE 本调用的 Pending 行
                 //（request blob 已在第一段持久——不重写；两段路径 request_json=None）
@@ -439,7 +461,9 @@ impl Writer {
                         provider=?6, model=?7, input_tokens=?8, output_tokens=?9, cache_read=?10,
                         cache_write=?11, cache_read_in_input=?12, stop_reason=?13, parser_errors=?14,
                         duration_ms=?15, response_blob_ref=?16, completeness='Complete',
-                        response_ref=COALESCE(?18, response_ref), session_ref=COALESCE(?19, session_ref)
+                        response_ref=COALESCE(?18, response_ref), session_ref=COALESCE(?19, session_ref),
+                        ttft_ms=?20, first_output_ms=?21, abort_source=?22,
+                        conn_reused=?23, connect_ms=?24, wire_req_bytes=?25, wire_resp_bytes=?26
                      WHERE runtime_key=?17 AND completeness='Pending'",
                     rusqlite::params![
                         flow,
@@ -461,6 +485,13 @@ impl Writer {
                         call_id,
                         response_ref,
                         session_ref,
+                        metrics.ttft_ms.map(|v| v as i64),
+                        metrics.first_output_ms.map(|v| v as i64),
+                        metrics.abort_source.clone(),
+                        metrics.conn_reused.map(i64::from),
+                        metrics.connect_ms.map(|v| v as i64),
+                        metrics.wire_req_bytes.map(|v| v as i64),
+                        metrics.wire_resp_bytes.map(|v| v as i64),
                     ],
                 )?;
                 if updated > 0 {
@@ -476,8 +507,10 @@ impl Writer {
                     "INSERT OR IGNORE INTO calls (ts_ms, runtime_key, chain_id, prev_id, flow_id, pid, process_name, destination,
                         provider, model, input_tokens, output_tokens, cache_read, cache_write,
                         cache_read_in_input, stop_reason, parser_errors, duration_ms, source,
-                        response_blob_ref, response_ref, session_ref, completeness)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 'Complete')",
+                        response_blob_ref, response_ref, session_ref, completeness,
+                        ttft_ms, first_output_ms, abort_source, conn_reused, connect_ms, wire_req_bytes, wire_resp_bytes)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 'Complete',
+                             ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
                     rusqlite::params![
                         ts_ms as i64,
                         call_id,
@@ -501,6 +534,13 @@ impl Writer {
                         resp_blob_ref.unwrap_or_default(),
                         response_ref,
                         session_ref,
+                        metrics.ttft_ms.map(|v| v as i64),
+                        metrics.first_output_ms.map(|v| v as i64),
+                        metrics.abort_source,
+                        metrics.conn_reused.map(i64::from),
+                        metrics.connect_ms.map(|v| v as i64),
+                        metrics.wire_req_bytes.map(|v| v as i64),
+                        metrics.wire_resp_bytes.map(|v| v as i64),
                     ],
                 )?;
                 Ok(())

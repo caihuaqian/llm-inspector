@@ -156,6 +156,86 @@ async fn handle(
         return Ok(admin::manage_response(method, path, req, base.as_path()).await);
     }
 
+    // 147 号：PUT /api/analytics/annotations 持久化会话置顶与自定义标签到 ~/.llm-inspector/session-annotations.json
+    if method == hyper::Method::PUT && path == "/api/analytics/annotations" {
+        let bytes = match req.into_body().collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(e) => {
+                return Ok(text_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("读请求体失败: {e}\n"),
+                ));
+            }
+        };
+        if bytes.len() > 2 * 1024 * 1024 {
+            return Ok(text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "annotations 超过 2MB 上限\n".into(),
+            ));
+        }
+        let val: serde_json::Value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                return Ok(text_response(
+                    StatusCode::BAD_REQUEST,
+                    "JSON 必须为对象\n".into(),
+                ));
+            }
+        };
+        let target = base.join("session-annotations.json");
+        let tmp = base.join("session-annotations.json.tmp");
+        let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into());
+        if let Err(e) = std::fs::write(&tmp, pretty.as_bytes()).and_then(|_| std::fs::rename(&tmp, &target)) {
+            return Ok(text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("保存失败: {e}\n"),
+            ));
+        }
+        return Ok(text_response(StatusCode::OK, json!({"ok": true}).to_string()));
+    }
+
+    // 145 号 L2：POST /api/analytics/slice-anatomy 需要读 JSON 请求体
+    if method == hyper::Method::POST && path == "/api/analytics/slice-anatomy" {
+        let q = match Query::open(&db) {
+            Ok(q) => q,
+            Err(e) => {
+                return Ok(text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("打开库失败: {e}\n"),
+                ));
+            }
+        };
+        let bytes = match req.into_body().collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(e) => {
+                return Ok(text_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("读请求体失败: {e}\n"),
+                ));
+            }
+        };
+        let parsed: llm_inspector_trace_store::SliceAnatomyReq =
+            match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(text_response(
+                        StatusCode::BAD_REQUEST,
+                        format!("JSON 非法: {e}\n"),
+                    ));
+                }
+            };
+        return match q.slice_anatomy(&parsed) {
+            Ok(res) => Ok(text_response(
+                StatusCode::OK,
+                serde_json::to_string(&res).unwrap_or_default(),
+            )),
+            Err(e) => Ok(text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("{e}\n"),
+            )),
+        };
+    }
+
     let q = match Query::open(&db) {
         Ok(q) => q,
         Err(e) => {
@@ -383,6 +463,84 @@ async fn handle(
                     .to_string(),
             )
         }
+        ("GET", "/api/analytics/nodes") => {
+            let (limit, before) = parse_analytics_pagination(&query);
+            let filter = parse_call_filter(&query);
+            match q.analytics_nodes(limit, before, &filter) {
+                Ok(rows) => (
+                    StatusCode::OK,
+                    serde_json::to_string(&rows).unwrap_or_default(),
+                ),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": e.to_string() }).to_string(),
+                ),
+            }
+        }
+        ("GET", "/api/analytics/annotations") => {
+            let target = base.join("session-annotations.json");
+            match std::fs::read_to_string(&target) {
+                Ok(body) => (StatusCode::OK, body),
+                Err(_) => (
+                    StatusCode::OK,
+                    json!({
+                        "title_mode": "last",
+                        "hide_single_turn": true,
+                        "sessions": {}
+                    })
+                    .to_string(),
+                ),
+            }
+        }
+        ("GET", "/api/analytics/facets") => {
+            let get = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k));
+            let from = get("from_ms=").and_then(|v| v.parse::<i64>().ok());
+            let to = get("to_ms=").and_then(|v| v.parse::<i64>().ok());
+            match q.analytics_facets(from, to) {
+                Ok(facets) => (
+                    StatusCode::OK,
+                    serde_json::to_string(&facets).unwrap_or_default(),
+                ),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": e.to_string() }).to_string(),
+                ),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/analytics/cache-diff/") => {
+            let id: i64 = match p.trim_start_matches("/api/analytics/cache-diff/").parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    return Ok(text_response(
+                        StatusCode::BAD_REQUEST,
+                        "id 非法\n".to_string(),
+                    ));
+                }
+            };
+            match q.cache_diff(id) {
+                Ok(Some(diff)) => (
+                    StatusCode::OK,
+                    serde_json::to_string(&diff).unwrap_or_default(),
+                ),
+                Ok(None) => (StatusCode::NOT_FOUND, "无此调用\n".to_string()),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": e.to_string() }).to_string(),
+                ),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/content-blob/") => {
+            let cid = p.trim_start_matches("/api/content-blob/");
+            match q.read_content_blob(cid) {
+                Some(b) => (StatusCode::OK, b),
+                None => {
+                    return Ok(text_response(
+                        StatusCode::NOT_FOUND,
+                        "无此内容块\n".to_string(),
+                    ));
+                }
+            }
+        }
         ("GET", "/api/summary") => {
             // 44 号追加：可选 from_ms/to_ms（缺省 = 全部累计）
             let get = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k));
@@ -395,7 +553,18 @@ async fn handle(
             StatusCode::OK,
             json!({
                 "name": "llm-inspector",
-                "endpoints": ["/api/calls", "/api/calls/<id>", "/api/blob/<sha256>", "/api/summary", "/api/events"],
+                "endpoints": [
+                    "/api/calls",
+                    "/api/calls/<id>",
+                    "/api/blob/<sha256>",
+                    "/api/content-blob/<cid>",
+                    "/api/summary",
+                    "/api/events",
+                    "/api/analytics/nodes",
+                    "/api/analytics/facets",
+                    "/api/analytics/slice-anatomy",
+                    "/api/analytics/cache-diff/<id>"
+                ],
                 "ui": ui::embedded()
             })
             .to_string(),
@@ -427,6 +596,10 @@ fn parse_call_filter(q: &str) -> llm_inspector_trace_store::CallFilter {
     llm_inspector_trace_store::CallFilter {
         from_ms: get("from_ms=").and_then(|v| v.parse().ok()),
         to_ms: get("to_ms=").and_then(|v| v.parse().ok()),
+        from_id: get("from_id=").and_then(|v| v.parse().ok()),
+        to_id: get("to_id=").and_then(|v| v.parse().ok()),
+        pid: get("pid=").and_then(|v| v.parse().ok()),
+        processes: get_list("processes="),
         model: get("model=").filter(|v| !v.is_empty()),
         q: get("q=").filter(|v| !v.is_empty()),
         models: get_list("models="),
@@ -465,6 +638,20 @@ fn parse_pagination(q: &str) -> (i64, Option<i64>) {
         let (k, v) = kv.split_once('=').unwrap_or(("", ""));
         match k {
             "limit" => limit = v.parse().unwrap_or(30).clamp(1, 200),
+            "before" => before = v.parse().ok(),
+            _ => {}
+        }
+    }
+    (limit, before)
+}
+
+fn parse_analytics_pagination(q: &str) -> (i64, Option<i64>) {
+    let mut limit = 1000i64;
+    let mut before = None;
+    for kv in q.split('&') {
+        let (k, v) = kv.split_once('=').unwrap_or(("", ""));
+        match k {
+            "limit" => limit = v.parse().unwrap_or(1000).clamp(1, 5000),
             "before" => before = v.parse().ok(),
             _ => {}
         }

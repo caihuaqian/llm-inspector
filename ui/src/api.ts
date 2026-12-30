@@ -1,9 +1,9 @@
 import i18n from './i18n'
 import { UNRECORDED_MODEL_KEY } from './display'
 import type {
-  CallRow, CallDetail, CaTrustResp, DialectSourceResp, DialectsResp, MitmBypassConfig,
-  MitmBypassResp, ModelSummaryResp, ProviderSummary, RangeStats, RoutesConfig, RoutesResp,
-  RuntimeConfig, RuntimeConfigResp,
+  AnalyticsFacets, CacheDiff, CallRow, CallDetail, CaTrustResp, DialectSourceResp, DialectsResp,
+  MitmBypassConfig, MitmBypassResp, ModelSummaryResp, ProviderSummary, RangeStats, RoutesConfig,
+  RoutesResp, RuntimeConfig, RuntimeConfigResp, SessionAnnotationsStore, SliceAnatomy, TopologyNode,
 } from './types'
 
 /** 读面后端（inspector serve）。运行时自适应：
@@ -20,6 +20,10 @@ export interface CallQuery {
   model?: string
   from_ms?: number
   to_ms?: number
+  from_id?: number
+  to_id?: number
+  pid?: number
+  processes?: string[]
   q?: string
   models?: string[]
   providers?: string[]
@@ -30,6 +34,10 @@ function appendCallQuery(params: URLSearchParams, q: CallQuery) {
   if (q.model) params.set('model', q.model)
   if (q.from_ms !== undefined) params.set('from_ms', String(q.from_ms))
   if (q.to_ms !== undefined) params.set('to_ms', String(q.to_ms))
+  if (q.from_id !== undefined) params.set('from_id', String(q.from_id))
+  if (q.to_id !== undefined) params.set('to_id', String(q.to_id))
+  if (q.pid !== undefined) params.set('pid', String(q.pid))
+  if (q.processes && q.processes.length > 0) params.set('processes', q.processes.join(','))
   if (q.q) params.set('q', q.q)
   if (q.models && q.models.length > 0) {
     // 单选模型优先走旧版 serve 也支持的 model= 参数，避免未重启 serve 时过滤失效
@@ -358,4 +366,139 @@ export async function setNodeCaEnv(enabled: boolean): Promise<{ ok: boolean; dat
   } catch (e) {
     return { ok: false, error: i18n.t('errors.requestFailed', { error: e instanceof Error ? e.message : String(e) }) }
   }
+}
+
+/** 145 号 L2：批量会话拓扑节点拉取（自动分页拉齐至 maxNodes 上限；若遇尚未重启的旧 serve 则自动回退到 /api/calls 启发式模式） */
+export async function fetchAnalyticsNodes(
+  maxNodes = 2500,
+  q: CallQuery = {},
+  signal?: AbortSignal,
+): Promise<{ nodes: TopologyNode[]; fallback: boolean }> {
+  const batchSize = Math.min(2000, maxNodes)
+  const params = new URLSearchParams({ limit: String(batchSize) })
+  appendCallQuery(params, q)
+  const first = await fetch(`${API}/api/analytics/nodes?${params}`, { signal })
+  if (first.status === 404) {
+    // 兼容未重启旧 serve：按 144 号纯前端回退拉 /api/calls
+    const rows: CallRow[] = []
+    let before = q.before
+    while (rows.length < maxNodes) {
+      const p = new URLSearchParams({ limit: '200' })
+      appendCallQuery(p, { ...q, before })
+      const r = await fetch(`${API}/api/calls?${p}`, { signal })
+      if (!r.ok) throw new Error(`calls: ${r.status}`)
+      const page: CallRow[] = await r.json()
+      if (page.length === 0) break
+      for (const row of page) {
+        if (q.from_id !== undefined && row.id < q.from_id) continue
+        if (q.to_id !== undefined && row.id > q.to_id) continue
+        if (q.processes && q.processes.length > 0 && !q.processes.includes(row.process_name ?? '')) continue
+        rows.push(row)
+      }
+      const lastId = page[page.length - 1].id
+      if (page.length < 200 || (q.from_id !== undefined && lastId <= q.from_id)) break
+      before = lastId
+    }
+    return {
+      fallback: true,
+      nodes: rows.slice(0, maxNodes).map((r) => ({
+        ...r,
+        cache_read_in_input: r.provider !== 'AnthropicMessages',
+        prev_row_id: null,
+        prev_via: null,
+        has_prev_id: false,
+        session_ref: null,
+        response_ref: null,
+        first_sy_id: null,
+        has_user_turn: false,
+        delta_counts: { sy: 0, tl: 0, ur: 0, tc: 0, tr: 0, th: 0, rw: 0 },
+      })),
+    }
+  }
+  if (!first.ok) throw new Error(`analytics/nodes: ${first.status}`)
+  const acc: TopologyNode[] = await first.json()
+  while (acc.length < maxNodes && acc.length >= batchSize && acc.length % batchSize === 0) {
+    const lastId = acc[acc.length - 1]?.id
+    if (!lastId || (q.from_id !== undefined && lastId <= q.from_id)) break
+    const nextLen = Math.min(batchSize, maxNodes - acc.length)
+    const p2 = new URLSearchParams({ limit: String(nextLen) })
+    appendCallQuery(p2, { ...q, before: lastId })
+    const r2 = await fetch(`${API}/api/analytics/nodes?${p2}`, { signal })
+    if (!r2.ok) break
+    const more: TopologyNode[] = await r2.json()
+    if (more.length === 0) break
+    acc.push(...more)
+    if (more.length < nextLen) break
+  }
+  return { nodes: acc, fallback: false }
+}
+
+export async function fetchAnalyticsFacets(fromMs?: number, toMs?: number, signal?: AbortSignal): Promise<AnalyticsFacets | null> {
+  const p = new URLSearchParams()
+  if (fromMs !== undefined) p.set('from_ms', String(fromMs))
+  if (toMs !== undefined) p.set('to_ms', String(toMs))
+  const qs = p.toString() ? `?${p}` : ''
+  const r = await fetch(`${API}/api/analytics/facets${qs}`, { signal })
+  if (!r.ok) return null
+  return r.json()
+}
+
+export async function fetchSliceAnatomy(callIds: number[], signal?: AbortSignal): Promise<SliceAnatomy | null> {
+  if (callIds.length === 0) return null
+  const r = await fetch(`${API}/api/analytics/slice-anatomy`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ call_ids: callIds }),
+    signal,
+  })
+  if (!r.ok) return null
+  return r.json()
+}
+
+export async function fetchCacheDiff(callId: number, signal?: AbortSignal): Promise<CacheDiff | null> {
+  const r = await fetch(`${API}/api/analytics/cache-diff/${callId}`, { signal })
+  if (!r.ok) return null
+  return r.json()
+}
+
+export async function fetchContentBlob(contentId: string): Promise<string> {
+  const r = await fetch(`${API}/api/content-blob/${encodeURIComponent(contentId)}`)
+  if (!r.ok) throw new Error(`content-blob: ${r.status}`)
+  return r.text()
+}
+
+const ANNOTATIONS_LS_KEY = 'lis_session_annotations_v1'
+
+export async function fetchSessionAnnotations(): Promise<SessionAnnotationsStore> {
+  try {
+    const r = await fetch(`${API}/api/analytics/annotations`)
+    if (r.ok) {
+      const data = (await r.json()) as SessionAnnotationsStore
+      const norm: SessionAnnotationsStore = {
+        title_mode: data.title_mode === 'first' ? 'first' : 'last',
+        hide_single_turn: data.hide_single_turn ?? true,
+        sessions: data.sessions ?? {},
+      }
+      try {
+        localStorage.setItem(ANNOTATIONS_LS_KEY, JSON.stringify(norm))
+      } catch { /* ignore */ }
+      return norm
+    }
+  } catch { /* fallback to localStorage */ }
+  try {
+    const raw = localStorage.getItem(ANNOTATIONS_LS_KEY)
+    if (raw) return JSON.parse(raw) as SessionAnnotationsStore
+  } catch { /* ignore */ }
+  return { title_mode: 'last', hide_single_turn: true, sessions: {} }
+}
+
+export async function putSessionAnnotations(store: SessionAnnotationsStore): Promise<void> {
+  try {
+    localStorage.setItem(ANNOTATIONS_LS_KEY, JSON.stringify(store))
+  } catch { /* ignore */ }
+  await fetch(`${API}/api/analytics/annotations`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(store),
+  }).catch(() => { /* localStorage already updated */ })
 }

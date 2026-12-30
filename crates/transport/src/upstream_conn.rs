@@ -105,6 +105,11 @@ impl UpstreamHandle {
         let _ = self.closed_tx.send(true);
     }
 
+    /// 订阅上游连接关闭状态（供转发侧 `Tee` 在中途 drop 时判定断流归属）。
+    pub fn closed_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.closed_rx.clone()
+    }
+
     /// 发一个请求（keep-alive 复用同一条连接；h2 支持连接内并发流）。
     ///
     /// 1:1 协议形态（81 号 + 104 号）：

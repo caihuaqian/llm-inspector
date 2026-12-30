@@ -96,6 +96,11 @@ pub enum ObsEvent {
     FlowStart {
         flow: FlowMeta,
     },
+    /// L3：上游 TCP + 代理 + TLS + ALPN 握手完成耗时（毫秒，仅连接建立时发一次）。
+    UpstreamConnected {
+        flow: FlowId,
+        connect_ms: u64,
+    },
     Chunk {
         flow: FlowId,
         dir: Direction,
@@ -149,6 +154,12 @@ pub enum HttpObsEvent {
     RequestComplete {
         flow: FlowId,
         req: u64,
+    },
+    /// L3：请求-响应流在终态前被中断结账（区分客户端取消 H2 RST_STREAM/断连 vs 上游断流故障）。
+    RequestAbort {
+        flow: FlowId,
+        req: u64,
+        abort_source: String,
     },
     WsFrame {
         flow: FlowId,

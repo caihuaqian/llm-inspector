@@ -72,6 +72,17 @@ pub type FlowMetas = HashMap<u64, (Option<u32>, Option<String>, String)>;
 /// 一个会话：(方言下标, 会话键)。同名的会话键出现在两条路由上时互不干扰。
 type Conv = (usize, String);
 
+#[derive(Clone, Default)]
+struct ActiveV4Call {
+    runtime_key: String,
+    ts_start: u64,
+    first_chunk_ms: Option<u64>,
+    conn_reused: Option<bool>,
+    connect_ms: Option<u64>,
+    wire_req_bytes: Option<u64>,
+    wire_resp_bytes: u64,
+}
+
 /// 转发器：观察者循环在各个事件点调用。
 pub struct V4Dispatcher {
     dialects: Vec<V4Dialect>,
@@ -83,8 +94,12 @@ pub struct V4Dispatcher {
     conv_last: HashMap<Conv, u64>,
     /// 会话键 → error 计数（随下一条 CallEnd 落库）
     conv_errors: HashMap<String, u32>,
-    /// 在途调用：(路由 id, 会话键, callId) → runtime_key（call_start 登记，call_end 取回）
-    active_calls: HashMap<(String, String, String), String>,
+    /// 在途调用：(路由 id, 会话键, callId) → 活跃调用元数据（call_start 登记，call_end 取回）
+    active_calls: HashMap<(String, String, String), ActiveV4Call>,
+    /// 会话最近一次 HTTP 请求的 L3 连接与请求体指标：(conn_reused, connect_ms, wire_req_bytes)
+    conv_req_meta: HashMap<Conv, (bool, Option<u64>, u64)>,
+    /// 会话最近一轮尚未被 call_start 认领的首块响应到达时刻与累积字节
+    conv_resp_progress: HashMap<Conv, (Option<u64>, u64)>,
     emit_seq: u64,
     /// 已派发 SessionEnd、等方言收尾 emit 落库的会话：(会话, 可结案时刻)
     closing: Vec<(Conv, u64)>,
@@ -106,6 +121,8 @@ impl V4Dispatcher {
             conv_last: Default::default(),
             conv_errors: Default::default(),
             active_calls: Default::default(),
+            conv_req_meta: Default::default(),
+            conv_resp_progress: Default::default(),
             emit_seq: 0,
             closing: Vec::new(),
             last_tick_sent: 0,
@@ -176,6 +193,21 @@ impl V4Dispatcher {
         }
         self.conv_binding.insert(conv.clone(), (cur_id, cur_gen));
         cur.engine.clone()
+    }
+
+    /// 146 号 L3：记录方言请求的连接复用状态与原始请求体大小。
+    pub fn note_req_meta(
+        &mut self,
+        idx: usize,
+        conv: &str,
+        conn_reused: bool,
+        connect_ms: Option<u64>,
+        wire_req_bytes: u64,
+    ) {
+        let key = (idx, conv.to_string());
+        self.conv_req_meta
+            .insert(key.clone(), (conn_reused, connect_ms, wire_req_bytes));
+        self.conv_resp_progress.remove(&key);
     }
 
     /// ResponseStart：请求体已齐，派 onRequest。
@@ -280,6 +312,8 @@ impl V4Dispatcher {
             self.closing.push((conv.clone(), now + TICK_PERIOD_MS));
             self.conv_last.remove(&conv);
             self.conv_binding.remove(&conv);
+            self.conv_req_meta.remove(&conv);
+            self.conv_resp_progress.remove(&conv);
         }
         // 引擎是异步的：等一拍让方言对 SessionEnd 的收尾 emit 先落库，仍未结案的才标 interrupted
         for (conv, due) in std::mem::take(&mut self.closing) {
@@ -288,9 +322,9 @@ impl V4Dispatcher {
                 continue;
             }
             let mut keys = Vec::new();
-            self.active_calls.retain(|(_, c, _), k| {
+            self.active_calls.retain(|(_, c, _), active| {
                 if *c == conv.1 {
-                    keys.push(k.clone());
+                    keys.push(active.runtime_key.clone());
                     false
                 } else {
                     true
@@ -370,8 +404,25 @@ impl V4Dispatcher {
 
     /// 事件直接派发（观察者持有会话键时用）。
     pub fn dispatch(&mut self, idx: usize, conv: &str, ev: JsEvent) {
+        let now = now_ms();
         let key = (idx, conv.to_string());
-        self.touch(&key, now_ms());
+        self.touch(&key, now);
+        if let JsEvent::ResponseChunk { ts, ref chunk, .. } = ev {
+            if !chunk.is_empty() {
+                let len = chunk.len() as u64;
+                let entry = self.conv_resp_progress.entry(key.clone()).or_insert((None, 0));
+                entry.0.get_or_insert(ts);
+                entry.1 += len;
+                if let Some(route_id) = self.dialects.get(idx).map(|d| d.route.clone()) {
+                    for ((r, c, _), active) in self.active_calls.iter_mut() {
+                        if *r == route_id && c == conv {
+                            active.first_chunk_ms.get_or_insert(ts);
+                            active.wire_resp_bytes += len;
+                        }
+                    }
+                }
+            }
+        }
         let engine = self.bind_engine(idx, &key, false);
         engine.dispatch(conv, ev);
     }
@@ -467,6 +518,13 @@ impl V4Dispatcher {
                     call.conv,
                     self.emit_seq
                 );
+                let ts_start = n("tsStart");
+                let conv_idx = self.index_of_route(&d.route);
+                let req_meta = conv_idx
+                    .and_then(|idx| self.conv_req_meta.get(&(idx, call.conv.clone())).copied());
+                let resp_prog = conv_idx
+                    .and_then(|idx| self.conv_resp_progress.get(&(idx, call.conv.clone())).copied())
+                    .unwrap_or((None, 0));
                 store.send(StoreEvent::CallStart {
                     flow,
                     // 链值由存储侧按"同会话最近一轮"算（is_stateful_turn）
@@ -479,7 +537,7 @@ impl V4Dispatcher {
                     source: d.source.clone(),
                     provider: d.provider.clone(),
                     model,
-                    ts_start: n("tsStart"),
+                    ts_start,
                     pid,
                     process_name,
                     destination,
@@ -487,13 +545,25 @@ impl V4Dispatcher {
                     session_ref: s("sessionRef").map(str::to_string),
                     is_stateful_turn: true,
                 });
-                self.active_calls.insert(key, runtime_key);
+                self.active_calls.insert(
+                    key,
+                    ActiveV4Call {
+                        runtime_key,
+                        ts_start,
+                        first_chunk_ms: resp_prog.0,
+                        conn_reused: req_meta.map(|m| m.0),
+                        connect_ms: req_meta.and_then(|m| m.1),
+                        wire_req_bytes: req_meta.map(|m| m.2),
+                        wire_resp_bytes: resp_prog.1,
+                    },
+                );
             }
             "call_end" => {
-                let Some(runtime_key) = self.active_calls.remove(&key) else {
+                let Some(active) = self.active_calls.remove(&key) else {
                     tracing::warn!(dialect = %d.id, call_id = %key.2, "call_end 没有对应的 call_start，丢弃");
                     return;
                 };
+                let runtime_key = active.runtime_key;
                 let response_ref = s("responseRef").map(str::to_string);
                 let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default();
                 let usage = |k: &str| {
@@ -513,25 +583,65 @@ impl V4Dispatcher {
                             .collect()
                     })
                     .unwrap_or_default();
+                let thinking_str = text("thinking");
+                let text_str = text("text");
                 let mut response = serde_json::json!({
                     "format": "lis-response/1",
                     "response_ref": response_ref,
-                    "thinking": text("thinking"),
-                    "text": text("text"),
+                    "thinking": thinking_str,
+                    "text": text_str,
                 });
                 if !files.is_empty() {
                     response["files"] = serde_json::json!(files);
                 }
+                let stop_reason = s("stopReason").unwrap_or_default().to_string();
+                let ttft_ms = v
+                    .get("ttftMs")
+                    .and_then(|x| x.as_u64())
+                    .or_else(|| {
+                        active
+                            .first_chunk_ms
+                            .filter(|_| active.ts_start > 0)
+                            .map(|t| t.saturating_sub(active.ts_start))
+                    });
+                let first_output_ms = v
+                    .get("firstOutputMs")
+                    .and_then(|x| x.as_u64())
+                    .or_else(|| {
+                        if thinking_str.is_empty() && (!text_str.is_empty() || !files.is_empty()) {
+                            ttft_ms
+                        } else {
+                            None
+                        }
+                    });
+                let abort_source = s("abortSource").map(str::to_string).or_else(|| {
+                    match stop_reason.as_str() {
+                        "interrupted" | "cancelled" => Some("client_abort".into()),
+                        "error" | "failed" => Some("upstream_error".into()),
+                        _ => None,
+                    }
+                });
+                let metrics = llm_inspector_trace_store::CallMetrics {
+                    ttft_ms,
+                    first_output_ms,
+                    abort_source,
+                    conn_reused: active.conn_reused,
+                    connect_ms: active.connect_ms,
+                    wire_req_bytes: active.wire_req_bytes,
+                    wire_resp_bytes: (active.wire_resp_bytes > 0)
+                        .then_some(active.wire_resp_bytes),
+                };
                 store.send(StoreEvent::CallEnd {
                     call_id: runtime_key,
                     response: response.to_string(),
                     response_ref,
                     session_ref: s("sessionRef").filter(|x| !x.is_empty()).map(str::to_string),
                     ts_end: n("tsEnd"),
-                    stop_reason: s("stopReason").unwrap_or_default().to_string(),
+                    stop_reason,
                     parser_errors: self.conv_errors.remove(&call.conv).unwrap_or(0),
                     input_tokens: usage("inputTokens"),
                     output_tokens: usage("outputTokens"),
+                    metrics,
                 });
             }
             "error" => *self.conv_errors.entry(call.conv.clone()).or_insert(0) += 1,

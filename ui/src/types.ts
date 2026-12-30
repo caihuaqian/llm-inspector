@@ -1,6 +1,7 @@
 export interface CallRow {
   id: number
   flow_id: number
+  source?: string | null
   ts_ms: number
   pid: number | null
   process_name: string | null
@@ -14,6 +15,14 @@ export interface CallRow {
   parser_errors: number
   completeness: string
   duration_ms: number
+  /** 146 号 L3：流式首字、思考后正文首字、中断归因、连接复用与线上字节（存量记录为空） */
+  ttft_ms?: number | null
+  first_output_ms?: number | null
+  abort_source?: string | null
+  conn_reused?: boolean | null
+  connect_ms?: number | null
+  wire_req_bytes?: number | null
+  wire_resp_bytes?: number | null
 }
 
 export interface CallDetail extends CallRow {
@@ -244,4 +253,107 @@ export interface CaTrustResp {
   node_env_active: boolean
   custom_conflict: string | null
   shell_export: string
+}
+
+/** 145 号 L2：单轮新增块计数摘要（零磁盘 IO） */
+export interface DeltaCounts {
+  sy: number
+  tl: number
+  ur: number
+  tc: number
+  tr: number
+  th: number
+  rw: number
+}
+
+/** 145 号 L2 + 146 号 L3 + 150 号无进程因果锚点：批量会话拓扑节点 */
+export interface TopologyNode extends CallRow {
+  cache_read_in_input: boolean
+  prev_row_id: number | null
+  prev_via: 'chain_id' | 'chain_m1' | 'prefix' | 'session_ref' | 'first_ur_id' | string | null
+  has_prev_id: boolean
+  session_ref: string | null
+  response_ref: string | null
+  first_sy_id: string | null
+  has_user_turn: boolean
+  user_preview?: string | null
+  tool_preview?: string | null
+  delta_counts: DeltaCounts
+  causal_parent_id?: number | null
+  causal_kind?: 'compact' | 'spawn' | 'return' | string | null
+}
+
+export interface ProcessFacet {
+  process_name: string
+  calls: number
+  min_id: number
+  max_id: number
+  last_ts_ms: number
+}
+
+export interface AnalyticsFacets {
+  min_id: number
+  max_id: number
+  total_calls: number
+  processes: ProcessFacet[]
+}
+
+export interface TypeByteStat {
+  type_prefix: string
+  bytes: number
+  count: number
+}
+
+export interface HeavyBlob {
+  content_id: string
+  type_prefix: string
+  bytes: number
+  introduced_at_call_id: number
+  preview: string
+}
+
+export interface SliceAnatomy {
+  call_count: number
+  total_delta_bytes: number
+  total_delta_blocks: number
+  inherited_prefix_bytes: number
+  inherited_prefix_blocks: number
+  response_blobs_bytes: number
+  by_type: TypeByteStat[]
+  top_heavy_blobs: HeavyBlob[]
+}
+
+export interface CacheDiff {
+  call_id: number
+  parent_call_id: number | null
+  parent_via: string | null
+  reason: 'prefix_mutated' | 'ttl_expired' | 'model_switched' | 'cache_miss_unmutated' | 'no_parent' | string
+  first_diff_index: number | null
+  shared_prefix_blocks: number
+  parent_block_count: number
+  current_block_count: number
+  block_type: string | null
+  before_id: string | null
+  after_id: string | null
+  before_preview: string | null
+  after_preview: string | null
+  before_model: string | null
+  after_model: string
+  gap_ms: number | null
+}
+
+/** 147 号：会话置顶（Pin）与手动名称 / 标签持久化结构 */
+export interface SessionAnnotation {
+  pinned?: boolean
+  label?: string
+  tags?: string[]
+  anchor_ids?: number[]
+  session_ref?: string | null
+  updated_at?: number
+}
+
+export interface SessionAnnotationsStore {
+  title_mode?: 'last' | 'first'
+  hide_single_turn?: boolean
+  sessions: Record<string, SessionAnnotation>
 }
