@@ -2,6 +2,30 @@
 
 [返回首页](./README.zh-CN.md) · [English](./CHANGELOG.en.md) · [Gitee 发行说明](https://gitee.com/tlaic/llm-inspector/releases) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases)
 
+## 0.33.0
+
+### 新增
+
+- **会话拓扑与选段分析工作台（`#analytics`）**：
+  - 全宽三段式分析布局：顶部统一筛选框（`日 / 周 / 月 / 年` 日期联动与 `#ID` 区间直取、进程与模型多选、全文提问/标签检索、排序与特征快筛胶囊）、常驻紧凑会话列表，以及整页滚动时固定在视口顶部的「当前锚定」会话条；
+  - `#calls` 调用列表支持复选与 `Shift+Click` 区间连选，一键「带入选段分析 ➔」直达 `#analytics`；
+  - 上下文水位爬坡与缓存命中率双轴图（支持鼠标横向拖拽框选任意子区间、自动翻转防遮挡悬浮提示、`Epoch` 与用户提问 `Q1..Qn` 快捷胶囊）、五联核心指标卡、固定选段 A/B 对比、上下文压缩（Compacting）经济性核算与一键复制 Markdown 选段报告；
+  - 选段轮次与提问时间线明细表（支持一键筛选 `缓存从 0% / 骤降`、`用户提问轮`、`⑂ 分叉 / /btw`、`⚙️ 旁路`、`压缩边界`）及内联单轮/双轮并排问答与前驱块 Diff 检视器；
+  - 会话置顶（Pin）、自定义名称与多标签本地持久化（`~/.llm-inspector/session-annotations.json`），支持「近问 / 首问」自动命名切换与短杂项折叠。
+- **无进程耦合（PID-Blind）确定性会话与父子拓扑还原引擎**：
+  - 摒弃 `PID + 时间窗` 启发式猜测，完全基于协议与内容不变量：前缀哈希链（自动剥离框架固定引导块、冲突 `session_ref` 一票否决、首条人类提问 `first_ur_id` 抗动态 `sy_` 刷新续链）与显式 `session_ref`；
+  - 定长 24 字符唯一非路径输出锚点精确关联（`FNV-1a` 索引，严格区分响应产出表与历史引用表），自动还原跨断链 Compacting 连续世代（`Epoch 1..N`）、跨轮/跨进程 `↳ 子会话（Subagent）` 父子树（支持一键切换与 `∑` 整树总账汇总）及 `⚙️ 旁路` 小调用；
+  - 多世代主干回溯保留全部历史爬坡世代，仅将 `≤2` 轮死胡同短枝剥离为 `⑂ /btw` 或重试分叉。
+- **只读分析索引、Blob 6 类体积解剖与缓存骤降根因定位（`L2`）**：
+  - 新增幂等二级索引与 `/api/analytics/nodes`、`/api/analytics/facets`、`/api/analytics/slice-anatomy`（按 `sy_/tl_/ur_/tc_/tr_/th_/rw_` 统计新增与继承前缀字节构成及 Top 巨型块预览）、`/api/analytics/cache-diff/<id>`（定位缓存归零首变块、5 分钟 TTL 过期或模型切换）及 `/api/content-blob/<cid>`。
+- **流式首字 / 思考耗时 / 吐字速率与连接健康度观测（`L3`）**：
+  - SQLite `calls` 表幂等扩列（`ttft_ms`、`first_output_ms`、`abort_source`、`conn_reused`、`connect_ms`、`wire_req_bytes`、`wire_resp_bytes`），存量历史库启动自动无损升级；
+  - 转发侧 `O(1)` 记录分块时间偏移并在结案时还原首字延迟（TTFT）、思考耗时与正文吐字 TPS（覆盖四大内置协议及 v4 方言），支持区分 `client_abort` / `upstream_error` / `timeout` 并在详情抽屉展示 L3 指标条。
+
+### 修复
+
+- **Windows 捕获端编译修复**：修复 `crates/capture-windows` 在 `tokio::select!` 前的 `inc.dst` 借用冲突。
+
 ## 0.32.0
 
 ### 新增

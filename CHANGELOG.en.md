@@ -2,6 +2,30 @@
 
 [Back to README](./README.md) · [中文](./CHANGELOG.md) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases) · [Gitee Releases](https://gitee.com/tlaic/llm-inspector/releases)
 
+## 0.33.0
+
+### Added
+
+- **Session Topology & Slice Analytics Workbench (`#analytics`)**:
+  - Full-width 3-section layout: unified top filter bar (`Day / Week / Month / Year` date picker synced with `#calls`/`#stats` plus `#ID` range slice, multi-process/model filters, full-text prompt/tag search, sorting, and quick-filter pills), compact always-visible session list, and a viewport-sticky Active Session Anchor bar on scroll;
+  - Multi-row selection (`Shift+Click` range select) in `#calls` with one-click **"Analyze Slice ➔"** jump into `#analytics`;
+  - Dual-axis Context Water-Level & Cache Hit SVG chart (horizontal drag brush, auto-flipping non-obstructing hover tooltip, `Epoch` and `Q1..Qn` user-prompt phase pills), 5-card KPI row, pinned Slice A/B comparison table, Compacting Economics breakdown, and one-click Markdown report copy;
+  - Turn & Prompt Timeline table (with tabs for `0% Cache / Cliffs`, `User Prompts`, `⑂ Forks / /btw`, `⚙️ Sidecars`, and `Compacts`) plus inline single-turn and side-by-side two-turn Q&A digest & prefix-block diff inspector;
+  - Local session pinning, custom titles, and multi-tag persistence (`~/.llm-inspector/session-annotations.json`), with `Last Q / First Q` auto-naming toggle and short/noise session folding.
+- **PID-Blind Deterministic Session & Subagent Topology Engine**:
+  - Zero `PID + time-window` heuristics: builds chains purely from content-addressed prefix links (detaching framework boilerplate headers, vetoing conflicting `session_ref` mounts, and stitching dynamic-`sy_` hosts via exact `first_ur_id` SHA-256) and explicit `session_ref`;
+  - Exact 24-char unique non-path output anchor matching (`FNV-1a` indexed, separating response outputs from user-prompt quotes) reconstructs multi-epoch compactions (`Epoch 1..N`), cross-turn/cross-process `↳ Subagent` child session trees (with tree switcher and `∑` full-tree token rollup), and `⚙️ Sidecar` helper calls;
+  - Iterative multi-epoch trunk backtracking preserves all historical epochs while peeling `≤2`-turn dead-end leaves into `⑂ /btw` or retry branches.
+- **Read-Only Analytics Indexes, Delta Blob Byte Anatomy & Cache-Cliff Diff (`L2`)**:
+  - Added idempotent secondary indexes plus `/api/analytics/nodes`, `/api/analytics/facets`, `/api/analytics/slice-anatomy` (`sy_/tl_/ur_/tc_/tr_/th_/rw_` delta vs inherited byte breakdown and top heavy block previews), `/api/analytics/cache-diff/<id>` (pinpointing first mutated prefix block, >5m TTL expiry, or model switch), and `/api/content-blob/<cid>`.
+- **Streaming TTFT, Thinking Latency, Output TPS & Connection Health (`L3`)**:
+  - Idempotent SQLite `calls` schema expansion (`ttft_ms`, `first_output_ms`, `abort_source`, `conn_reused`, `connect_ms`, `wire_req_bytes`, `wire_resp_bytes`) with zero-downtime migration on existing databases;
+  - `O(1)` chunk timestamp markers on the forwarding path reconstruct TTFT, thinking duration, and output TPS at finalization across all 4 built-in protocols and v4 dialects, alongside abort attribution (`client_abort` / `upstream_error` / `timeout`) and L3 badges in the call detail drawer.
+
+### Fixed
+
+- **Windows capture borrow fix**: Copied `inc.dst` before `tokio::select!` in `crates/capture-windows` to resolve a borrow conflict on Windows builds.
+
 ## 0.32.0
 
 ### Added
