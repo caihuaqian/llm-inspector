@@ -342,6 +342,24 @@ export interface CacheDiff {
   gap_ms: number | null
 }
 
+/** 双轮全量上下文与响应对比：单个有序块摘要 */
+export interface SequenceBlock {
+  index: number
+  content_id: string
+  block_type: string
+  source: 'request' | 'response' | string
+  bytes: number
+  label: string
+  preview: string
+}
+
+export interface CallSequence {
+  id: number
+  model: string
+  request_blocks: SequenceBlock[]
+  response_blocks: SequenceBlock[]
+}
+
 /** 147 号：会话置顶（Pin）与手动名称 / 标签持久化结构 */
 export interface SessionAnnotation {
   pinned?: boolean

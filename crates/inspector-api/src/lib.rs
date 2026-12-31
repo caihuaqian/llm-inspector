@@ -517,13 +517,74 @@ async fn handle(
                     ));
                 }
             };
-            match q.cache_diff(id) {
+            let against = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("against="))
+                .and_then(|v| v.parse::<i64>().ok());
+            match q.cache_diff_against(id, against) {
                 Ok(Some(diff)) => (
                     StatusCode::OK,
                     serde_json::to_string(&diff).unwrap_or_default(),
                 ),
                 Ok(None) => (StatusCode::NOT_FOUND, "无此调用\n".to_string()),
                 Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": e.to_string() }).to_string(),
+                ),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/analytics/call-sequence/") => {
+            let id: i64 = match p.trim_start_matches("/api/analytics/call-sequence/").parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    return Ok(text_response(
+                        StatusCode::BAD_REQUEST,
+                        "id 非法\n".to_string(),
+                    ));
+                }
+            };
+            match (q.get_call(id), q.materialize_request_blocks(id)) {
+                (Ok(Some(d)), Ok(Some(req_blocks))) => {
+                    let blobs_dir = db.parent().unwrap().join("blobs");
+                    let mut resp_blocks = Vec::new();
+                    if let Some(ref_blob) = &d.response_blob_ref {
+                        if let Ok(body) = std::fs::read_to_string(blobs_dir.join(ref_blob)) {
+                            for (idx, it) in llm_inspector_llm_protocol::canonical::map_response_in(
+                                &d.provider,
+                                &body,
+                                &llm_inspector_llm_protocol::canonical::BlobsDir(Some(
+                                    blobs_dir.clone(),
+                                )),
+                            )
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let bytes = it.content.len() as u64;
+                                resp_blocks.push(
+                                    llm_inspector_trace_store::store::analytics::summarize_sequence_block(
+                                        idx,
+                                        &it.id,
+                                        &it.content,
+                                        bytes,
+                                        "response",
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "id": id,
+                            "model": d.model,
+                            "request_blocks": req_blocks,
+                            "response_blocks": resp_blocks,
+                        })
+                        .to_string(),
+                    )
+                }
+                (Ok(None), _) | (_, Ok(None)) => (StatusCode::NOT_FOUND, "无此调用\n".to_string()),
+                (Err(e), _) | (_, Err(e)) => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({ "error": e.to_string() }).to_string(),
                 ),
@@ -563,7 +624,8 @@ async fn handle(
                     "/api/analytics/nodes",
                     "/api/analytics/facets",
                     "/api/analytics/slice-anatomy",
-                    "/api/analytics/cache-diff/<id>"
+                    "/api/analytics/cache-diff/<id>",
+                    "/api/analytics/call-sequence/<id>"
                 ],
                 "ui": ui::embedded()
             })

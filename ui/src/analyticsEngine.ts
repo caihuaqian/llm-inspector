@@ -246,10 +246,13 @@ export interface SliceMetrics {
   uncachedInput: number
   weightedHitRate: number | null
   avgTurnHitRate: number | null
-  // Wall-clock & API Latency
+  // Active Work, Tool Execution & User Idle Span
   wallClockMs: number
   apiCumulativeMs: number
   activeApiSpanMs: number
+  toolExecMs: number
+  userIdleMs: number
+  activeWorkMs: number
   localToolGapMs: number
   avgDurationMs: number
   p50DurationMs: number
@@ -1153,6 +1156,9 @@ export function computeSliceMetrics(
       wallClockMs: 0,
       apiCumulativeMs: 0,
       activeApiSpanMs: 0,
+      toolExecMs: 0,
+      userIdleMs: 0,
+      activeWorkMs: 0,
       localToolGapMs: 0,
       avgDurationMs: 0,
       p50DurationMs: 0,
@@ -1310,11 +1316,11 @@ export function computeSliceMetrics(
     }
   }
 
-  // 区间合并计算真实活跃 API 跨度（并发请求重叠部分只算一次墙钟）
+  // 区间合并计算真实活跃 API 跨度，并基于协议不变量（stop_reason + has_user_turn）无阈值拆分「本地工具耗时」与「提问闲置」
   intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1])
   const minStart = intervals[0][0]
   let maxEnd = intervals[0][1]
-  let activeApiSpanMs = 0
+  const mergedApi: [number, number][] = []
   let curS = intervals[0][0]
   let curE = intervals[0][1]
   for (let i = 1; i < intervals.length; i++) {
@@ -1323,14 +1329,56 @@ export function computeSliceMetrics(
     if (s <= curE) {
       if (e > curE) curE = e
     } else {
-      activeApiSpanMs += curE - curS
+      mergedApi.push([curS, curE])
       curS = s
       curE = e
     }
   }
-  activeApiSpanMs += curE - curS
+  mergedApi.push([curS, curE])
+
+  let activeApiSpanMs = 0
+  for (const [s, e] of mergedApi) activeApiSpanMs += e - s
+
+  const sortedMain = [...mainSlice].sort((a, b) => a.node.ts_ms - b.node.ts_ms || a.node.id - b.node.id)
+  let toolExecMs = 0
+  let userIdleMs = 0
+  let mPtr = 0
+  for (let k = 1; k < mergedApi.length; k++) {
+    const gStart = mergedApi[k - 1][1]
+    const gEnd = mergedApi[k][0]
+    const gapLen = gEnd - gStart
+    if (gapLen <= 0) continue
+
+    while (mPtr + 1 < sortedMain.length && sortedMain[mPtr + 1].node.ts_ms <= gStart) {
+      mPtr++
+    }
+    const prevMain = sortedMain[mPtr] && sortedMain[mPtr].node.ts_ms <= gStart ? sortedMain[mPtr] : null
+    let nextIdx = mPtr
+    while (nextIdx < sortedMain.length && sortedMain[nextIdx].node.ts_ms < gEnd) {
+      nextIdx++
+    }
+    const nextMain = nextIdx < sortedMain.length ? sortedMain[nextIdx] : null
+
+    const connected =
+      nextMain !== null &&
+      (nextMain.node.prev_row_id !== null || Boolean(nextMain.node.causal_parent_id))
+    const prevToolStop =
+      prevMain !== null &&
+      prevMain.node.abort_source !== 'client_abort' &&
+      (prevMain.node.stop_reason === 'tool_use' ||
+        prevMain.node.stop_reason === 'tool_calls' ||
+        (nextMain !== null && !nextMain.node.has_user_turn))
+
+    if (prevMain && nextMain && connected && prevToolStop) {
+      toolExecMs += gapLen
+    } else {
+      userIdleMs += gapLen
+    }
+  }
+
   const wallClockMs = Math.max(0, maxEnd - minStart)
-  const localToolGapMs = Math.max(0, wallClockMs - activeApiSpanMs)
+  const localToolGapMs = toolExecMs + userIdleMs
+  const activeWorkMs = activeApiSpanMs + toolExecMs
 
   durations.sort((a, b) => a - b)
   ttfts.sort((a, b) => a - b)
@@ -1372,6 +1420,9 @@ export function computeSliceMetrics(
     wallClockMs,
     apiCumulativeMs,
     activeApiSpanMs,
+    toolExecMs,
+    userIdleMs,
+    activeWorkMs,
     localToolGapMs,
     avgDurationMs: Math.round(apiCumulativeMs / nodes.length),
     p50DurationMs: percentile(durations, 0.5),
@@ -1432,7 +1483,7 @@ export function generateSliceMarkdownReport(opts: {
   lines.push(`- **${zh ? '调用次数' : 'Calls'}**: ${m.totalCalls} (${zh ? `主线 ${m.mainCalls} / 旁路 ${m.sidecarCalls} · 工具调用轮 ${m.toolCallTurns} / 终答轮 ${m.finalAnswerTurns} · 异常/中断 ${m.abortedCalls}` : `Main ${m.mainCalls} / Sidecar ${m.sidecarCalls} · Tool ${m.toolCallTurns} / Final ${m.finalAnswerTurns} · Aborted ${m.abortedCalls}`})`)
   lines.push(`- **${zh ? 'Token 账单' : 'Token Bill'}**: ${zh ? '总输入' : 'Total In'} **${fmtTokens(m.totalInput)}** (${zh ? '缓存读取' : 'Cache Read'} ${fmtTokens(m.cacheRead)} / ${zh ? '未缓存+写入' : 'Fresh+Write'} ${fmtTokens(m.uncachedInput)}) · ${zh ? '总输出' : 'Total Out'} **${fmtTokens(m.totalOutput)}**`)
   lines.push(`- **${zh ? '缓存命中率' : 'Cache Hit Rate'}**: ${zh ? 'Token 加权' : 'Token-Weighted'} **${pct(m.weightedHitRate)}** (${zh ? '单轮算术均值' : 'Per-Turn Avg'} ${pct(m.avgTurnHitRate)})`)
-  lines.push(`- **${zh ? '三段耗时拆解' : 'Wall-Clock Breakdown'}**: ${zh ? '总墙钟' : 'Wall-Clock'} **${durationLabel(m.wallClockMs)}** · ${zh ? '模型 API 累计' : 'API Cumulative'} **${durationLabel(m.apiCumulativeMs)}** (Avg ${durationLabel(m.avgDurationMs)} / P50 ${durationLabel(m.p50DurationMs)} / P95 ${durationLabel(m.p95DurationMs)}) · ${zh ? '本地工具与空档' : 'Local Tool & Gap'} **${durationLabel(m.localToolGapMs)}**`)
+  lines.push(`- **${zh ? '耗时拆解' : 'Time Breakdown'}**: ${zh ? '有效执行' : 'Active Work'} **${durationLabel(m.activeWorkMs)}** (${zh ? '总时间跨度' : 'Total Span'} ${durationLabel(m.wallClockMs)}) · ${zh ? '模型 API 累计' : 'Model API Sum'} **${durationLabel(m.apiCumulativeMs)}** (Avg ${durationLabel(m.avgDurationMs)} / P50 ${durationLabel(m.p50DurationMs)} / P95 ${durationLabel(m.p95DurationMs)}) · ${zh ? '本地工具' : 'Local Tool'} **${durationLabel(m.toolExecMs)}** · ${zh ? '提问闲置' : 'User Idle'} **${durationLabel(m.userIdleMs)}**`)
 
   if (m.l3TtftCount > 0 || m.connCoveredCount > 0) {
     lines.push(

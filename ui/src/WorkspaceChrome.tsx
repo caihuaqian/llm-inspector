@@ -17,7 +17,7 @@ export function Sidebar({ view, onChange }: {
   return (
     <aside className="sidebar">
       <a className="brand" href="#" onClick={(e) => { e.preventDefault(); onChange('calls') }} aria-label={t('nav.brandHome')}>
-        <img src="/logo-primary.png" alt="" className="brand-icon" />
+        <img src="./logo-primary.png" alt="" className="brand-icon" />
         <span><strong>LLM Inspector</strong><small>{t('nav.brandTagline')}</small></span>
       </a>
       <div className="nav-section-label">{t('nav.workspace')}</div>

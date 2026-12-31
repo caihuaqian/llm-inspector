@@ -27,7 +27,8 @@
 | `GET /api/analytics/facets` | 全库 `#min_id..#max_id`、总调用数及各 `process_name` 调用计数与最近活跃时间 | 可选 `from_ms=`、`to_ms=` |
 | `GET /api/analytics/nodes` | 批量拓扑薄行节点（零磁盘大 Blob 读取）：返回索引点查还原的 `prev_row_id`、`prev_via`（`chain_id` / `chain_m1` / `prefix` / `session_ref` / `first_ur_id`）、`causal_parent_id`、`causal_kind`（`compact` / `spawn` / `return`）、去噪提问 `user_preview`、`delta_counts` 及全部 L3 指标 | `limit=1..5000`（默认 `1000`）、`before=<id>` + 全部 `/api/calls` 筛选参数 |
 | `POST /api/analytics/slice-anatomy` | 统计一组调用的新增 `delta` 字节构成（按 `sy_/tl_/ur_/tc_/tr_/th_/rw_` 分类）、继承祖先前缀字节数、响应体积及 Top-10 巨型新增块（含 `introduced_at_call_id` 与 160 字预览） | JSON Body：`{ "call_ids": [22916, 22917] }` 或 `{ "from_id": 22916, "to_id": 22920 }` |
-| `GET /api/analytics/cache-diff/<id>` | 对比该轮与前驱链的完整物化块序列，判定缓存未命中根因：`prefix_mutated`（返回 `first_diff_index`、`block_type`、`before_preview` / `after_preview`）、`ttl_expired`（`gap_ms >= 300000`）、`model_switched`、`cache_miss_unmutated` 或 `no_parent` | — |
+| `GET /api/analytics/cache-diff/<id>` | 对比该轮与前驱（或 `?against=<left_id>` 指定基准轮）的完整物化块序列，判定缓存未命中根因：`prefix_mutated`（返回 `first_diff_index`、`block_type`、围绕首处字符差异对齐的 `before_preview` / `after_preview`）、`ttl_expired`（`gap_ms >= 300000`）、`model_switched`、`cache_miss_unmutated` 或 `no_parent` | 可选 `against=<call_id>` |
+| `GET /api/analytics/call-sequence/<id>` | 物化单条调用从 `#0` 到末尾的完整请求块序列（`request_blocks`）与本轮响应块（`response_blocks`）摘要，自动折叠多模态巨型 Base64 并提取语义标题 | — |
 | `GET /api/analytics/annotations` | 读取用户在 UI 中保存的会话置顶（`pinned`）、自定义名称（`label`）与标签（`tags`） | — |
 
 ### 3. 统计汇总与未识别样本接口

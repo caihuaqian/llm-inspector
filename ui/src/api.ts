@@ -1,18 +1,22 @@
 import i18n from './i18n'
 import { UNRECORDED_MODEL_KEY } from './display'
 import type {
-  AnalyticsFacets, CacheDiff, CallRow, CallDetail, CaTrustResp, DialectSourceResp, DialectsResp,
+  AnalyticsFacets, CacheDiff, CallRow, CallDetail, CallSequence, CaTrustResp, DialectSourceResp, DialectsResp,
   MitmBypassConfig, MitmBypassResp, ModelSummaryResp, ProviderSummary, RangeStats, RoutesConfig,
   RoutesResp, RuntimeConfig, RuntimeConfigResp, SessionAnnotationsStore, SliceAnatomy, TopologyNode,
 } from './types'
 
 /** 读面后端（inspector serve）。运行时自适应：
+ *  - 外部宿主显式注入 `window.__LIS_API_BASE__`（如子路径静态挂载或同源反向代理）→ 优先采用；
  *  - Tauri 壳（macOS tauri:// 自定义协议 / Windows tauri.localhost）→ 绝对地址 8642；
  *  - 由 inspector serve 同源托管（http/https，含 vite dev 代理）→ 相对路径，端口随宿主。 */
+const explicitApiBase = (window as { __LIS_API_BASE__?: string }).__LIS_API_BASE__
 const API =
-  window.location.protocol.startsWith('http') && window.location.hostname !== 'tauri.localhost'
-    ? ''
-    : 'http://127.0.0.1:8642'
+  typeof explicitApiBase === 'string'
+    ? explicitApiBase.replace(/\/+$/, '')
+    : window.location.protocol.startsWith('http') && window.location.hostname !== 'tauri.localhost'
+      ? ''
+      : 'http://127.0.0.1:8642'
 
 /** 47 号：服务端筛选（模型下钻不做客户端假筛选）。q = 服务端模糊搜索。 */
 export interface CallQuery {
@@ -455,8 +459,19 @@ export async function fetchSliceAnatomy(callIds: number[], signal?: AbortSignal)
   return r.json()
 }
 
-export async function fetchCacheDiff(callId: number, signal?: AbortSignal): Promise<CacheDiff | null> {
-  const r = await fetch(`${API}/api/analytics/cache-diff/${callId}`, { signal })
+export async function fetchCacheDiff(
+  callId: number,
+  againstId?: number | null,
+  signal?: AbortSignal,
+): Promise<CacheDiff | null> {
+  const qs = againstId && againstId !== callId ? `?against=${againstId}` : ''
+  const r = await fetch(`${API}/api/analytics/cache-diff/${callId}${qs}`, { signal })
+  if (!r.ok) return null
+  return r.json()
+}
+
+export async function fetchCallSequence(callId: number, signal?: AbortSignal): Promise<CallSequence | null> {
+  const r = await fetch(`${API}/api/analytics/call-sequence/${callId}`, { signal })
   if (!r.ok) return null
   return r.json()
 }

@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Alert, Button, Checkbox, DatePicker, Empty, Input, InputNumber, Modal, Pagination, Segmented, Select, Spin, Switch, Tag, Tooltip, message,
 } from 'antd'
@@ -11,13 +11,17 @@ import {
 } from '@ant-design/icons'
 import { useTranslation } from 'react-i18next'
 import {
-  fetchAnalyticsFacets, fetchAnalyticsNodes, fetchCacheDiff, fetchCallContent, fetchContentBlob,
-  fetchSessionAnnotations, fetchSliceAnatomy, putSessionAnnotations,
+  fetchAnalyticsFacets, fetchAnalyticsNodes, fetchCacheDiff, fetchCallContent, fetchCallSequence,
+  fetchContentBlob, fetchSessionAnnotations, fetchSliceAnatomy, putSessionAnnotations,
 } from './api'
 import type {
-  AnalyticsFacets, CacheDiff, CallContent, DeltaItem, HeavyBlob, SessionAnnotation,
-  SessionAnnotationsStore, SliceAnatomy, TopologyNode,
+  AnalyticsFacets, CacheDiff, CallContent, CallSequence, DeltaItem, HeavyBlob, SequenceBlock,
+  SessionAnnotation, SessionAnnotationsStore, SliceAnatomy, TopologyNode,
 } from './types'
+import {
+  alignCallSequences, buildLineDiffChunks, formatBlockTextForDiff, summarizeToolsDiff,
+  type AlignedBlockRow, type DiffLinePair,
+} from './compareDiffUtils'
 import {
   buildAnalyzedSessions, computeSliceMetrics, fmtBytes, generateSliceMarkdownReport,
   humanSpanLabel, nodeTokenAccounting, resolveSessionAnnotation, sessionTimeLabel,
@@ -116,27 +120,568 @@ function parseTurnDigest(content: CallContent | null): {
     return it.content.slice(0, 120)
   }
 
-  for (const it of content.items) {
+  const deltaItems = content.items.filter((it) => it.source === 'delta')
+  const respItems = content.items.filter((it) => it.source === 'response')
+
+  // 当 prev === null（存储快照根，delta 含从首轮起的全部历史块）时，仅提取本轮尾部最新用户输入或紧邻上一跳工具，不把全会话历史堆进单轮摘要
+  let lastBoundary = -1
+  for (let i = deltaItems.length - 1; i >= 0; i--) {
+    const tp = deltaItems[i].type
+    if (tp === 'tc_' || tp === 'rs_') {
+      lastBoundary = i
+      break
+    }
+  }
+  const tailStart = content.prev === null && lastBoundary >= 0 ? lastBoundary : 0
+  for (let i = tailStart; i < deltaItems.length; i++) {
+    const it = deltaItems[i]
     if (it.type === 'ur_') {
+      if (content.prev === null && i < lastBoundary) continue
       const clean = unwrapText(it.content)
       if (clean) prompts.push(clean)
-    } else if (it.type === 'th_' && it.source === 'response') {
+    } else if (it.type === 'tc_') {
+      const lbl = extractToolLabel(it)
+      if (lbl) tools.push(lbl)
+    }
+  }
+  // 若尾部为纯工具续跑而未附带新 ur_，在快照根场景下不误拼历史首轮提问（外层会自动展示 turn.questionPreview）
+  for (const it of respItems) {
+    if (it.type === 'th_') {
       const clean = unwrapText(it.content)
       if (clean) thinkParts.push(clean)
-    } else if (it.type === 'rs_' && it.source === 'response') {
+    } else if (it.type === 'rs_') {
       const clean = unwrapText(it.content)
       if (clean) replies.push(clean)
     } else if (it.type === 'tc_') {
       const lbl = extractToolLabel(it)
-      if (lbl) tools.push(`${it.source === 'response' ? '→ ' : ''}${lbl}`)
+      if (lbl) tools.push(`→ ${lbl}`)
     }
   }
   return {
-    prompts,
+    prompts: content.prev === null && prompts.length > 1 ? [prompts[prompts.length - 1]] : prompts,
     thinking: thinkParts.join('\n'),
     replies,
     tools,
   }
+}
+
+function BlockTextDiffPanel({
+  beforeCallId,
+  afterCallId,
+  beforeBlockId,
+  afterBlockId,
+  fallbackBefore,
+  fallbackAfter,
+  loadBlob,
+  tall = false,
+}: {
+  beforeCallId: number | string
+  afterCallId: number | string
+  beforeBlockId: string
+  afterBlockId: string
+  fallbackBefore?: string | null
+  fallbackAfter?: string | null
+  loadBlob: (cid: string) => Promise<string | null>
+  tall?: boolean
+}) {
+  const { t } = useTranslation()
+  const [rawPair, setRawPair] = useState<{ b: string; a: string; loading: boolean }>({
+    b: fallbackBefore ?? '',
+    a: fallbackAfter ?? '',
+    loading: true,
+  })
+  const [mode, setMode] = useState<'focus' | 'full'>('focus')
+  const [expandedFolds, setExpandedFolds] = useState<Set<string>>(new Set())
+
+  useEffect(() => {
+    let cancelled = false
+    setExpandedFolds(new Set())
+    setRawPair({ b: fallbackBefore ?? '', a: fallbackAfter ?? '', loading: true })
+    Promise.all([loadBlob(beforeBlockId), loadBlob(afterBlockId)]).then(([bTxt, aTxt]) => {
+      if (cancelled) return
+      setRawPair({
+        b: bTxt ?? fallbackBefore ?? '',
+        a: aTxt ?? fallbackAfter ?? '',
+        loading: false,
+      })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [beforeBlockId, afterBlockId, fallbackBefore, fallbackAfter, loadBlob])
+
+  const toolSummary = useMemo(
+    () => (beforeBlockId.startsWith('tl_') ? summarizeToolsDiff(rawPair.b, rawPair.a) : null),
+    [beforeBlockId, rawPair.b, rawPair.a],
+  )
+  const diffData = useMemo(() => buildLineDiffChunks(rawPair.b, rawPair.a, 3), [rawPair.b, rawPair.a])
+
+  const renderDiffLineRow = (row: DiffLinePair, key: string) => {
+    const isSame = row.kind === 'same'
+    const hasLeft = row.leftText !== undefined
+    const hasRight = row.rightText !== undefined
+    const cd = row.charDiff
+    return (
+      <div key={key} className="adc-line-pair">
+        <div className={`adc-cell ${!isSame ? (hasLeft ? 'del' : 'empty') : ''}`}>
+          <span className="adc-ln">{row.leftNo ?? ''}</span>
+          <span className="adc-code">
+            {!hasLeft ? (
+              ''
+            ) : !isSame && cd ? (
+              <>
+                {cd.prefix}
+                {cd.delMid ? <mark className="adc-char-del">{cd.delMid}</mark> : null}
+                {cd.suffix}
+              </>
+            ) : !isSame && !hasRight ? (
+              <mark className="adc-char-del">{row.leftText}</mark>
+            ) : (
+              row.leftText
+            )}
+          </span>
+        </div>
+        <div className={`adc-cell ${!isSame ? (hasRight ? 'add' : 'empty') : ''}`}>
+          <span className="adc-ln">{row.rightNo ?? ''}</span>
+          <span className="adc-code">
+            {!hasRight ? (
+              ''
+            ) : !isSame && cd ? (
+              <>
+                {cd.prefix}
+                {cd.addMid ? <mark className="adc-char-add">{cd.addMid}</mark> : null}
+                {cd.suffix}
+              </>
+            ) : !isSame && !hasLeft ? (
+              <mark className="adc-char-add">{row.rightText}</mark>
+            ) : (
+              row.rightText
+            )}
+          </span>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="adc-panel">
+      {toolSummary && (
+        <div className="adc-tools-summary">
+          <strong>
+            {t('analytics.diffToolsSummary', {
+              before: toolSummary.beforeCount,
+              after: toolSummary.afterCount,
+            })}
+          </strong>
+          {toolSummary.added.length > 0 && (
+            <Tag color="success" style={{ marginInlineEnd: 0 }}>
+              {t('analytics.diffToolsAdded', { names: toolSummary.added.join(', ') })}
+            </Tag>
+          )}
+          {toolSummary.removed.length > 0 && (
+            <Tag color="error" style={{ marginInlineEnd: 0 }}>
+              {t('analytics.diffToolsRemoved', { names: toolSummary.removed.join(', ') })}
+            </Tag>
+          )}
+          {toolSummary.modified.length > 0 && (
+            <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+              {t('analytics.diffToolsModified', { names: toolSummary.modified.join(', ') })}
+            </Tag>
+          )}
+          {toolSummary.reordered && (
+            <Tag color="purple" style={{ marginInlineEnd: 0 }}>
+              {t('analytics.diffToolsReordered')}
+            </Tag>
+          )}
+        </div>
+      )}
+
+      <div className="adc-toolbar">
+        <span className="mono" style={{ color: '#475569' }}>
+          {t('analytics.diffLinesStat', {
+            changed: diffData.changedLineCount,
+            same: diffData.sameLineCount,
+          })}
+          {rawPair.loading ? ' · …' : ''}
+        </span>
+        <Segmented
+          size="small"
+          value={mode}
+          onChange={(v) => setMode(v as 'focus' | 'full')}
+          options={[
+            { label: t('analytics.diffModeFocus'), value: 'focus' },
+            { label: t('analytics.diffModeFull'), value: 'full' },
+          ]}
+        />
+      </div>
+
+      <div className="adc-col-heads mono">
+        <div>
+          − {t('analytics.diffBefore', { id: beforeCallId })} · {beforeBlockId.slice(0, 16)}
+        </div>
+        <div>
+          + {t('analytics.diffAfter', { id: afterCallId })} · {afterBlockId.slice(0, 16)}
+        </div>
+      </div>
+
+      <div className={`adc-scroll ${tall ? 'tall' : ''}`}>
+        {mode === 'full'
+          ? diffData.pairs.map((r, i) => renderDiffLineRow(r, `full-${i}`))
+          : diffData.chunks.map((ch) => {
+              if (ch.kind === 'row') {
+                return renderDiffLineRow(ch.row, ch.key)
+              }
+              if (expandedFolds.has(ch.key)) {
+                return (
+                  <Fragment key={ch.key}>
+                    {ch.rows.map((r, idx) => renderDiffLineRow(r, `${ch.key}-${idx}`))}
+                  </Fragment>
+                )
+              }
+              return (
+                <button
+                  key={ch.key}
+                  type="button"
+                  className="adc-fold-row mono"
+                  onClick={() =>
+                    setExpandedFolds((prev) => {
+                      const next = new Set(prev)
+                      next.add(ch.key)
+                      return next
+                    })
+                  }
+                >
+                  {t('analytics.diffFoldedLines', {
+                    count: ch.count,
+                    ls: ch.leftStart,
+                    le: ch.leftEnd,
+                    rs: ch.rightStart,
+                    re: ch.rightEnd,
+                  })}
+                </button>
+              )
+            })}
+      </div>
+    </div>
+  )
+}
+
+function CompareAlignedSequencePanel({
+  leftTurn,
+  rightTurn,
+  leftSeq,
+  rightSeq,
+  loadBlob,
+  onOpenCall,
+  onPreviewBlock,
+}: {
+  leftTurn: EnrichedTurn
+  rightTurn: EnrichedTurn
+  leftSeq: CallSequence
+  rightSeq: CallSequence
+  loadBlob: (cid: string) => Promise<string | null>
+  onOpenCall: (id: number) => void
+  onPreviewBlock: (blk: SequenceBlock, callId: number) => void
+}) {
+  const { t } = useTranslation()
+  const [seqMode, setSeqMode] = useState<'fold' | 'all' | 'diff'>('fold')
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
+  const [openDiffKeys, setOpenDiffKeys] = useState<Set<string>>(new Set())
+
+  useEffect(() => {
+    setExpandedGroups(new Set())
+    setOpenDiffKeys(new Set())
+  }, [leftSeq.id, rightSeq.id])
+
+  const alignment = useMemo(() => alignCallSequences(leftSeq, rightSeq), [leftSeq, rightSeq])
+  const fmtPct = (v: number | null) => (v === null ? '—' : `${(v * 100).toFixed(1)}%`)
+
+  const renderBlockCard = (
+    blk: SequenceBlock,
+    callId: number,
+    variant: 'same' | 'modified' | 'removed' | 'added',
+    extraAction?: ReactNode,
+  ) => {
+    const meta = TYPE_META[blk.block_type] ?? TYPE_META.rw_
+    return (
+      <div className={`acs-blk ${variant}`}>
+        <div className="acs-blk-head">
+          <span className="acs-blk-idx mono">
+            {blk.source === 'response' ? `R#${blk.index}` : `#${blk.index}`}
+          </span>
+          <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+            {t(meta.labelKey)}
+          </Tag>
+          {variant === 'modified' && (
+            <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+              {t('analytics.seqTagModified')}
+            </Tag>
+          )}
+          {variant === 'removed' && (
+            <Tag color="error" style={{ marginInlineEnd: 0 }}>
+              {t('analytics.seqTagRemoved')}
+            </Tag>
+          )}
+          {variant === 'added' && (
+            <Tag color="success" style={{ marginInlineEnd: 0 }}>
+              {t('analytics.seqTagAdded')}
+            </Tag>
+          )}
+          <span className="acs-blk-lbl" title={blk.label}>
+            {blk.label}
+          </span>
+          <span className="acs-blk-meta mono">
+            <span>{fmtBytes(blk.bytes)}</span>
+            {extraAction}
+            <Button
+              size="small"
+              type="link"
+              icon={<EyeOutlined />}
+              style={{ paddingInline: 3, height: 20 }}
+              onClick={() => onPreviewBlock(blk, callId)}
+            >
+              {t('analytics.seqViewFullBlock')}
+            </Button>
+          </span>
+        </div>
+        {blk.preview && <pre className="acs-blk-pre">{blk.preview}</pre>}
+      </div>
+    )
+  }
+
+  const renderAlignedRow = (row: AlignedBlockRow) => {
+    if (row.kind === 'same') {
+      const delta = row.right.index - row.left.index
+      return (
+        <div key={row.key} className="acs-pair-row">
+          {renderBlockCard(row.left, leftTurn.node.id, 'same')}
+          {renderBlockCard(
+            row.right,
+            rightTurn.node.id,
+            'same',
+            delta !== 0 ? (
+              <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                {delta > 0 ? `+${delta}` : String(delta)}
+              </Tag>
+            ) : undefined,
+          )}
+        </div>
+      )
+    }
+    if (row.kind === 'modified') {
+      const isOpen = openDiffKeys.has(row.key)
+      const toggleBtn = (
+        <Button
+          size="small"
+          type={isOpen ? 'default' : 'primary'}
+          ghost={!isOpen}
+          style={{ height: 20, fontSize: 11.5, paddingInline: 6 }}
+          onClick={() =>
+            setOpenDiffKeys((prev) => {
+              const next = new Set(prev)
+              if (next.has(row.key)) next.delete(row.key)
+              else next.add(row.key)
+              return next
+            })
+          }
+        >
+          {isOpen ? t('analytics.seqHideDiff') : t('analytics.seqInspectDiff')}
+        </Button>
+      )
+      return (
+        <div key={row.key} className="acs-pair-wrap">
+          <div className="acs-pair-row">
+            {renderBlockCard(row.left, leftTurn.node.id, 'modified')}
+            {renderBlockCard(row.right, rightTurn.node.id, 'modified', toggleBtn)}
+          </div>
+          {isOpen && (
+            <BlockTextDiffPanel
+              beforeCallId={leftTurn.node.id}
+              afterCallId={rightTurn.node.id}
+              beforeBlockId={row.left.content_id}
+              afterBlockId={row.right.content_id}
+              fallbackBefore={row.left.preview}
+              fallbackAfter={row.right.preview}
+              loadBlob={loadBlob}
+              tall
+            />
+          )}
+        </div>
+      )
+    }
+    if (row.kind === 'removed') {
+      return (
+        <div key={row.key} className="acs-pair-row">
+          {renderBlockCard(row.left, leftTurn.node.id, 'removed')}
+          <div className="acs-blk-empty">− {t('analytics.seqMissingRight')}</div>
+        </div>
+      )
+    }
+    return (
+      <div key={row.key} className="acs-pair-row">
+        <div className="acs-blk-empty">+ {t('analytics.seqMissingLeft')}</div>
+        {renderBlockCard(row.right, rightTurn.node.id, 'added')}
+      </div>
+    )
+  }
+
+  return (
+    <div className="acs-wrap">
+      <div className="acs-turn-heads mono">
+        {[leftTurn, rightTurn].map((turn) => (
+          <div key={turn.node.id} className="acs-turn-card">
+            <strong>
+              {turn.turnIndex > 0 ? `T${turn.turnIndex}` : '•'} · #{turn.node.id}
+            </strong>
+            <span>{timeLabel(turn.node.ts_ms)}</span>
+            {turn.gapFromPrevMs !== null && turn.gapFromPrevMs >= 2_000 && (
+              <Tag color={turn.gapFromPrevMs >= 300_000 ? 'orange' : 'default'} style={{ marginInlineEnd: 0 }}>
+                +{humanSpanLabel(turn.gapFromPrevMs)}
+              </Tag>
+            )}
+            <span>In {fmtTokens(turn.totalInput)}</span>
+            <span>Hit {fmtPct(turn.hitRate)}</span>
+            <span>{durationLabel(turn.node.duration_ms)}</span>
+            <Button
+              size="small"
+              type="link"
+              style={{ marginLeft: 'auto', paddingInline: 4 }}
+              onClick={() => onOpenCall(turn.node.id)}
+            >
+              #{turn.node.id} ↗
+            </Button>
+          </div>
+        ))}
+      </div>
+
+      {alignment && (
+        <>
+          <div className="acs-toolbar">
+            <div className="acs-stats">
+              <span>
+                {t('analytics.seqReqHeader', {
+                  leftCount: leftSeq.request_blocks.length,
+                  rightCount: rightSeq.request_blocks.length,
+                })}
+              </span>
+              <Tag style={{ marginInlineEnd: 0 }}>
+                {t('analytics.seqStatSame', { count: alignment.sameCount })}
+                {alignment.shiftedSameCount > 0
+                  ? ` (${t('analytics.seqStatShifted', { count: alignment.shiftedSameCount })})`
+                  : ''}
+              </Tag>
+              {alignment.modifiedCount > 0 && (
+                <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                  {t('analytics.seqStatModified', { count: alignment.modifiedCount })}
+                </Tag>
+              )}
+              {alignment.removedCount > 0 && (
+                <Tag color="error" style={{ marginInlineEnd: 0 }}>
+                  {t('analytics.seqStatRemoved', { count: alignment.removedCount })}
+                </Tag>
+              )}
+              {alignment.addedCount > 0 && (
+                <Tag color="success" style={{ marginInlineEnd: 0 }}>
+                  {t('analytics.seqStatAdded', { count: alignment.addedCount })}
+                </Tag>
+              )}
+            </div>
+            <Segmented
+              size="small"
+              value={seqMode}
+              onChange={(v) => setSeqMode(v as 'fold' | 'all' | 'diff')}
+              options={[
+                { label: t('analytics.seqViewFoldSame'), value: 'fold' },
+                { label: t('analytics.seqViewAll'), value: 'all' },
+                { label: t('analytics.seqViewOnlyDiff'), value: 'diff' },
+              ]}
+            />
+          </div>
+
+          <div className="acs-list">
+            {seqMode === 'all'
+              ? alignment.rows.map((r) => renderAlignedRow(r))
+              : seqMode === 'diff'
+                ? alignment.rows.filter((r) => r.kind !== 'same').map((r) => renderAlignedRow(r))
+                : alignment.foldedChunks.map((ch) => {
+                    if (ch.kind === 'item') return renderAlignedRow(ch.row)
+                    const isExp = expandedGroups.has(ch.key)
+                    const deltaStr = ch.indexDelta > 0 ? `+${ch.indexDelta}` : String(ch.indexDelta)
+                    return (
+                      <Fragment key={ch.key}>
+                        <div
+                          className="acs-fold-bar mono"
+                          onClick={() =>
+                            setExpandedGroups((prev) => {
+                              const next = new Set(prev)
+                              if (next.has(ch.key)) next.delete(ch.key)
+                              else next.add(ch.key)
+                              return next
+                            })
+                          }
+                        >
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <span>
+                              {t('analytics.seqFoldedBlocks', {
+                                count: ch.rows.length,
+                                ls: ch.leftRange[0],
+                                le: ch.leftRange[1],
+                                rs: ch.rightRange[0],
+                                re: ch.rightRange[1],
+                                types: ch.typeSummary,
+                              })}
+                            </span>
+                            {ch.indexDelta !== 0 && (
+                              <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                                {t('analytics.seqShiftedBadge', { delta: deltaStr })}
+                              </Tag>
+                            )}
+                          </span>
+                          <span style={{ color: '#2563eb', fontWeight: 600 }}>
+                            {isExp ? t('analytics.seqClickCollapse') : t('analytics.seqClickExpand')}
+                          </span>
+                        </div>
+                        {isExp && ch.rows.map((r) => renderAlignedRow(r))}
+                      </Fragment>
+                    )
+                  })}
+          </div>
+        </>
+      )}
+
+      <div className="acs-resp-box">
+        <div className="acs-resp-head">
+          <ToolOutlined />
+          <span>
+            {t('analytics.seqRespHeader', {
+              leftCount: leftSeq.response_blocks.length,
+              rightCount: rightSeq.response_blocks.length,
+            })}
+          </span>
+        </div>
+        <div className="acs-pair-row">
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
+            {leftSeq.response_blocks.length > 0 ? (
+              leftSeq.response_blocks.map((blk) =>
+                renderBlockCard(blk, leftTurn.node.id, 'same'),
+              )
+            ) : (
+              <div className="acs-blk-empty">{t('analytics.turnNoContent')}</div>
+            )}
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
+            {rightSeq.response_blocks.length > 0 ? (
+              rightSeq.response_blocks.map((blk) =>
+                renderBlockCard(blk, rightTurn.node.id, 'same'),
+              )
+            ) : (
+              <div className="acs-blk-empty">{t('analytics.turnNoContent')}</div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
 }
 
 export function AnalyticsView({
@@ -252,12 +797,40 @@ export function AnalyticsView({
   const [diffLoading, setDiffLoading] = useState(false)
 
   const contentCacheRef = useRef<Map<number, CallContent>>(new Map())
+  const sequenceCacheRef = useRef<Map<number, CallSequence>>(new Map())
+  const blobTextCacheRef = useRef<Map<string, string>>(new Map())
   const [inspectedContent, setInspectedContent] = useState<CallContent | null>(null)
   const [compareLeftContent, setCompareLeftContent] = useState<CallContent | null>(null)
+  const [compareRightSeq, setCompareRightSeq] = useState<CallSequence | null>(null)
+  const [compareLeftSeq, setCompareLeftSeq] = useState<CallSequence | null>(null)
   const [contentLoading, setContentLoading] = useState(false)
   const inspectorRef = useRef<HTMLElement | null>(null)
 
   const [previewBlob, setPreviewBlob] = useState<{ blob: HeavyBlob; text: string; loading: boolean } | null>(null)
+
+  const loadBlobCached = useCallback(async (cid: string): Promise<string | null> => {
+    const hit = blobTextCacheRef.current.get(cid)
+    if (hit !== undefined) return hit
+    try {
+      const txt = await fetchContentBlob(cid)
+      blobTextCacheRef.current.set(cid, txt)
+      return txt
+    } catch {
+      return null
+    }
+  }, [])
+
+  const loadCallSequenceCached = useCallback(async (id: number): Promise<CallSequence | null> => {
+    const hit = sequenceCacheRef.current.get(id)
+    if (hit) return hit
+    try {
+      const seq = await fetchCallSequence(id)
+      if (seq) sequenceCacheRef.current.set(id, seq)
+      return seq
+    } catch {
+      return null
+    }
+  }, [])
 
   const loadCallContentCached = useCallback(async (id: number): Promise<CallContent | null> => {
     const hit = contentCacheRef.current.get(id)
@@ -917,6 +1490,8 @@ export function AnalyticsView({
     if (!rightTargetId) {
       setInspectedContent(null)
       setCompareLeftContent(null)
+      setCompareRightSeq(null)
+      setCompareLeftSeq(null)
       setCacheDiff(null)
       return
     }
@@ -926,12 +1501,16 @@ export function AnalyticsView({
     Promise.all([
       loadCallContentCached(rightTargetId),
       leftTargetId ? loadCallContentCached(leftTargetId) : Promise.resolve(null),
-      !fallbackMode ? fetchCacheDiff(rightTargetId).catch(() => null) : Promise.resolve(null),
+      leftTargetId && !fallbackMode ? loadCallSequenceCached(rightTargetId) : Promise.resolve(null),
+      leftTargetId && !fallbackMode ? loadCallSequenceCached(leftTargetId) : Promise.resolve(null),
+      !fallbackMode ? fetchCacheDiff(rightTargetId, leftTargetId).catch(() => null) : Promise.resolve(null),
     ])
-      .then(([rc, lc, diff]) => {
+      .then(([rc, lc, rSeq, lSeq, diff]) => {
         if (cancelled) return
         setInspectedContent(rc)
         setCompareLeftContent(lc)
+        setCompareRightSeq(rSeq)
+        setCompareLeftSeq(lSeq)
         setCacheDiff(diff)
       })
       .finally(() => {
@@ -943,7 +1522,7 @@ export function AnalyticsView({
     return () => {
       cancelled = true
     }
-  }, [rightTargetId, leftTargetId, fallbackMode, loadCallContentCached])
+  }, [rightTargetId, leftTargetId, fallbackMode, loadCallContentCached, loadCallSequenceCached])
 
   const processOptions = useMemo(() => {
     const map = new Map<string, number>()
@@ -1013,12 +1592,16 @@ export function AnalyticsView({
   }
 
   const openHeavyBlobPreview = async (blob: HeavyBlob) => {
-    setPreviewBlob({ blob, text: blob.preview, loading: true })
+    setPreviewBlob({ blob, text: formatBlockTextForDiff(blob.preview), loading: true })
     try {
-      const full = await fetchContentBlob(blob.content_id)
-      setPreviewBlob({ blob, text: full, loading: false })
+      const full = await loadBlobCached(blob.content_id)
+      setPreviewBlob({
+        blob,
+        text: full !== null ? formatBlockTextForDiff(full) : formatBlockTextForDiff(blob.preview || t('common.loadFailed')),
+        loading: false,
+      })
     } catch {
-      setPreviewBlob({ blob, text: blob.preview || t('common.loadFailed'), loading: false })
+      setPreviewBlob({ blob, text: formatBlockTextForDiff(blob.preview || t('common.loadFailed')), loading: false })
     }
   }
 
@@ -1119,6 +1702,11 @@ export function AnalyticsView({
     sliceMetrics.wallClockMs > 0
       ? Math.min(100, (sliceMetrics.activeApiSpanMs / sliceMetrics.wallClockMs) * 100)
       : 0
+  const toolSharePct =
+    sliceMetrics.wallClockMs > 0
+      ? Math.min(100 - apiSharePct, (sliceMetrics.toolExecMs / sliceMetrics.wallClockMs) * 100)
+      : 0
+  const idleSharePct = Math.max(0, 100 - apiSharePct - toolSharePct)
 
   const renderDigestBox = (turn: EnrichedTurn, content: CallContent | null) => {
     const digest = parseTurnDigest(content)
@@ -2240,17 +2828,38 @@ export function AnalyticsView({
 
             <div className="dash-card">
               <span>{t('analytics.cardLatency')}</span>
-              <strong className="mono">{humanSpanLabel(sliceMetrics.wallClockMs)}</strong>
-              <div className="analytics-split-bar" title={`API ${apiSharePct.toFixed(0)}% / Gap ${(100 - apiSharePct).toFixed(0)}%`}>
-                <i style={{ width: `${apiSharePct}%`, background: '#3b82f6' }} />
-                <i style={{ width: `${100 - apiSharePct}%`, background: '#cbd5e1' }} />
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+                <strong className="mono">{humanSpanLabel(sliceMetrics.activeWorkMs)}</strong>
+                <small className="mono" style={{ fontSize: 11.5, color: 'var(--text-dim)', fontWeight: 500 }}>
+                  {t('analytics.cardLatencySpanTag', { span: humanSpanLabel(sliceMetrics.wallClockMs) })}
+                </small>
               </div>
+              <Tooltip
+                title={`API ${humanSpanLabel(sliceMetrics.activeApiSpanMs)} (${apiSharePct.toFixed(1)}%) · Tool ${humanSpanLabel(sliceMetrics.toolExecMs)} (${toolSharePct.toFixed(1)}%) · Idle ${humanSpanLabel(sliceMetrics.userIdleMs)} (${idleSharePct.toFixed(1)}%)`}
+              >
+                <div className="analytics-split-bar">
+                  {sliceMetrics.activeApiSpanMs > 0 && (
+                    <i style={{ width: `${apiSharePct}%`, minWidth: 4, background: '#3b82f6' }} />
+                  )}
+                  {sliceMetrics.toolExecMs > 0 && (
+                    <i style={{ width: `${toolSharePct}%`, minWidth: 4, background: '#f59e0b' }} />
+                  )}
+                  {sliceMetrics.userIdleMs > 0 && (
+                    <i style={{ width: `${idleSharePct}%`, minWidth: 3, background: '#cbd5e1' }} />
+                  )}
+                </div>
+              </Tooltip>
               <em className="dash-card-note">
                 {t('analytics.cardLatencySub', {
                   api: humanSpanLabel(sliceMetrics.apiCumulativeMs),
                   p50: durationLabel(sliceMetrics.p50DurationMs),
                   p95: durationLabel(sliceMetrics.p95DurationMs),
-                  gap: humanSpanLabel(sliceMetrics.localToolGapMs),
+                })}
+              </em>
+              <em className="dash-card-note mono" style={{ marginTop: 2 }}>
+                {t('analytics.cardLatencySubSplit', {
+                  tool: humanSpanLabel(sliceMetrics.toolExecMs),
+                  idle: humanSpanLabel(sliceMetrics.userIdleMs),
                 })}
               </em>
             </div>
@@ -2327,8 +2936,12 @@ export function AnalyticsView({
                     </tr>
                     <tr>
                       <td>{t('analytics.abWallClock')}</td>
-                      <td className="mono">{humanSpanLabel(pinnedSliceA.wallClockMs)}</td>
-                      <td className="mono">{humanSpanLabel(sliceMetrics.wallClockMs)}</td>
+                      <td className="mono">
+                        {humanSpanLabel(pinnedSliceA.activeWorkMs)} ({humanSpanLabel(pinnedSliceA.activeApiSpanMs)} + {humanSpanLabel(pinnedSliceA.toolExecMs)} / {humanSpanLabel(pinnedSliceA.wallClockMs)})
+                      </td>
+                      <td className="mono">
+                        {humanSpanLabel(sliceMetrics.activeWorkMs)} ({humanSpanLabel(sliceMetrics.activeApiSpanMs)} + {humanSpanLabel(sliceMetrics.toolExecMs)} / {humanSpanLabel(sliceMetrics.wallClockMs)})
+                      </td>
                     </tr>
                     <tr>
                       <td>{t('analytics.abAvgApi')}</td>
@@ -2791,59 +3404,75 @@ export function AnalyticsView({
                     </div>
 
                     {cacheDiff.reason === 'prefix_mutated' &&
-                      (cacheDiff.before_preview || cacheDiff.after_preview) && (
-                        <div className="analytics-diff-cols">
-                          <div>
-                            <div className="adc-head mono">
-                              {t('analytics.diffBefore', { id: cacheDiff.parent_call_id ?? '?' })} · {cacheDiff.before_id?.slice(0, 14)}
-                            </div>
-                            <pre className="adc-pre">{cacheDiff.before_preview}</pre>
-                          </div>
-                          <div>
-                            <div className="adc-head mono">
-                              {t('analytics.diffAfter', { id: cacheDiff.call_id })} · {cacheDiff.after_id?.slice(0, 14)}
-                            </div>
-                            <pre className="adc-pre">{cacheDiff.after_preview}</pre>
-                          </div>
-                        </div>
+                      cacheDiff.before_id &&
+                      cacheDiff.after_id && (
+                        <BlockTextDiffPanel
+                          beforeCallId={cacheDiff.parent_call_id ?? '?'}
+                          afterCallId={cacheDiff.call_id}
+                          beforeBlockId={cacheDiff.before_id}
+                          afterBlockId={cacheDiff.after_id}
+                          fallbackBefore={cacheDiff.before_preview}
+                          fallbackAfter={cacheDiff.after_preview}
+                          loadBlob={loadBlobCached}
+                        />
                       )}
                   </div>
                 ) : null}
 
-                {/* 单轮问答检视 vs 双轮并排问答对比 */}
+                {/* 单轮问答检视 vs 双轮全量上下文序列并排对齐对比 */}
                 {contentLoading ? (
                   <div style={{ padding: '14px 0' }}><Spin size="small" /></div>
                 ) : comparePair ? (
-                  <div className="analytics-compare-two-grid">
-                    {[
-                      { turn: comparePair[0], content: compareLeftContent },
-                      { turn: comparePair[1], content: inspectedContent },
-                    ].map(({ turn, content }) => (
-                      <div key={turn.node.id} className="analytics-compare-col">
-                        <div className="adb-summary mono">
-                          <strong>T{turn.turnIndex} · #{turn.node.id}</strong>
-                          <span>{timeLabel(turn.node.ts_ms)}</span>
-                          {turn.gapFromPrevMs !== null && turn.gapFromPrevMs >= 2_000 && (
-                            <Tag color={turn.gapFromPrevMs >= 300_000 ? 'orange' : 'default'}>
-                              +{humanSpanLabel(turn.gapFromPrevMs)}
-                            </Tag>
-                          )}
-                          <span>In {fmtTokens(turn.totalInput)}</span>
-                          <span>Hit {pctStr(turn.hitRate)}</span>
-                          <span>{durationLabel(turn.node.duration_ms)}</span>
-                          <Button
-                            size="small"
-                            type="link"
-                            style={{ marginLeft: 'auto', paddingInline: 4 }}
-                            onClick={() => onOpenCall(turn.node.id)}
-                          >
-                            #{turn.node.id} ↗
-                          </Button>
+                  compareLeftSeq && compareRightSeq ? (
+                    <CompareAlignedSequencePanel
+                      leftTurn={comparePair[0]}
+                      rightTurn={comparePair[1]}
+                      leftSeq={compareLeftSeq}
+                      rightSeq={compareRightSeq}
+                      loadBlob={loadBlobCached}
+                      onOpenCall={onOpenCall}
+                      onPreviewBlock={(blk, cid) =>
+                        void openHeavyBlobPreview({
+                          content_id: blk.content_id,
+                          type_prefix: blk.block_type,
+                          bytes: blk.bytes,
+                          introduced_at_call_id: cid,
+                          preview: blk.preview,
+                        })
+                      }
+                    />
+                  ) : (
+                    <div className="analytics-compare-two-grid">
+                      {[
+                        { turn: comparePair[0], content: compareLeftContent },
+                        { turn: comparePair[1], content: inspectedContent },
+                      ].map(({ turn, content }) => (
+                        <div key={turn.node.id} className="analytics-compare-col">
+                          <div className="adb-summary mono">
+                            <strong>T{turn.turnIndex} · #{turn.node.id}</strong>
+                            <span>{timeLabel(turn.node.ts_ms)}</span>
+                            {turn.gapFromPrevMs !== null && turn.gapFromPrevMs >= 2_000 && (
+                              <Tag color={turn.gapFromPrevMs >= 300_000 ? 'orange' : 'default'}>
+                                +{humanSpanLabel(turn.gapFromPrevMs)}
+                              </Tag>
+                            )}
+                            <span>In {fmtTokens(turn.totalInput)}</span>
+                            <span>Hit {pctStr(turn.hitRate)}</span>
+                            <span>{durationLabel(turn.node.duration_ms)}</span>
+                            <Button
+                              size="small"
+                              type="link"
+                              style={{ marginLeft: 'auto', paddingInline: 4 }}
+                              onClick={() => onOpenCall(turn.node.id)}
+                            >
+                              #{turn.node.id} ↗
+                            </Button>
+                          </div>
+                          {renderDigestBox(turn, content)}
                         </div>
-                        {renderDigestBox(turn, content)}
-                      </div>
-                    ))}
-                  </div>
+                      ))}
+                    </div>
+                  )
                 ) : inspectedTurn ? (
                   <>
                     <div className="adb-summary mono">

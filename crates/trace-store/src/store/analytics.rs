@@ -170,6 +170,19 @@ pub struct CacheDiff {
     pub gap_ms: Option<i64>,
 }
 
+/// 单轮完整物化上下文或响应中的单个有序内容块摘要（`GET /api/analytics/call-sequence/<id>`）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SequenceBlock {
+    pub index: usize,
+    pub content_id: String,
+    pub block_type: String,
+    /// `"request"` | `"response"`
+    pub source: String,
+    pub bytes: u64,
+    pub label: String,
+    pub preview: String,
+}
+
 #[derive(Debug, Clone, Default)]
 struct NodeAuxMeta {
     delta_raw: Option<String>,
@@ -505,17 +518,306 @@ fn parse_prev_encoded(encoded: Option<String>) -> (Option<i64>, Option<String>) 
 }
 
 fn read_blob_preview(blobs_dir: &Path, cid: &str, max_chars: usize) -> String {
+    let (_, s) = read_blob_capped(blobs_dir, cid, (max_chars * 4).clamp(16 * 1024, 256 * 1024));
+    let clean = scrub_inline_base64(&s);
+    clean.chars().take(max_chars).collect()
+}
+
+fn read_blob_capped(blobs_dir: &Path, cid: &str, max_bytes: usize) -> (u64, String) {
     let path = blobs_dir.join(cid);
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return String::new();
+    let total_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let Ok(mut f) = std::fs::File::open(&path) else {
+        return (total_bytes, String::new());
     };
     use std::io::Read;
-    let mut buf = vec![0u8; (max_chars * 4).min(16 * 1024)];
-    let Ok(n) = f.read(&mut buf) else {
+    let cap = (total_bytes as usize).min(max_bytes);
+    if cap == 0 {
+        return (0, String::new());
+    }
+    let mut buf = vec![0u8; cap];
+    let mut filled = 0usize;
+    while filled < cap {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => break,
+        }
+    }
+    let valid_end = match std::str::from_utf8(&buf[..filled]) {
+        Ok(_) => filled,
+        Err(e) => e.valid_up_to(),
+    };
+    (
+        total_bytes,
+        String::from_utf8_lossy(&buf[..valid_end]).into_owned(),
+    )
+}
+
+/// 折叠 JSON 字符串中的长 Base64 `inlineData`（`"data":"..."`），防止多模态大块淹没预览与对比。
+pub fn scrub_inline_base64(input: &str) -> String {
+    if input.len() < 600 || !input.contains("\"data\"") {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len().min(32 * 1024));
+    let mut pos = 0usize;
+    while let Some(rel) = input[pos..].find("\"data\"") {
+        let key_start = pos + rel;
+        out.push_str(&input[pos..key_start]);
+        let mut cur = key_start + 6;
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if cur < bytes.len() && bytes[cur] == b':' {
+            cur += 1;
+            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if cur < bytes.len() && bytes[cur] == b'"' {
+                let val_start = cur + 1;
+                let mut val_end = val_start;
+                while val_end < bytes.len()
+                    && (bytes[val_end].is_ascii_alphanumeric()
+                        || matches!(bytes[val_end], b'+' | b'/' | b'=' | b'\r' | b'\n'))
+                {
+                    val_end += 1;
+                }
+                let b64_len = val_end - val_start;
+                if b64_len >= 512 {
+                    let approx_kib = (b64_len * 3 / 4) / 1024;
+                    if val_end < bytes.len() && bytes[val_end] == b'"' {
+                        out.push_str(&format!(
+                            "\"data\":\"[base64 omitted: {b64_len} chars (~{approx_kib} KiB)]\""
+                        ));
+                        pos = val_end + 1;
+                        continue;
+                    } else if val_end == bytes.len() {
+                        out.push_str(&format!(
+                            "\"data\":\"[base64 truncated: >={b64_len} chars]\""
+                        ));
+                        return out;
+                    }
+                }
+            }
+        }
+        out.push_str("\"data\"");
+        pos = key_start + 6;
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+/// 生成围绕首处字符差异对齐的前后预览（避免两块前 2000 字完全相同时截断后看起来一模一样）。
+fn diff_centered_previews(
+    blobs_dir: &Path,
+    before_id: &str,
+    after_id: &str,
+    window_chars: usize,
+) -> (String, String) {
+    const MAX_DIFF_READ: usize = 1024 * 1024; // 1 MiB 上限足够覆盖全部 sy_/tl_/ur_/tc_
+    let (_, b_raw) = read_blob_capped(blobs_dir, before_id, MAX_DIFF_READ);
+    let (_, a_raw) = read_blob_capped(blobs_dir, after_id, MAX_DIFF_READ);
+    let b_clean = scrub_inline_base64(&b_raw);
+    let a_clean = scrub_inline_base64(&a_raw);
+    let b_chars: Vec<char> = b_clean.chars().collect();
+    let a_chars: Vec<char> = a_clean.chars().collect();
+    let common = b_chars
+        .iter()
+        .zip(a_chars.iter())
+        .take_while(|(x, y)| x == y)
+        .count();
+    if common <= 360 {
+        let bp: String = b_chars.into_iter().take(window_chars).collect();
+        let ap: String = a_chars.into_iter().take(window_chars).collect();
+        return (bp, ap);
+    }
+    let ctx_lead = 220usize;
+    let start = common - ctx_lead;
+    let header = format!("…[前序 {start} 字符完全一致]…\n");
+    let bp: String = b_chars.into_iter().skip(start).take(window_chars).collect();
+    let ap: String = a_chars.into_iter().skip(start).take(window_chars).collect();
+    (format!("{header}{bp}"), format!("{header}{ap}"))
+}
+
+/// 提取单个内容块的语义标题与干净预览（用于双轮全序列对齐对比视图）。
+pub fn summarize_sequence_block(
+    index: usize,
+    cid: &str,
+    raw_capped: &str,
+    bytes: u64,
+    source: &str,
+) -> SequenceBlock {
+    let btype = cid.get(..3).unwrap_or("rw_").to_string();
+    let scrubbed = scrub_inline_base64(raw_capped);
+    let take_chars = |s: &str, n: usize| -> String {
+        let mut out: String = s.chars().take(n).collect();
+        if s.chars().count() > n {
+            out.push('…');
+        }
+        out
+    };
+
+    let (label, preview) = match btype.as_str() {
+        "tl_" => {
+            if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(raw_capped) {
+                let names: Vec<String> = arr
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("function")
+                            .and_then(|f| f.get("name"))
+                            .or_else(|| item.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .collect();
+                let lbl = format!("Tools ({} 个工具)", arr.len());
+                let list_str = if !names.is_empty() {
+                    format!("[工具清单] {}\n\n{}", names.join(", "), take_chars(&scrubbed, 700))
+                } else {
+                    take_chars(&scrubbed, 900)
+                };
+                (lbl, list_str)
+            } else {
+                ("Tools 定义".to_string(), take_chars(&scrubbed, 900))
+            }
+        }
+        "sy_" => {
+            let txt = extract_readable_text(&scrubbed);
+            ("System 指令".to_string(), take_chars(&txt, 900))
+        }
+        "ur_" => {
+            let txt = extract_readable_text(&scrubbed);
+            if has_compact_summary_marker(raw_capped, &txt) {
+                ("Context Summary (压缩摘要)".to_string(), take_chars(&txt, 900))
+            } else if let Some(u_pos) = txt.find("<USER_REQUEST>") {
+                let inner_s = u_pos + "<USER_REQUEST>".len();
+                let inner = match txt[inner_s..].find("</USER_REQUEST>") {
+                    Some(e) => txt[inner_s..inner_s + e].trim(),
+                    None => txt[inner_s..].trim(),
+                };
+                ("用户提问 (USER_REQUEST)".to_string(), take_chars(inner, 900))
+            } else if is_boilerplate_ur_text(&txt)
+                || txt.trim_start().starts_with("Current runtime context.")
+                || txt.trim_start().starts_with("<ADDITIONAL_METADATA>")
+            {
+                ("运行时上下文注入 (ur_)".to_string(), take_chars(txt.trim(), 900))
+            } else {
+                ("用户输入 (ur_)".to_string(), take_chars(txt.trim(), 900))
+            }
+        }
+        "tc_" => {
+            let (name, args_snip) = extract_tool_call_meta(raw_capped);
+            let lbl = if !name.is_empty() {
+                if args_snip.is_empty() {
+                    format!("调用 {name}()")
+                } else {
+                    format!("调用 {name}({})", take_chars(&args_snip, 72))
+                }
+            } else {
+                "工具调用 (tc_)".to_string()
+            };
+            (lbl, take_chars(&scrubbed, 900))
+        }
+        "tr_" => {
+            let has_media = raw_capped.contains("\"inlineData\"");
+            let name = extract_tool_resp_name(raw_capped);
+            let lbl = match (!name.is_empty(), has_media) {
+                (true, true) => format!("返回 {name} [含多模态数据]"),
+                (true, false) => format!("返回 {name}"),
+                (false, true) => "工具返回 [含多模态数据]".to_string(),
+                (false, false) => "工具返回 (tr_)".to_string(),
+            };
+            (lbl, take_chars(&scrubbed, 900))
+        }
+        "th_" => {
+            let txt = extract_readable_text(&scrubbed);
+            (
+                format!("思考链 ({} 字)", txt.chars().count()),
+                take_chars(txt.trim(), 900),
+            )
+        }
+        "rs_" => {
+            let txt = extract_readable_text(&scrubbed);
+            ("模型回复 (rs_)".to_string(), take_chars(txt.trim(), 1000))
+        }
+        _ => ("原始块 (rw_)".to_string(), take_chars(&scrubbed, 900)),
+    };
+
+    SequenceBlock {
+        index,
+        content_id: cid.to_string(),
+        block_type: btype,
+        source: source.to_string(),
+        bytes,
+        label,
+        preview,
+    }
+}
+
+fn extract_readable_text(raw: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_string();
+    };
+    match val {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Object(map) => {
+            if let Some(s) = map.get("text").and_then(|v| v.as_str()) {
+                return s.to_string();
+            }
+            if let Some(s) = map.get("input_text").and_then(|v| v.as_str()) {
+                return s.to_string();
+            }
+            if let Some(s) = map.get("content").and_then(|v| v.as_str()) {
+                return s.to_string();
+            }
+            if let Some(serde_json::Value::Array(parts)) = map.get("parts").or_else(|| map.get("content")) {
+                let joined: Vec<&str> = parts
+                    .iter()
+                    .filter_map(|p| p.get("text").or_else(|| p.get("input_text")).and_then(|t| t.as_str()))
+                    .collect();
+                if !joined.is_empty() {
+                    return joined.join("\n");
+                }
+            }
+            raw.to_string()
+        }
+        _ => raw.to_string(),
+    }
+}
+
+fn extract_tool_call_meta(raw: &str) -> (String, String) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (String::new(), String::new());
+    };
+    let fn_obj = v.get("functionCall").or_else(|| v.get("function")).unwrap_or(&v);
+    let name = fn_obj
+        .get("name")
+        .or_else(|| v.get("name"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let args_val = fn_obj
+        .get("args")
+        .or_else(|| fn_obj.get("arguments"))
+        .or_else(|| v.get("input"));
+    let args_str = match args_val {
+        Some(serde_json::Value::String(s)) => s.replace('\n', " "),
+        Some(other) => other.to_string().replace('\n', " "),
+        None => String::new(),
+    };
+    (name, args_str)
+}
+
+fn extract_tool_resp_name(raw: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
         return String::new();
     };
-    let s = String::from_utf8_lossy(&buf[..n]);
-    s.chars().take(max_chars).collect()
+    v.get("functionResponse")
+        .and_then(|fr| fr.get("name"))
+        .or_else(|| v.get("name"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 pub(crate) const ANALYTICS_PARENT_EXPR: &str = r#"COALESCE(
@@ -1018,6 +1320,15 @@ impl Query {
 
     /// 145 号 L2：非压缩型“缓存雪崩”首变块定位（比对父调用与当前调用的完整有序 `contentId` 序列）。
     pub fn cache_diff(&self, call_id: i64) -> Result<Option<CacheDiff>> {
+        self.cache_diff_against(call_id, None)
+    }
+
+    /// 支持显式指定对比基准 `against_id`（用于双轮并排对比 `#A vs #B` 时精确对齐左轮 `#A`）。
+    pub fn cache_diff_against(
+        &self,
+        call_id: i64,
+        against_id: Option<i64>,
+    ) -> Result<Option<CacheDiff>> {
         let Some((curr_chain, curr_ts, curr_model, curr_pid, curr_proc, curr_sess)): Option<(
             String,
             i64,
@@ -1051,11 +1362,30 @@ impl Query {
         let curr_items = chain::materialize(&self.conn, &blobs_dir, &curr_chain).unwrap_or_default();
 
         // 查找对比基准父调用：
+        // 0) 若调用方显式传了 `against_id`（双轮对比左轮），直接以该轮为基准
         // 1) 链上精确/前缀父调用（`chain_prev`）
         // 2) 同 `session_ref` 的上一轮
-        // 3) 若因第 0 块（如 `sy_` 动态时间戳）突变导致 `prev_id` 未挂上，回退找同进程 30 分钟内紧邻上一轮
-        let parent_meta: Option<(i64, String, i64, i64, String, String)> = if let Some(cp) =
-            self.chain_prev(call_id)?
+        // 3) 相同首条人类提问 `first_ur_id` 或同进程 30 分钟内紧邻上一轮
+        let parent_meta: Option<(i64, String, i64, i64, String, String)> = if let Some(aid) =
+            against_id.filter(|&x| x > 0 && x != call_id)
+        {
+            self.conn
+                .query_row(
+                    "SELECT id, chain_id, ts_ms, duration_ms, model FROM calls WHERE id = ?1",
+                    [aid],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            "compare".to_string(),
+                        ))
+                    },
+                )
+                .optional()?
+        } else if let Some(cp) = self.chain_prev(call_id)?
         {
             self.conn
                 .query_row(
@@ -1201,6 +1531,7 @@ impl Query {
             let b_id = parent_items[k].clone();
             let a_id = curr_items[k].clone();
             let btype = a_id[..3.min(a_id.len())].to_string();
+            let (bp, ap) = diff_centered_previews(&blobs_dir, &b_id, &a_id, 2400);
             return Ok(Some(CacheDiff {
                 call_id,
                 parent_call_id: Some(p_id),
@@ -1211,8 +1542,8 @@ impl Query {
                 parent_block_count: parent_items.len(),
                 current_block_count: curr_items.len(),
                 block_type: Some(btype),
-                before_preview: Some(read_blob_preview(&blobs_dir, &b_id, 2000)),
-                after_preview: Some(read_blob_preview(&blobs_dir, &a_id, 2000)),
+                before_preview: Some(bp),
+                after_preview: Some(ap),
                 before_id: Some(b_id),
                 after_id: Some(a_id),
                 before_model: Some(p_model),
@@ -1246,6 +1577,42 @@ impl Query {
             after_model: curr_model,
             gap_ms: Some(gap_ms),
         }))
+    }
+
+    /// 物化单条调用从 `#0` 到末尾的完整请求块序列摘要（大块仅读头部 64 KiB + 文件大小，毫秒级返回）。
+    pub fn materialize_request_blocks(&self, call_id: i64) -> Result<Option<Vec<SequenceBlock>>> {
+        let Some((chain_id, delta_opt)): Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT chain_id, delta FROM calls WHERE id = ?1",
+                [call_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let blobs_dir = self.blobs_dir();
+        let mut cids = chain::materialize(&self.conn, &blobs_dir, &chain_id).unwrap_or_default();
+        if cids.is_empty() {
+            if let Some(d) = delta_opt.as_deref() {
+                cids = d
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+        }
+        let blocks = cids
+            .into_iter()
+            .enumerate()
+            .map(|(idx, cid)| {
+                // tl_ 可能在 20~60 KiB 范围，读 128 KiB 足以解析完整工具数组；多模态数 MB 大块仅读前 128 KiB
+                let (bytes, raw_cap) = read_blob_capped(&blobs_dir, &cid, 128 * 1024);
+                summarize_sequence_block(idx, &cid, &raw_cap, bytes, "request")
+            })
+            .collect();
+        Ok(Some(blocks))
     }
 
     /// 安全按需读取单个内容寻址块 `blobs/<prefix>_<hex>`（防路径穿越）。

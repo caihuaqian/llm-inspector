@@ -14,7 +14,7 @@ mod query;
 mod samples;
 
 pub use analytics::{
-    AnalyticsFacets, CacheDiff, DeltaCounts, HeavyBlob, ProcessFacet, SliceAnatomy,
+    AnalyticsFacets, CacheDiff, DeltaCounts, HeavyBlob, ProcessFacet, SequenceBlock, SliceAnatomy,
     SliceAnatomyReq, TopologyNode, TypeByteStat,
 };
 pub(crate) use migrate::migrate_unknown_sample_keys;
