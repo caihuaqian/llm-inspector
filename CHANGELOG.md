@@ -2,6 +2,15 @@
 
 [返回首页](./README.zh-CN.md) · [English](./CHANGELOG.en.md) · [Gitee 发行说明](https://gitee.com/tlaic/llm-inspector/releases) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases)
 
+## 0.33.1
+
+### 新增
+
+- **本机智能体只读查询与会话分析 Skill（`skills/llm-inspector/`）**：
+  - 提供零外部依赖的 Node.js 22+ CLI 与可导入 ESM 库（`scripts/lis-query.mjs` + `lis-query.d.ts`），无需 `npm install` 即可跨平台运行并支持软链挂载至各类智能体技能目录；
+  - 使用 `node:http` 直连 `127.0.0.1:8642`（自动绕过环境变量 `HTTP_PROXY` 并携带合法 `Host` 头），当 `:8642` 未启动时自动通过内置 `node:sqlite`（`readOnly: true`）离线只读降级；
+  - 覆盖 `status`、`sessions`、`session <id>`（无进程耦合还原主会话、`↳` 子会话、`⚙️` 旁路、`⑂` 分叉与 `🗜️` 压缩时间线）、`anatomy <id | from..to>`（单轮全量前缀物化配对工具源文件路径与区间 6 类字节解剖）、`cache-diff <id>`、`calls`、`call <id> [--chain]`、`blob <cid>` 与 `stats`，默认自动折叠多模态 `inlineData` 巨型 Base64 防止撑爆调用方上下文。
+
 ## 0.33.0
 
 ### 新增

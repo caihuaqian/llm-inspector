@@ -3,7 +3,7 @@ Unicode True
 SetCompressor /SOLID lzma
 
 !ifndef VERSION
-  !define VERSION "0.33.0"
+  !define VERSION "0.33.1"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "stage"

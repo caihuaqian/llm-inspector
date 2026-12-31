@@ -2,6 +2,15 @@
 
 [Back to README](./README.md) · [中文](./CHANGELOG.md) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases) · [Gitee Releases](https://gitee.com/tlaic/llm-inspector/releases)
 
+## 0.33.1
+
+### Added
+
+- **Read-Only Query & Session Analytics Agent Skill (`skills/llm-inspector/`)**:
+  - Zero-dependency Node.js 22+ CLI and importable ESM library (`scripts/lis-query.mjs` + `lis-query.d.ts`), running cross-platform without `npm install` and supporting symlink mounting into agent skill directories;
+  - Connects directly to `127.0.0.1:8642` via `node:http` (bypassing `HTTP_PROXY` automatically with valid `Host` headers) and falls back seamlessly to read-only `node:sqlite` (`readOnly: true`) when `:8642` is offline;
+  - Provides `status`, `sessions`, `session <id>` (PID-blind trunk, `↳` subagent trees, `⚙️` sidecars, `⑂` forks, and `🗜️` compactions), `anatomy <id | from..to>` (full materialized prompt heavy-blob anatomy paired back to `tc_` file paths, or slice delta byte breakdown), `cache-diff <id>`, `calls`, `call <id> [--chain]`, `blob <cid>`, and `stats`, automatically folding multi-MB `inlineData` Base64 payloads to protect querying agents' context windows.
+
 ## 0.33.0
 
 ### Added
