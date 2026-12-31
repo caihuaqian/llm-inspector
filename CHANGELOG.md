@@ -2,6 +2,19 @@
 
 [返回首页](./README.zh-CN.md) · [English](./CHANGELOG.en.md) · [Gitee 发行说明](https://gitee.com/tlaic/llm-inspector/releases) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases)
 
+## 0.33.2
+
+### 新增与优化
+
+- **双轮全量上下文序列对齐对比与块内高亮 Diff（`#analytics` / `L2`）**：
+  - 新增 `GET /api/analytics/call-sequence/<id>` 物化单轮从 `#0` 到末尾的完整请求块序列（`request_blocks`）与响应块（`response_blocks`）语义摘要（自动折叠多模态巨型 Base64），并支持 `GET /api/analytics/cache-diff/<id>?against=<left_id>` 精确对齐已选左轮并生成围绕首处差异字符的预览；
+  - 双轮并排对比视图基于确定性 `content_id` LCS 还原全序列块级变更、移除、新增与下标位移（一键切换「从差异起（折叠一致块） / 从头完整展开 (#0→末) / 仅看差异 + 本轮输出」），彻底消除存储增量 `delta` 与快照根混比导致的错位；
+  - 新增块内逐行与行内字符级红/绿高亮对比面板（长一致行自动折叠、支持切换完整块全文），针对 `tl_` 工具定义突变自动提取工具增删改与重排清单摘要。
+- **耗时拆解卡片去黑话与协议不变量拆分**：
+  - 将生硬的「三段式墙钟与工具间隙」重命名为直观的「耗时拆解（模型 / 工具 / 闲置）」，主指标聚焦 **有效执行时长**（模型活跃时长 + 本地工具耗时）；
+  - 基于协议不变量（前轮 `stop_reason` 工具调用状态与下轮 `has_user_turn`）零魔法阈值拆分 **本地工具** 与 **提问闲置**，避免跨天/长停顿会话将人工闲置误算为本地工具空档。
+- **前端子路径静态挂载与动态 API 基址支持**：Vite 构建启用 `base: './'` 纯相对资源路径，并支持通过 `window.__LIS_API_BASE__` 注入自定义同源代理或独立后端基址。
+
 ## 0.33.1
 
 ### 新增

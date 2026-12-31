@@ -2,6 +2,18 @@
 
 [Back to README](./README.md) · [中文](./CHANGELOG.md) · [GitHub Releases](https://github.com/caihuaqian/llm-inspector/releases) · [Gitee Releases](https://gitee.com/tlaic/llm-inspector/releases)
 
+## 0.33.2
+
+### Added & Improved
+
+- **Full-Sequence Side-by-Side Turn Alignment & Inline Highlighted Block Diff (`#analytics` / `L2`)**:
+  - Added `GET /api/analytics/call-sequence/<id>` to materialize full `#0..end` request and response block summaries (with automatic Base64 scrubbing) and extended `GET /api/analytics/cache-diff/<id>?against=<left_id>` with explicit left-turn baseline matching and diff-centered previews;
+  - Replaced raw storage-`delta` side-by-side digests with deterministic `content_id` LCS sequence alignment across full materialized turns (highlighting modified, removed, added, and index-shifted blocks with `From First Diff / Full Sequence / Diffs + Responses Only` view modes);
+  - Added a synchronized side-by-side line & inline character diff viewer with automatic unchanged-line folding and instant `tl_` tool-array addition/removal/modification summaries.
+- **Plain-Language Time Breakdown (API / Local Tool / User Idle)**:
+  - Replaced wall-clock jargon with **Active Work** (`Model API + Local Tool`) as the primary metric alongside total span, using zero-threshold protocol invariants (`stop_reason` + `has_user_turn`) to separate **Local Tool** execution from **User Idle** pauses.
+- **Relative Asset Base & Runtime API Override**: Enabled `base: './'` in Vite builds and `window.__LIS_API_BASE__` runtime override support for subpath static hosting and reverse-proxy bridges.
+
 ## 0.33.1
 
 ### Added
